@@ -12,15 +12,17 @@ license-files = ["LICENSE"]
 dependencies = []
 
 [project.scripts]
-orbital-bridge = "orbital.bridges.cli.main:main"
+orbital-bridge = "orbital_core.bridges.cli.main:main"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
+include = ["orbital_core", "orbital_core.*"]
+namespaces = false
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-src = ["src"]
+src = ["."]
 extend-exclude = [".env", ".tmp"]
 
 [tool.ruff.lint]
@@ -29,4 +31,4 @@ select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "S", "N", "C4", "PIE", "R
 [tool.mypy]
 python_version = "3.11"
 strict = true
-files = ["src"]
+files = ["orbital_core"]
