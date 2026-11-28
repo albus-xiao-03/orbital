@@ -1,6 +1,8 @@
 # R1 Fix Plan — QA-01 … QA-06
 
 > Project `ORBITAL` — Requirement 1. Targeted corrections for the findings of the QA report `qas/R1.md`.
+>
+> **Relocated (2026-11-28):** after this plan was carried out, the code moved from `src/orbital/` to `orbital_core/` and the import package was renamed from `orbital` to `orbital_core` (the project layout of `CONSTRICTION.md`, by your decision). This record keeps the paths and names of the commits it describes: read `src/orbital/…` as `orbital_core/…` and `orbital.bridges` as `orbital_core.bridges`. The relocation and its verification are recorded in `qas/R1-relocation.md`.
 
 **Status: implemented and verified locally (revision 3, 2026-11-15).** You approved revision 2 with the decisions below. Phases 12.0 – 12.5 are complete; their results are in §14, and the hand-over (12.6) is in our conversation. Still pending: your targeted dual-sandbox re-test (A-1, A-2, A-3).
 
