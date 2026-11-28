@@ -1,6 +1,6 @@
-# `orbital.bridges` reference
+# `orbital_core.bridges` reference
 
-`orbital.bridges` lets a ChatGPT agent delegate a task to Claude Code running in a separate Docker Sandbox, using only the network. This document describes the behaviour of requirement R1 as implemented and verified. The requirement is [specs/R1.md](../specs/R1.md), and the implementation plan, including the dual-sandbox acceptance procedure, is [plans/R1.md](../plans/R1.md).
+`orbital_core.bridges` lets a ChatGPT agent delegate a task to Claude Code running in a separate Docker Sandbox, using only the network. This document describes the behaviour of requirement R1 as implemented and verified. The requirement is [specs/R1.md](../specs/R1.md), and the implementation plan, including the dual-sandbox acceptance procedure, is [plans/R1.md](../plans/R1.md). Both call the package `orbital.bridges`: that was its name until 2026-11-28, when it moved from `src/` to `orbital_core/`, the project layout of `CONSTRICTION.md`. Its behaviour did not change.
 
 ## Contents
 
@@ -241,7 +241,7 @@ By default the client honours `HTTP_PROXY` and `NO_PROXY`, which a sandbox needs
 
 ## Command line
 
-`orbital-bridge` (the same as `python -m orbital.bridges`) prints results as one JSON object on stdout, and logs to stderr.
+`orbital-bridge` (the same as `python -m orbital_core.bridges`) prints results as one JSON object on stdout, and logs to stderr.
 
 To keep the server's log in a file, redirect it: `orbital-bridge serve … >> serve.log 2>&1`. Piping through `tee` loses the lines logged during a Ctrl-C stop, because Ctrl-C stops `tee` too.
 
@@ -267,7 +267,7 @@ The exit code reports the printed status:
 ## Python API
 
 ```python
-from orbital.bridges import BridgeClient, BridgeServer, ClientConfig, ServerConfig, TaskStatus
+from orbital_core.bridges import BridgeClient, BridgeServer, ClientConfig, ServerConfig, TaskStatus
 
 client = BridgeClient(ClientConfig.from_env())
 client.submit(prompt, *, execution_timeout_seconds=None)                    # running, or a failure
@@ -288,7 +288,7 @@ server.serve_forever()                           # server.stop() from another th
 
 ## Deployment across two Docker Sandboxes
 
-`orbital` never creates, configures or inspects Docker Sandboxes. The host-level steps are yours to run; check the exact syntax with `sbx ports --help` and `sbx policy --help`.
+`orbital_core` never creates, configures or inspects Docker Sandboxes. The host-level steps are yours to run; check the exact syntax with `sbx ports --help` and `sbx policy --help`.
 
 1. **Create two sandboxes.**
    - The Claude sandbox needs Claude Code (authenticated) and Python 3.11 or later.
@@ -305,7 +305,7 @@ server.serve_forever()                           # server.stop() from another th
    Approve any pending approval reported by `sbx policy approval ls`.
 4. **In each sandbox**, use the repository copy without installing:
    ```bash
-   orbital-bridge() { PYTHONPATH="<repository>/src" python3 -m orbital.bridges "$@"; }
+   orbital-bridge() { PYTHONPATH="<repository>" python3 -m orbital_core.bridges "$@"; }
    ```
    Set the same `ORBITAL_BRIDGE_KEY` in both sandboxes, and do not put it in a file on a shared mount.
 5. **In the Claude sandbox**, from a plain shell:
