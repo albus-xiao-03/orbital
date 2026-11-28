@@ -221,3 +221,11 @@ __marimo__/
 
 # Claude temporary files (see CONSTRICTION.md - Temporary Files)
 .tmp/
+
+# Swift Package Manager and Xcode build output and per-user state (orbital_monitors/)
+.build/
+DerivedData/
+xcuserdata/
+
+# macOS Finder metadata
+.DS_Store
