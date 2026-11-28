@@ -1,6 +1,6 @@
 # ORBITAL
 
-ORBITAL bridges AI agents. Requirement R1 delivers `orbital.bridges`: a ChatGPT agent running in one Docker Sandbox can delegate a task to Claude Code running in another Docker Sandbox and get Claude's answer back. The two sides communicate only over the network.
+ORBITAL bridges AI agents. Requirement R1 delivers `orbital_core.bridges`: a ChatGPT agent running in one Docker Sandbox can delegate a task to Claude Code running in another Docker Sandbox and get Claude's answer back. The two sides communicate only over the network.
 
 - **Claude side.** `orbital-bridge serve` runs a small HTTP server. It authenticates every request, hands the prompt to `claude -p`, and keeps the result under the task id. Claude Code does the work; the bridge only carries the prompt and the result.
 - **ChatGPT side.** `orbital-bridge submit` (or the `BridgeClient` Python API) creates a task id, sends the prompt, waits, and prints one JSON result.
@@ -29,8 +29,8 @@ ORBITAL bridges AI agents. Requirement R1 delivers `orbital.bridges`: a ChatGPT 
 
 ```bash
 python3 -m pip install .              # from a copy of this repository
-# or, without installing:
-PYTHONPATH=src python3 -m orbital.bridges --help
+# or, without installing, from the repository root:
+PYTHONPATH=. python3 -m orbital_core.bridges --help
 ```
 
 ## Quick start
@@ -61,12 +61,12 @@ PYTHONPATH=src python3 -m orbital.bridges --help
    orbital-bridge wait <task_id> --max-wait 600         # continue waiting for a long task
    ```
 
-When the server runs in a Docker Sandbox, you publish its port and allow it in the network policy from the host. `orbital` never does that itself. See [docs/bridges.md](docs/bridges.md#deployment-across-two-docker-sandboxes).
+When the server runs in a Docker Sandbox, you publish its port and allow it in the network policy from the host. `orbital_core` never does that itself. See [docs/bridges.md](docs/bridges.md#deployment-across-two-docker-sandboxes).
 
 From Python:
 
 ```python
-from orbital.bridges import BridgeClient, ClientConfig, TaskStatus
+from orbital_core.bridges import BridgeClient, ClientConfig, TaskStatus
 
 result = BridgeClient(ClientConfig.from_env()).run("Summarise README.md in one sentence.")
 if result.status is TaskStatus.SUCCEEDED:
