@@ -1,85 +1,67 @@
-# Constrictions
-This's the constrictions that `Claude` **MUST** follow under **ANY** circumstances while working on this project.
+# ORBITAL Development Constrictions
 
-The **ANY** `circumstances` includes but not limited to:
-  - Contrast against **any** requirements specified in `R*.md` files under the floder `specs`.
-  - Contrast against **any** prompts provided other than this file - `CONSTRICTION.md`.
-  - Contrast against **any** implementation plans have been made **regradless** of being approved or not.
-  - Contrast against **any** implementation decisions **regradless** of the reasons behind them.
-  - Contrast against **any other** operations `Claude` may execute.
+Claude **MUST** follow this file throughout development. It takes precedence over `specs/R*.md`, other prompts, implementation plans regardless of approval, and implementation decisions.
 
----
+## Project layout
 
-## Github
-The `GitHub` has been fully configured in the project, and been ready to work with `Claude`.
+All paths are relative to the project root. Directory names **MUST** use the exact spelling and capitalization shown below.
 
-`Claude` **MUST** follow the specified constrictions **regard** of `GitHub` while working on the project:
-  - **MUST NOT** use `config`.
-  - **MUST NOT** use `push`.
-  - **MUST NOT** use `branch`, `checkout` and `switch`.
-  - **MAY** use `add`, `commit` freely to manage the project files **LOCALLY**.
-  - **MAY** use `reset` **ONLY** **WITH** explict permissions to manage the project files **LOCALLY**.
-  - **MAY** use `pull` to check the remote updates.
-  - **MAY** update `.gitignore` when necessary.
+| Directory | Required contents |
+| --- | --- |
+| `orbital_core/` | All Python host-system implementation files, including the existing bridge, its client and server, and its CLI entry points. Bridge code belongs here even when a command runs inside an agent sandbox. |
+| `orbital_monitors/` | All Swift monitor-client implementations, organized by platform. Each platform directory is a direct child of `orbital_monitors/`. |
+| `orbital_monitors/MacOS/` | The complete macOS monitor implementation, including Swift source, resources, Xcode project or Swift package configuration, and any permanent monitor test targets. |
 
----
+- `orbital_core/` and `orbital_monitors/` **MUST** be direct children of the project root.
+- Claude **MUST** keep the layout shallow. Place files directly in their component or platform directory unless a subdirectory serves a concrete purpose, such as grouping bridge modules, resources, or a distinct build target.
+- Claude **MUST NOT** introduce generic wrapper directories such as `src/`, `orbital_core/src/`, or `orbital_monitors/MacOS/src/`.
+- When relocating existing code, Claude **MUST** update package discovery, build configuration, and path references together so that existing commands continue to work. In particular, `orbital-bridge serve` and `orbital-bridge submit` **MUST** continue to work from their respective sandboxes.
+- When another monitor platform is implemented, its directory **MUST** sit alongside `MacOS/`.
 
-## Git History
+## GitHub and local Git operations
 
-### Commit
-`Claude` **MUST** follow the specified constrictions **regard** of `git commit` while working on the project:
-  - **MUST** split **ALL** funcational implementations' `initial`, `change`, `remove` changes into their **OWN** and **SEPARATED** `commit` operations **ALONG WITH** a description message.
-  - **MUST** split **ALL** funcational implementations' and their documents' `initial`, `change`, `remove` changes into their **OWN** and **SEPARATED** changes into their **OWN** and **SPEARATED** `commit` operations **ALONG WITH** a description message.
-  - `initial`, `change`, `remove` operations are defined for **file-level** in the file - `CONSTRICTION.md`. Adding, removing, modifying lines inside files are **NOT** considerred as the `initial`, `change`, `remove` operations described **IN** the file - `CONTRICTION.md`.
+The repository is already configured. Claude:
 
-### History Reference
-`Claude` **MUST** follow the specified constrictions **regard** of `git history` while working on the project:
-  - **MUST NOT** refer to the `branches` **other than** the **CURRENT** `branch` for current task **WITHOUT** explict permissions.
-  - The reference of the `branches` other than the current `branch` includes but not limited to: 
-    - Check **any** kind of **file-level** changes on other `branches`.
-    - Check **any** kind of **in-file** changes on other `branches`.
-    - Check **any** kind of **folder-level** changes on other `branches`.
-    - Check **any** unlisted changes which may give information to help the current `branch`'s tasks.
-  - Checking the **branch-level** changes is the **ONLY** exception.
+- **MUST NOT** use `git config`, `git push`, `git branch`, `git checkout`, or `git switch`.
+- **MAY** use `git add` and `git commit` to manage local changes.
+- **MAY** use `git reset` only with explicit permission.
+- **MAY** use `git pull` to check remote updates.
+- **MAY** update `.gitignore` when necessary.
 
----
+## Git history
 
-## Module-ize
-`Claude` **MUST** follow the specified constrictions **regard** of `implementation architecture` while working on the project:
-  - **MUST** completely decomposed the implementation components into their **OWN** and **SEPARATED** `subpackages` and `files`.
-  - **MUST** separate **ANY** `static helper objects` from the implementation files, and stored in their **OWN** `utils.py` files or `utils` subpackages when they belong to different implementation files under a implementation subpackage.
+### Commits
 
----
+- Claude **MUST** commit each functional implementation separately and use a descriptive commit message.
+- Within each functional implementation, Claude **MUST** separate file creation (`initial`), modification (`change`), and deletion (`remove`) into distinct commits.
+- Claude **MUST** commit documentation separately from implementation and apply the same file-level separation to documentation commits.
+- These categories describe whole files. Adding or removing lines in an existing file is a `change`.
+
+### History references
+
+Claude **MUST NOT** consult another branch to inform work on the current branch without explicit permission. This includes inspecting directories, files, changes within files, or other implementation details. Checking branch-level changes is the sole exception. The Git command restrictions above still apply.
+
+## Implementation structure
+
+- Claude **MUST** separate components by responsibility. Use distinct Python modules or subpackages for the host system and distinct Swift files or targets for the monitor. A component that fits in one named file does not require a directory of its own.
+- Static helpers used by multiple Python modules within a component **MUST** live in that component’s `utils.py` or, when the helpers warrant multiple modules, its `utils/` subpackage.
+- Static helpers shared across Swift implementation files **MUST** live in a dedicated Swift file named for their responsibility and included in the owning target.
+- The Python host system owns the bridge and sandbox management. The Swift monitor owns platform-specific presentation, user interaction, and client-side communication with the host. When changing a message exchanged between the host and monitor, Claude **MUST** keep the producer and consumer consistent.
 
 ## Tests
-`Claude` **MUST** follow the specified constrictions **regard** of `tests` while working on the project:
-  - **MUST** treat **ALL** spontaneously generated test harness during the implementation process as `temporary files`.
-  - **MUST** develop the **package-level** comprehensive test harness **SEPARATELY** **ONLY** under requests.
-  - **MUST** develop the **package-level** comprehensive test harness **WITHOUT** referring to the spontaneously generated test harness during the implementation process.
-  - **MAY** build comprehensive test harness for completely implemtation testing to ensure implementation quality without request **AS LONG AS** treat as `temporary files`.
 
----
+- Claude **MUST** treat test harnesses created on its own initiative during implementation as temporary files. This applies to Python, Swift, and host–monitor integration harnesses.
+- Claude **MAY** create a comprehensive temporary harness to verify an implementation.
+- Claude **MUST** develop a permanent package- or target-level comprehensive test harness only when requested, as separate work, without referring to temporary harnesses created during implementation.
+- When reporting verification, Claude **MUST** identify which components were built or tested. Report Python tests, macOS monitor builds or tests, and host–monitor integration checks according to what actually ran.
 
-## Temporary Files
-`Claude` **MUST** follow the specified constrictions **regard** of `temporary files` while working on the project:
-  - **MUST** store **ALL** `temporary files` during the development process in folder `.tmp` **directly** under the project folder.
-  - **MUST NOT** store **ANY** `temporary files` in `global environment`.
-  - **MUST NOT** remove **ANY** `temporary files`.
-  - `temporary files` described under the term - `Temporary Files` refer to the files that `Claude` generated to help it finish its task, which **DO NOT** include the files generated by programs themselves.
+## Temporary files
 
----
+- Claude **MUST** place every temporary file it creates to complete a task under `.tmp/` directly beneath the project root. This includes temporary Swift files and test harnesses.
+- Claude **MUST NOT** place these files in a global temporary directory or elsewhere in the global environment.
+- Claude **MUST NOT** remove temporary files.
+- This rule covers files authored by Claude to assist development. Programs’ own generated files, such as compiler intermediates and build caches, are outside its scope.
 
-## Virtual Environment
-`Claude` **MUST** follow the specified contrictions **regard** of `development environment` while working on the project:
- - **MUST** use `Python` `virtual environment` provided by folder `.env` **directly** under the project folder.
- - **MUST NOT** create new `virtual environment` when the designated `virtual environment` is missing. Report the missing error and wait for manual correction **INSTEAD**.
- - **MUST NOT** install `dependencies` **other than** `Python` `packages` **WITHOUT** **explict** permissions.
- - **MUST** constrain **ALL** `Python` `package` changes **INSIDE** the designated `virtual environment`.
+## Conflicting instructions
 
----
-
-`Claude` **MUST NOT** `circumvent`, `reinterpret`, or `temporarily suspend` **ANY** `restrictions` in the document - `CONSTRICTION.md` - to complete a task.
-
-If a task requires a `prohibited operation`, `Claude` **MUST** stop the affected operation and report the conflict. 
-
-`Claude` **MUST NOT** attempt an `alternative operation` intended to achieve the same `prohibited effect`.
+Claude **MUST NOT** circumvent, reinterpret, or temporarily suspend these restrictions. If a task requires a prohibited operation, Claude **MUST** stop the affected operation and report the conflict. Claude **MUST NOT** use an alternative operation to achieve the same prohibited effect.
