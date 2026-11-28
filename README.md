@@ -109,6 +109,34 @@ Each ChatGPT-side command prints one JSON object on stdout:
   - troubleshooting.
 - [specs/R1.md](specs/R1.md) is the requirement, and [plans/R1.md](plans/R1.md) is the implementation plan. The plan includes the dual-sandbox acceptance procedure.
 
+## Development
+
+The Python host code is the package `orbital_core`, in `orbital_core/`. Create the development environment from the repository root:
+
+```bash
+uv venv && uv pip install -e . --group dev
+# or, with pip 25.1 or later:
+python3 -m venv .venv && .venv/bin/pip install -e . --group dev
+```
+
+The `dev` dependency group pins the tools of the quality gates:
+
+```bash
+.venv/bin/ruff check orbital_core
+.venv/bin/ruff format --check orbital_core
+.venv/bin/mypy                        # strict, on orbital_core/
+```
+
+Later requirements also use:
+
+| Tool | Used for | Notes |
+|---|---|---|
+| Python 3.11 and 3.12 | checking the oldest supported Python and Ubuntu 24.04's | `uv python install 3.11 3.12`. The no-install command in [Install](#install) runs with any interpreter. |
+| Swift 6 | the macOS monitor (R3, R4) | On Linux it builds and tests platform-neutral code only. The app itself needs Xcode on a Mac. |
+| Node.js 24 and the Codex CLI | the Codex side (R1a, R2, R3) | `npm install -g @openai/codex`. Its `--help` and `codex app-server generate-json-schema` need no OpenAI login. |
+
+In the Debian-based Docker Sandbox image, `sudo apt-get install -y swiftlang nodejs-24 npm` provides Swift 6.0.3, Node.js 24 and npm.
+
 ## License
 
 MIT; see [LICENSE](LICENSE).
