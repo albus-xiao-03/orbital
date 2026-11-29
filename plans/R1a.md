@@ -1,10 +1,11 @@
 # R1a Implementation Plan — engagement binding and Claude session continuity
 
-> **Status:** Revision 1, for your review. Nothing is implemented. Implementation starts only after you approve this plan and record the decisions in §5.3 and the permissions in §3.2.
+> **Status:** Revision 2, for your review. Nothing is implemented. Implementation starts only after you approve this plan, the technical recommendations in §5.6, and the permission requests in §3.2.
 > **Implements:** `specs/R1a.md` (R1a-01 … R1a-08, acceptance R1a-A1 … R1a-A7) · **Builds on:** R1 as implemented in `orbital_core.bridges` at `1ce58b8` · **Governed by:** `CONSTRICTION.md`, which overrides this plan, every decision in it and every permission recorded in it.
-> **Branch:** `dev/advance` · **Prepared:** 2026-11-28
-> **Plan family:** `plans/R1a.md` → `plans/R2.md` → `plans/R3.md` → `plans/R4.md`, implemented in that order. Each plan stands on its own. §16 lists what this plan leaves ready for the later ones, so that they extend it rather than rework it.
-> **Words used:** *bridge server* is the Claude-side process `orbital-bridge serve`; *coordinating agent* is Codex, which the specifications call the coordinator; *operator* is you.
+> **Branch:** `dev/advance` · **Revision 1:** `85d557d` (2026-11-28) · **Revision 2:** 2026-11-29, after your seven operator decisions (§5.1). §17 lists every significant correction.
+> **Plan family:** `plans/R1a.md` → `plans/R2.md` → `plans/R3.md` → `plans/R4.md`, released in that order. Each plan stands on its own; §16 lists what later plans extend.
+> **Labels used in this plan:** **Operator decision** (OD-n): settled by you on 2026-11-29. **Recommendation**: my technical proposal, awaiting your approval. **Assumption**: a fact not yet established, with the evidence that will settle it. **Request**: a future permission request, not granted. **Granted permission**: a permission you gave earlier, with its date. An operator decision marked *standing rule* is one you set before this revision, such as host-level operations being yours.
+> **Words used:** *host service* is `orbital-host`, the ORBITAL process on the machine that runs both sandboxes, outside them, under your own account; *executor* is `orbital-bridge serve` inside the Claude sandbox; *coordinating agent* is Codex, which the specification calls the coordinator; *operator* is you.
 
 ## Contents
 
@@ -13,77 +14,76 @@
 3. [Compliance with `CONSTRICTION.md` and verification permissions](#3-compliance-with-constrictionmd-and-verification-permissions)
 4. [Requirements traceability](#4-requirements-traceability)
 5. [Architecture and decisions](#5-architecture-and-decisions)
-6. [Domain model and status semantics](#6-domain-model-and-status-semantics)
+6. [Identities and domain model](#6-identities-and-domain-model)
 7. [Interfaces](#7-interfaces)
-8. [Bridge server behaviour](#8-bridge-server-behaviour)
+8. [Behaviour](#8-behaviour)
 9. [Package layout](#9-package-layout)
 10. [Implementation phases and commit plan](#10-implementation-phases-and-commit-plan)
 11. [Verification plan](#11-verification-plan)
 12. [Deployment changes for your sandboxes](#12-deployment-changes-for-your-sandboxes)
-13. [Risks and assumptions](#13-risks-and-assumptions)
+13. [Limitations, risks and assumptions](#13-limitations-risks-and-assumptions)
 14. [Out of scope](#14-out-of-scope)
 15. [Definition of done](#15-definition-of-done)
 16. [Forward compatibility with R2, R3 and R4](#16-forward-compatibility-with-r2-r3-and-r4)
-17. [Revision history](#17-revision-history)
+17. [Revision 2 corrections](#17-revision-2-corrections)
+18. [Revision history](#18-revision-history)
 
 ---
 
 ## 1. Summary
 
-R1 starts a fresh Claude Code session for every task: the task id doubles as the session id. R1a turns the bridge server into the keeper of one **engagement**: one bound Codex thread and one selected Claude conversation, in which ordinary tasks continue. Every change of conversation is decided by you, and only by you.
+R1 starts a fresh Claude Code session for every task. R1a gives ORBITAL one **engagement**: one bound top-level Codex thread and one selected Claude conversation in which ordinary tasks continue. Codex can propose a fresh conversation or a return to a retained one, but through ORBITAL only your explicit decision, enforced by a component the agents cannot write to, can make it happen. One path outside ORBITAL, inside the Claude sandbox, needs your decision (§13 K5).
 
-- **Engagement.** `orbital-control engagement create --codex-thread <C>` records a stable engagement id, the Codex thread it belongs to (or none, for CLI-only use) and the Claude working directory. The record lives in the Claude sandbox, survives restarts and reconnects, and is the only engagement the bridge server serves.
-- **Tasks are not sessions.** Each task keeps its own UUID for results, retries and timeouts. It runs as a turn of the selected session: `claude -p --resume <session>`, or `--session-id <new session>` for the first turn of a fresh one. The bridge server checks the session id Claude reports at start and at the end, records the dispatch evidence, and fails the task visibly on a mismatch.
-- **Your authority, signed.** Codex can only *propose* a create-and-select or a switch (a return is a switch). You decide with `orbital-control`, run on your host, outside both agent sandboxes. Every decision, creating and closing the engagement included, is a document you sign with your own SSH Ed25519 key (`ssh-keygen -Y sign`). The bridge server verifies it against the allowed signers it loaded at start and holds **no secret that can sign anything**; `orbital-control verify` re-checks every recorded decision on your host against your own copy of the trusted keys, so a trust file or store altered inside the Claude sandbox is detected. Requests to the operator listener are also authenticated with a separate operator transport key, which Codex never holds and which no child process of the bridge server ever receives.
-- **Applied once.** A decision names the engagement, the operation, the expected current session and selection revision, and the target. It must match its request, which must still match the current selection. It is consumed once. Denial, expiry, staleness and replay change nothing. A switch approved while Claude works waits until the work is over; it never cancels it.
-- **One working root.** Every path that can start Claude (R1 `submit`, the new `delegate`, session creation, recovery) goes through one execution slot. Processes left running by a task are tracked by a marker in their environment and must end before another session starts. A per-user lock stops a second bridge server, and `claude -p` runs that this server did not start are detected and hold all work.
-- **Recovery.** The binding, the revision, requests, signed decisions and per-task dispatch records are kept in SQLite (standard library). After a restart or a crash the bridge server reconciles before admitting new work, verifies every recorded decision's signature, and holds conflicting work when it cannot establish what happened. It never creates or selects a session by itself, and never adds a turn to recover a result.
-- **Published selection.** `GET /v2/selection` returns the active Codex thread, Claude session, revision, working state, pending request, holds and last transition; `GET /v2/transitions` returns the ordered history. Every task record carries its session and revision. R3 and R4 follow this record.
-- **R1 unchanged on the wire.** The v1 payloads, signing, results, exit codes and commands stay as they are. A v1 `submit` goes to the bound selection, or is rejected when that is not safe. Session operations use a separate `/v2/` interface, discovered through `GET /v2/capabilities`.
-- **Verification.** A temporary harness with a fake Claude Code covers every rule, including adversarial attempts at self-approval. Live Claude runs need your authorization (§3.2, at most 19). Codex is never logged in here: the live Codex parts of R1a-A1 … A7 are yours to run (§11.5).
+- **The authority lives on the host (OD-1).** A new **host service** runs on the machine that hosts both sandboxes, outside them, under your own account. It keeps the authoritative engagement binding, the trusted signers, every decision, the replay records and the task ledger. Codex reaches only the host service (the R1 URL, `host.docker.internal:8765`), never the Claude sandbox. The executor in the Claude sandbox accepts only commands authenticated as coming from the host service. A create, switch or return happens only after the host service has verified your signed decision for that exact intent.
+- **Tasks are not sessions.** Each task keeps its own UUID for results, retries and timeouts. It runs as a turn of the selected session: `claude -p --resume <session>`, or `--session-id <new session>` for the first turn of an approved fresh one. The executor checks the session id Claude reports at start and at the end; the host service records the dispatch evidence and fails the task visibly on a mismatch.
+- **Your decisions, signed and bound to what you saw.** `orbital-control` runs on your host and talks to the host service through a socket only your account can open. Each decision is a document you sign with your SSH key. It names the operation, engagement, source session and revision, target or fresh-session intent, purpose, brief digest, approval deadline and a one-use id. One approval covers a disclosed create-and-select; a return needs a fresh one. The approved bytes are checked again at dispatch.
+- **Applied once.** Denial, expiry, staleness and replay change nothing. A switch approved while Claude works waits; it never cancels work, and it expires, can be cancelled, and is re-validated before it applies.
+- **One working root.** Every path that can start Claude goes through one slot at the host service and one at the executor. A selection change is committed only after Claude Code itself reports the target session at launch. Processes a task leaves running stay under the executor and must end before another session starts. An uncertain launch holds conflicting work; a late notification never starts another root.
+- **One gap needs your decision (§13 K5).** A task's brief could ask Claude to launch another `claude` inside its own sandbox. Claude's tools run as the same user, in the same sandbox, as the session the executor supervises, so no host-side component can tell the two apart. The executor detects such a launch by process ancestry, but only afterwards, which does not meet OD-1. §13 K5 sets out the options and where each enforces; I recommend running Claude's tools in Claude Code's own sandbox with the provider unreachable from them, verified in Phase F.
+- **Recovery.** Intent is persisted at the host service before any provider side effect, and again by the executor before it launches. After a crash, a competing supervisor, disk pressure or a restored backup, the host service reconciles against the original operation, payload and target before admitting anything. It distinguishes a confirmed failure, a confirmed exit and an unknown outcome, and never adds a turn to recover a result.
+- **R1 kept on the wire, legacy access narrowed (OD-2).** v1 payloads, signing, results and exit codes are unchanged. v1 submissions are refused on an engagement bound to your Codex thread and accepted only on an explicitly enabled compatibility engagement.
+- **Verification.** A temporary harness with fake CLIs covers every rule, including adversarial ones. Live Claude runs need a separate grant from you (at most 19, §3.2); none is authorized yet. All live Codex verification is yours.
 
 ---
 
 ## 2. Starting point
 
-### 2.1 Project state on 2026-11-28
+### 2.1 Project state on 2026-11-29
 
 | Item | State |
 |---|---|
-| R1 | Implemented in `orbital_core` (46 modules including `orbital_core/__init__.py`; standard library only). Fix round 1 done. Your targeted dual-sandbox re-test (A-1 D-9, A-2 D-7, A-3 D-2) is still pending. |
-| Relocation | Done and verified: `orbital_core/`, import package `orbital_core`, distribution `orbital`, command `orbital-bridge` (`qas/R1-relocation.md`). |
-| Branch | `dev/advance`, clone-mode sandbox, 102 local commits not pushed. You fetch them with `git fetch sandbox-orbital.lab`. |
-| Environment | `.venv` (Python 3.14.10, SQLite 3.46.1) with ruff 0.17.6, mypy 2.4.1, pytest 9.2.0; uv Python 3.11.18 and 3.12.16 (SQLite 3.54.1); OpenSSL 3.5.9; OpenSSH 10.0; Claude Code 2.1.332; Codex CLI 0.172.0, **not logged in**. |
-| Temporary harnesses | `.tmp/relocation-verify/` (346 R1 tests, fake Claude). R1a gets its own under `.tmp/r1a/`. |
+| R1 | Implemented in `orbital_core` (46 modules including `orbital_core/__init__.py`; standard library only). Fix round 1 done. Your targeted re-test (A-1 D-9, A-2 D-7, A-3 D-2) is pending and is scheduled before any R1a code (§10, Phase 0.5). |
+| Branch | `dev/advance` at `2cc6407`: R1 code identical to `1ce58b8`, plus the four plan files. 106 local commits, not pushed. |
+| Environment | `.venv` (Python 3.14.10, SQLite 3.46.1); uv Python 3.11.18 and 3.12.16; OpenSSL 3.5.9; OpenSSH 10.0; Claude Code 2.1.332; Codex CLI 0.172.0, not logged in. |
 
 ### 2.2 What R1 does today that R1a changes
 
-Line numbers are those of `1ce58b8`. They match the ranges the spec cites for `e005938`, which was not consulted.
+Paths are relative to `orbital_core/bridges/`. Line numbers are those of `1ce58b8`; they match the ranges the spec cites for `e005938`, which was not consulted.
 
 | Behaviour | Where | Consequence for R1a |
 |---|---|---|
-| The client creates a fresh UUID per task | `client/bridge_client.py:62` | Kept: the task id stays the client's. It is no longer a session id. |
-| The executor passes the task id to `--session-id` | `executor/utils/claude_code_executor.py:38-43`, `executor/claude_code_executor.py:67` | Replaced: the session id comes from the selection; `--resume` continues it. |
-| `--resume`, `--continue` and `--session-id` are refused in `claude_args` | `server/server_config.py:40-50` | Kept and widened: the bridge server alone sets session flags (§8.5). |
-| The registry is in memory; `admit` rejects a second task while one runs | `server/task_registry.py:45-72` | Records become persistent. The single-slot rule moves to the session controller, which also covers creation, leftovers and recovery. |
-| One worker per server; a crash orphans the Claude process; descendants are tracked only in memory and terminated only on timeout or cancellation | `server/task_supervisor.py:33-81`; `executor/process_runner.py`; `plans/R1.md` §10 | Dispatch records persist; each run carries a marker in its environment; restart reconciles orphans and leftovers (§8.5, §8.6). |
-| The v1 health body must equal `{"service": "orbital-bridge", "protocol_version": "1"}` exactly | `client/utils/bridge_client.py:112-121` | The health route stays byte-for-byte; discovery is a new route. |
-| Error codes and result keys are decoded strictly by v1 clients | `models/error_code.py`, `models/task_result.py:86` | v1 routes never carry a new code or key (§7.5). |
-| Authentication: one key, protocol header `1`; every response carries `Connection: close` | `auth/utils.py:11`, `auth/message_authenticator.py:117`; `server/request_handler.py` | Unchanged for the bridge listener. The shared request base gains a per-listener connection policy for later listeners (§16). |
+| The client creates a fresh UUID per task | `client/bridge_client.py:62` | Kept: the task id stays the client's; it is no longer a session id. |
+| The executor passes the task id to `--session-id` | `executor/utils/claude_code_executor.py:38-43`, `executor/claude_code_executor.py:67` | Replaced: the session id comes from the host service's selection; `--resume` continues it. |
+| Codex reaches the Claude sandbox's server directly; that server decides everything | R1 topology, `plans/R1.md` §5 | Replaced: Codex reaches only the host service; the executor in the Claude sandbox acts only on commands authenticated as the host service's. |
+| `--resume`, `--continue`, `--session-id` refused in `claude_args` | `server/server_config.py:40-50` | Kept and widened (§8.5). |
+| The registry is in memory; `admit` rejects a second task while one runs | `server/task_registry.py:45-72` | Admission moves to the host service; the executor's registry becomes its persistent local dispatch record. |
+| A crash orphans the Claude process; descendants are tracked only in memory and terminated only on timeout or cancellation | `server/task_supervisor.py:33-81`; `executor/process_runner.py` | The executor becomes a child subreaper, so every process a run starts stays under it; runs also carry a marker; leftovers and orphans are found and reconciled (§8.5, §8.6). |
+| The v1 health body must be exactly `{"service": "orbital-bridge", "protocol_version": "1"}`; v1 codes and keys are decoded strictly | `client/utils/bridge_client.py:112-121`; `models/error_code.py`; `models/task_result.py:86` | The host service answers v1 byte-for-byte; v1 routes never carry a new code or key. |
+| One key for everything, held in both sandboxes | `auth/`, `plans/R1.md` §9 | Separate credentials by role (§5.2): a coordinator credential for Codex, an executor link key, your signing key; none of the privileged ones reaches an agent. |
 
 ### 2.3 Facts established while planning
 
-No provider account was used. Claude Code was asked only for `--version` and `--help`, which make no API call. Codex was not run: its offline JSON schema (generated on 2026-11-28 and kept in `.tmp/setup-20261128/`) and the strings of the installed binary were read. Two local mechanisms were tried in `.tmp/plans-20261128/checks/`.
+No provider account was used. Claude Code was asked only for `--version` and `--help`. Codex was not run: its offline schema and the strings of its installed binary were read. Local mechanisms were tried in `.tmp/plans-20261128/checks/`.
 
-| Fact | Source | Use in this plan | Confirmed by |
+| Fact | Source | Use | Status |
 |---|---|---|---|
-| Claude Code 2.1.332 has `-r/--resume <id>`, `--session-id <uuid>`, `--fork-session`, `--output-format stream-json` (with `--verbose`), `--input-format stream-json`, `--no-session-persistence`, `--bg`, `--worktree`, `--remote-control`, `--settings` | `claude --help` | Dispatch by exact id (§8.2); deny-list (§8.5) | Phase F |
-| Transcripts are JSONL files under `~/.claude/projects/<cwd with every non-alphanumeric character replaced by ->/<session>.jsonl`. User records carry `sessionId`, `promptId`, `turnPromptId`, `turnPosition`, `isSidechain`, `entrypoint` (`sdk-cli` for `-p`); `queue-operation` records mark enqueue and dequeue | The transcripts of the 5 authorized runs of 2026-11-28 | Read-only evidence for adoption and reconciliation, never authoritative alone (§8.6) | Phase F |
-| Codex thread ids are UUIDv7; threads carry `parentThreadId` for subagents | Offline app-server schema, 0.172.0 | Validation of the bound thread id (§6) | — |
-| The string `CODEX_THREAD_ID` occurs in the Codex 0.172.0 binary, next to `CODEX_TOOL_CALL_ID` | Static inspection of the installed binary | The client reads the thread id from it when present (§7.7) | You (§11.5 S-0) |
-| `ssh-keygen -Y sign -n <namespace>` signs standard input; `-Y verify -f <allowed signers> -I <principal> -n <namespace>` accepts it, and refuses changed content or another namespace (exit 255) | Local check, OpenSSH 10.0 | Signed decisions (D2) | Done |
-| An allowed-signers line with `valid-before=` stops accepting signatures verified after that time, while `-Y verify -O verify-time=<time>` still accepts the same key's earlier signatures | Local check, OpenSSH 10.0 | Revocation and rotation without invalidating past decisions (D2, §8.6) | Done |
-| After `prctl(PR_SET_DUMPABLE, 0)`, another process of the same user gets `PermissionError` reading `/proc/<pid>/environ`; `cmdline` stays readable; root is not stopped | Local check, Python 3 | Hardening of the bridge server (D18) | Done |
+| Claude Code 2.1.332 has `-r/--resume <id>`, `--session-id <uuid>`, `--fork-session`, `--output-format stream-json` (with `--verbose`), `--no-session-persistence`, `--bg`, `--worktree`, `--remote-control`, `--settings`, `--append-system-prompt`, `--system-prompt-snapshot` | `claude --help` | Dispatch by exact id; deny-list | Behaviour confirmed in Phase F |
+| Transcripts are JSONL under `~/.claude/projects/<cwd with every non-alphanumeric character replaced by ->/<session>.jsonl`; user records carry `sessionId`, `promptId`, `turnPosition`, `isSidechain` | Transcripts of the authorized runs of 2026-11-28 | Evidence only (agent-writable) | Phase F |
+| Codex thread ids are UUIDv7; threads carry `parentThreadId` | Offline schema 0.172.0 | Thread-id format | — |
+| `CODEX_THREAD_ID` occurs in the Codex binary | Binary strings | A hint, never an authentication (D9) | **Assumption**: you confirm in S-0 |
+| The Codex binary contains `shell_environment_policy`, `default_excludes` and the patterns `*KEY*`, `*SECRET*`, `*TOKEN*` | Binary strings | Codex probably strips variables such as `ORBITAL_BRIDGE_KEY` from its shell tool; the coordinator credential is therefore read from a file (§7.8) | **Assumption**: you confirm in S-0 |
+| `ssh-keygen -Y sign/verify` signs and verifies standard input; a changed byte or another namespace fails; `valid-before=` on an allowed-signers line stops new signatures verifying while `-O verify-time=` still verifies earlier ones | Local checks, OpenSSH 10.0 | Signed decisions, revocation without invalidating history | Done |
+| A process made non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`) hides its environment from other processes of the same user; root is not stopped | Local check | Executor hardening | Done |
 
 ---
 
@@ -93,24 +93,30 @@ No provider account was used. Claude Code was asked only for `--version` and `--
 
 | Rule | How |
 |---|---|
-| Layout | All code goes into `orbital_core/bridges/` (§9). No `src/`, no wrapper directories. No Swift in R1a. |
-| Git commands | Only `git add`, `git commit`, `git var GIT_AUTHOR_IDENT` (to check the identity before committing), read-only `git log`/`git show`/`git diff`/`git status`, and `git archive` of a commit of this branch (§11.2). Never `config`, `push`, `branch`, `checkout`, `switch`; `reset` only with your explicit permission. No other branch is consulted. |
-| Commits | One file and one whole-file operation per commit: `add:`, `change:`, `remove:`. Code and documentation never share a commit; each functional implementation is committed on its own (§10). |
-| Implementation structure | One component per file; static helpers in the component's `utils.py` (or `utils/` with one module per owning file); host-side Python only. |
-| Tests | Every harness is temporary, under `.tmp/r1a/`, never committed and never deleted. No permanent suite unless you ask for one. Reports name exactly what ran (§11.7). |
-| Temporary files | Only under `.tmp/r1a/`. Nothing in `/tmp` or the session scratchpad. Nothing removed. The bridge server's own run-time state (its database, its lock file, and the prompt files it removes after settling a task) is program state, not a temporary file of mine. |
-| Conflicts | If a step needs a prohibited operation, I stop it and report; no workaround. |
+| Layout | Python only, in `orbital_core/`: the existing `bridges/` plus two new components beside it, `host/` (the host service) and `control/` (your command). No wrapper directories. |
+| Git | Only `git add`, `git commit`, `git var GIT_AUTHOR_IDENT`, read-only `git log`/`show`/`diff`/`status`, and `git archive` of a commit of this branch. Never `config`, `push`, `branch`, `checkout`, `switch`, nor another operation to the same effect; `reset` only with your explicit permission; no other branch. |
+| Commits | One file and one whole-file operation per commit (`add:`, `change:`, `remove:`); code and documents separate. |
+| Structure | One component per file; static helpers in the component's `utils.py`; producer and consumer of every changed message change in the same phase. |
+| Tests | Temporary harnesses only, under `.tmp/r1a/`, never committed or deleted. The permanent host-side integration harness named in the specs is a separate component, not part of this plan. |
+| Temporary files | Only under `.tmp/r1a/`; nothing removed. Run-time state of the host service and the executor is program state, not a temporary file of mine. |
 
-### 3.2 Verification permissions requested
+### 3.2 Verification permissions
 
-The R1 permissions were scoped to R1, and the 5 runs authorized for the relocation are used up. Nothing below is assumed.
-
-| # | Subject | Request | If declined |
+| # | Subject | Status | Content |
 |---|---|---|---|
-| P1 | Your Claude account | Bounded live `claude` runs in this sandbox: **at most 9** in Phase F and **at most 10** in Stage R (§11.1). Minimal prompts in scratch workdirs under `.tmp/r1a/`. Credentials are never read, printed or copied. | Phase F and Stage R are skipped. The contract assumptions are then confirmed only by your acceptance run, and §11.6 reports them as unverified. |
-| P2 | Codex CLI | Offline use only, as approved on 2026-11-28: reading the installed files, `codex --help`, `codex app-server generate-json-schema`. No login, no OpenAI account, no live run. | — |
-| P3 | Live Codex verification | Done by you, in your Codex sandbox (§11.5). I prepare the procedure and the evidence list. | — |
-| P4 | Host-level sandbox operations and your host | Done by you only (publishing ports, policy, the operator's Python and SSH key on your host). I never run `sbx` or `docker`. | — |
+| P1 | Your Claude account | **Request — not granted** (OD-5) | A separate grant before any developer-run live Claude testing for R1a, with a ceiling of **19 runs** (Phase F at most 9, Stage R at most 10), retries included. Run as defined in §3.3. Credentials are never read, printed or copied. If not granted, Phase F and Stage R are skipped and §11.6 reports the provider contract as unverified. |
+| P2 | Codex CLI | **Granted permission** (2026-11-28), offline only | Reading the installed files, `codex --help`, `codex app-server generate-json-schema`. No login, no account, no live run. |
+| P3 | Live Codex verification | **Operator decision OD-5**: performed by you | Every step that needs a logged-in Codex (§11.5). I prepare the procedures and evidence lists. |
+| P4 | Host-level operations | **Operator decision** (standing rule): performed by you | Publishing ports, network policy, installing Python and OpenSSH on your host, creating your signing key. I never run `sbx` or `docker`. |
+
+### 3.3 What counts as a live run (OD-5)
+
+| Counted as one run | Not a run |
+|---|---|
+| Each start of a `claude` process I initiate that can send a prompt to the provider (`claude -p …`), whether it succeeds, fails before the API, or is a retry | `claude --version`, `claude --help` |
+| Each prompt submitted into an interactive Claude process (R3) | Starting an interactive process without submitting a prompt |
+| | Subagents spawned inside a run (part of that run) |
+| | Token use: recorded per run from the provider's own report, never a ceiling unit |
 
 ---
 
@@ -120,14 +126,14 @@ The R1 permissions were scoped to R1, and the 5 runs authorized for the relocati
 
 | Req | Short form | Design element | Verified by |
 |---|---|---|---|
-| R1a-01 | Stable engagement; bind Codex thread and selected Claude root; operator starts or selects the first session; Codex's first creation uses the same path; reattach recovers the binding; no workaround through another engagement or client | `Engagement` record; `orbital-control engagement create`, `select`, `create`; Codex thread check on every v2 request; one open engagement per scope (§6.1, §8.1) | UT-ENG; IT-01a, IT-02, IT-07; S-1, S-7 |
-| R1a-02 | Distinct task id; ordinary tasks as turns of the selected session by verified provider id; record task, session, Codex thread, dispatch evidence; resume across CLI processes; fail visibly on mismatch; exact identity even if a newer conversation exists | `--session-id`/`--resume` dispatch; stream-json `init` and `result` session checks; persisted dispatch record (§8.2) | Phase F F-1 … F-5; UT-DISP; IT-01; L-1; S-1 |
-| R1a-03 | Operator-only interface; Codex requests create-and-select or switch; show current, target, purpose, next input; one decision covers create plus immediate selection; each later switch separately; continuing needs no approval; nothing else grants consent | Operator listener and transport key; signed decisions; `orbital-bridge propose`; `orbital-control show/approve/deny` (§5.1, §7.3, §8.3) | UT-DEC; IT-02, IT-03; S-2, S-3 |
-| R1a-04 | Bind the decision; consume once; denial, expiry, stale and replay change nothing; serialize; commit only when old idle and target verified; retain last confirmed selection on failure or doubt; no double creation; fresh session starts from the brief; return restores history | Decision = request = current; one-use decision ids; deferred application; activation verified by the `init` event; session id allocated and persisted before launch (§8.3, §8.4) | UT-DEC, UT-SEL; IT-02 … IT-06; L-2, L-3; S-2, S-3, S-5 |
-| R1a-05 | One executing top-level Claude session across every path; defer transitions until quiescent; approval does not cancel work; idle sessions use no slot; subagents belong to their parent; old-root work resolved first; forks are creations | One execution slot; dispatch marker and leftover scan; foreign-run scan; deny-list of session-changing flags (§8.5) | UT-SLOT; IT-04, IT-05; L-4; S-4 |
-| R1a-06 | Persist binding, revision, decisions, dispatch info; exclude a second server; reconcile after restart and crash; report and hold on doubt; nothing creates or selects silently; never a second turn to recover | SQLite store; per-user lock; startup reconciliation with signature verification; holds and `orbital-control recover` (§8.6) | UT-REC; IT-05, IT-08; L-5, L-6; S-5 |
-| R1a-07 | Versioned query of the active state; ordered transitions; stamped work; stale requests rejected; history browsing leaves the selection alone | `GET /v2/selection`, `/v2/transitions`, `/v2/sessions`; stamps on every task record; revision checks on tasks, requests and decisions (§7.2, §7.4) | UT-SNAP; IT-06; S-6 |
-| R1a-08 | Strict v1 kept; separate versioned interface; legacy submit routed only to the bound selection or rejected; old clients cannot change sessions; discovery before dispatch on old servers; no invented Codex thread; network-only model | v1 routes unchanged; `/v2/capabilities`; v1 routing and code mapping; the engagement's legacy policy; client pre-check (§7.1, §7.5) | V1-REG; IT-06, IT-07; SA-1a; S-6, S-7 |
+| R1a-01 | Stable engagement; bind the Codex thread and the selected Claude root; operator starts or selects the first session; Codex's first creation uses the same path; reattach recovers the binding; no workaround through another engagement or client | Engagement record and coordinator credential at the host service; `orbital-control engagement create`, `select`, `create`; thread hint checked against the binding (§5.3, §8.1) | UT-ENG; IT-01a, IT-02, IT-07; S-1, S-7 |
+| R1a-02 | Distinct task id; ordinary tasks as turns of the selected session by verified provider id; record task, session, Codex thread, dispatch evidence; resume across CLI processes; fail visibly on mismatch; exact identity even if a newer conversation exists | Host task ledger; executor dispatch by `--session-id`/`--resume`; stream-json `init` and `result` checks (§8.2) | Phase F; UT-DISP; IT-01; L-1; S-1 |
+| R1a-03 | Operator-only interface; Codex requests create-and-select or switch; show current, target, purpose, next input; one decision covers create plus immediate selection; each later switch separately; continuing needs no approval; nothing else grants consent | Operator socket at the host service; signed decision bound to the displayed intent (§6.4, §8.3) | UT-DEC; IT-02, IT-03; S-2, S-3 |
+| R1a-04 | Bind and consume the decision once; denial, expiry, staleness, replay change nothing; serialize; commit only when the old root is idle and the target verified; retain the last confirmed selection on failure or doubt; no double creation; fresh session from the brief; return restores history | Decision = request = current; one-use ids; deferred application with expiry, cancellation, re-validation; approved bytes verified at dispatch; session id allocated and persisted before launch; commit only when Claude Code reports the target at launch (§8.3, §8.4) | UT-DEC, UT-SEL; IT-02 … IT-06; L-2, L-3; S-2, S-3, S-5 |
+| R1a-05 | One executing top-level Claude session across every path; defer transitions until quiescent; approval does not cancel work; idle sessions use no slot; subagents under their parent; old-root work resolved first; forks are creations | Host slot and executor slot; ancestry under a child subreaper, leftovers, foreign and nested runs; deny-list; prevention of in-sandbox launches per your choice (§8.5, §13 K5) | UT-SLOT; IT-04, IT-05; L-4; S-4 |
+| R1a-06 | Persist binding, revision, decisions, dispatch information; exclude a second server; reconcile after restart and crash; report and hold on doubt; nothing creates or selects silently; never a second turn to recover | Host store (authoritative) and executor store (evidence); locks and epochs; reconciliation; holds; tombstones (§8.6) | UT-REC; IT-05, IT-08, IT-09; L-5, L-6; S-5 |
+| R1a-07 | Versioned query of the active state; ordered transitions; stamped work; stale requests rejected; history browsing leaves the selection alone | `GET /v2/selection`, `/v2/transitions`, `/v2/sessions` at the host service; stamps; revision checks on tasks, requests and decisions (§7.6) | UT-SNAP; IT-06; S-6 |
+| R1a-08 | Strict v1; separate versioned interface; legacy submissions only to the bound selection or rejected; old clients cannot change sessions; discovery before dispatch on old servers; no invented thread; network-only model | v1 served byte-for-byte by the host service; v1 submissions only on compatibility engagements (OD-2); `/v2/capabilities`; client pre-check (§7.7) | V1-REG; IT-06, IT-07; SA-1a; S-6, S-7 |
 
 ### 4.2 Acceptance
 
@@ -135,586 +141,574 @@ The R1 permissions were scoped to R1, and the 5 runs authorized for the relocati
 |---|---|---|
 | R1a-A1 | IT-01 (fixture memory), L-1 (real recall) | S-1 with real Codex thread C |
 | R1a-A2 | IT-02, L-2 | S-2 |
-| R1a-A3 | IT-03 (including adversarial self-approval), L-3 | S-3 (Codex and Claude both attempting it) |
+| R1a-A3 | IT-03 (adversarial self-approval), L-3 | S-3 |
 | R1a-A4 | IT-04, L-4 | S-4 |
-| R1a-A5 | IT-05, L-5, L-6 | S-5 |
-| R1a-A6 | IT-06 (old server from `git archive 1ce58b8`) | S-6 |
+| R1a-A5 | IT-05, IT-09, L-5, L-6 | S-5 |
+| R1a-A6 | IT-06 (old server from `git archive 1ce58b8`; compatibility engagement) | S-6 |
 | R1a-A7 | IT-07 (fixture thread ids, labelled as such) | **S-7 only**: it needs live Codex |
+
+The **A → B → A** case runs through A1–A3: two tasks share context in A; an explicitly approved fresh B receives only its authorized brief; a separate decision returns to A and recovers A's history; the Codex thread stays C throughout.
 
 ---
 
 ## 5. Architecture and decisions
 
-### 5.1 Topology (with the recommended D2-A and D3-A)
+### 5.1 Operator decisions
+
+Your seven decisions of 2026-11-29, recorded once here for the whole plan family. They are settled; they are neither recommendations nor permissions. Each later plan repeats those that apply to it.
+
+| OD | Your decision (2026-11-29) | Applies in |
+|---|---|---|
+| OD-1 | **Host-enforced session authority.** A host-controlled component enforces your explicit permission **before** Codex can create or switch a top-level Claude session. One approval may cover a clearly disclosed create-and-select; a later return needs fresh approval. A verifier and authoritative records under the agent's writable identity, audited afterwards, do not satisfy this. | R1a §5.2–§5.5, D2, D3, §8.3, §8.4; R2, R3, R4 (no other authority path) |
+| OD-2 | **Legacy v1 access.** v1 submissions are rejected on an engagement bound to your Codex thread and permitted only on explicitly enabled compatibility engagements, with strict v1 wire compatibility and a tested permitted path. | R1a D7, D16, §7.7; R2-A4; R3 interactive mode |
+| OD-3 | **Takeover deadline.** The original absolute execution deadline continues during human takeover, handback and monitor disconnection; only your explicit extension changes it, recorded with actor and new deadline. | R1a's absolute `deadline_at`; R3 §6.5; R4 §8.2 |
+| OD-4 | **Quota after reset.** Refresh from a documented non-billable source when available; otherwise show the timestamped last reading as stale until ordinary activity supplies a fresh value; never start a paid turn solely to update the display. | R3 D19, §8.1 |
+| OD-5 | **Verification permissions.** A separate grant before developer-run live Claude testing for each release; ceilings R1a 19, R2 13, R3 16, R4 4, retries counted; runs defined (§3.3); no live Claude run authorized yet; you perform all live Codex verification; the R2 logged-out Codex skill-discovery probe permitted at its planned stage with isolated configuration, no inherited provider credentials and no provider network. | Every plan's §3; R2 P2 |
+| OD-6 | **Swift dependency.** One pinned SwiftTerm dependency, conditional on an early genuine macOS build and terminal smoke test. | R3 D2, Phase F-M |
+| OD-7 | **Remote deployment.** Start local-only; enable remote listening only after you select a private LAN or VPN interface and allowed network. Full R4 acceptance needs separate evidence on Fedora and Ubuntu and the two-Mac scenarios; unavailable hardware or unperformed runs are recorded as pending. | R4 D10, §7.1, §12.5, §14 |
+
+In R1a, OD-1, OD-2 and OD-5 shape the design directly; OD-3 is prepared by recording every task's deadline as an absolute time.
+
+### 5.2 Topology and trust boundaries
 
 ```
-Your host (outside both sandboxes)
-  orbital-control  ── operator transport key (HMAC) · your SSH key (signs) · your trusted signers (verifies)
-        │  http://127.0.0.1:8766  (a port you publish on the host loopback only)
-        ▼
-Codex sandbox                                         Claude sandbox
-  Codex CLI, thread C                                   orbital-bridge serve  (the bridge server, non-dumpable)
-    shell tool: orbital-bridge delegate / propose / …     ├─ bridge listener   0.0.0.0:8765   bridge key
-      CODEX_THREAD_ID=C (read, never invented)            │    /v1/* (R1, unchanged)   /v2/* (sessions)
-        │  HTTP + HMAC (bridge key), via the proxy         ├─ operator listener 0.0.0.0:8766   operator transport key
-        └──────── host.docker.internal:8765 ──────────────▶│    reads; /v2/operator/* (decisions verified with
-                                                          │    ssh-keygen -Y verify against the allowed signers)
-                                                          ├─ SessionController (one lock, one execution slot)
-                                                          ├─ store  ~/.local/state/orbital/bridge/bridge.sqlite3
-                                                          ├─ lock   /tmp/orbital-bridge-<uid>.lock
-                                                          └─ ClaudeCodeExecutor
-                                                               claude -p --output-format stream-json --verbose
-                                                                      --resume <S> | --session-id <new S>
-                                                               env: no ORBITAL_* key; ORBITAL_DISPATCH_ID=<task>
+Your host, outside both sandboxes, your account
+  orbital-control ──(Unix socket, mode 0600, only your account)──▶ orbital-host serve   (the host service)
+    signs decisions with ~/.ssh/orbital_operator                    ├─ SessionAuthority: binding, trusted signers,
+                                                                    │    decisions, replay records, task ledger, slot
+                                                                    ├─ store <host state>/authority.sqlite3
+                                                                    ├─ agent gateway   127.0.0.1:8765  coordinator credential
+                                                                    │    /v1/* (compatibility engagements only)  /v2/*
+                                                                    └─ executor link ─▶ 127.0.0.1:8775  executor key, epoch, sequence
+                         ▲                                                                       │
+     host.docker.internal:8765 (policy allows only 8765)                         published port (host loopback only)
+                         │                                                                       ▼
+Codex sandbox                                                    Claude sandbox
+  Codex CLI, thread C                                              orbital-bridge serve  (the executor, non-dumpable)
+    shell tool: orbital-bridge delegate / propose / …                ├─ listener <eth0>:8775: host commands only 
+    credential: ~/.config/orbital/coordinator.credential             ├─ dispatch store (evidence, not authority)
+    CODEX_THREAD_ID: a hint, never proof                             └─ claude -p --output-format stream-json --verbose
+                                                                          --resume <S> | --session-id <new S>
+                                                                          env: no ORBITAL_* credential; ORBITAL_DISPATCH_ID
 ```
 
-- The Codex sandbox reaches only the published bridge port, as in R1; its network policy never allows 8766. The operator port is published only to your host's loopback.
-- The bridge server holds the bridge key and the operator **transport** key, as R1 holds its key, and removes both from its own environment once loaded. It never holds a key that can sign a decision. It makes itself non-dumpable at start, so Claude's tools, running as the same user, cannot read its memory, and every process it starts (Claude Code, `ssh-keygen`, `claude --version`) gets an environment without any `ORBITAL_*` key.
+| Path | Who | Credential | Never holds |
+|---|---|---|---|
+| Codex sandbox → host gateway (`host.docker.internal:8765`, through the sandbox proxy) | Codex's shell tool | The engagement's **coordinator credential** (propose, delegate, read; it cannot decide) | Operator signing key, executor key |
+| Host service → executor (`127.0.0.1:8775`, a port you publish on the host loopback only) | The host service | The **executor key** (R1's HMAC scheme, both directions); every command carries the executor epoch and a sequence number | Operator signing key, coordinator credential |
+| You → host service (Unix socket) | `orbital-control` on your host | Your OS account, and your **SSH signing key** for decisions | — |
+| Claude sandbox → anything ORBITAL | nobody: the executor only answers | — | Every ORBITAL credential (scrubbed from Claude's environment) |
 
-### 5.2 Main sequences
+The Codex sandbox's network policy allows only port 8765; the executor's port is never allowed there, and would still demand the executor key. Neither sandbox ever holds your signing key, the trusted signers, or the host store.
 
-**Ordinary task (R1a-02).** `delegate` reads `/v2/selection` (engagement E, session A, revision n), then posts `/v2/tasks` with `expected_session_id = A` and `expected_selection_revision = n`. The bridge server checks E, the Codex thread, A and n, takes the slot, persists the dispatch record, launches `claude --resume A`, verifies `init.session_id == A`, and settles on the final `result` (whose `session_id` must also be A). Codex polls `/v2/tasks/<id>`.
+### 5.3 Where authority and evidence live
 
-**Create and select (R1a-03/04).** `propose create --purpose … --brief-file …` creates a pending request bound to (E, A, n). You run `orbital-control show <id>`, then `approve <id>`, which signs the decision on your host. The bridge server verifies the signature and that decision, request and current selection agree; it allocates B and persists it with the decision; once A is quiescent it launches the brief with `--session-id B`. When the `init` event reports B, it commits revision n+1 (A → B) and the brief runs on as B's first task. If no `init` arrives, A stays selected and the failure, or the doubt, is published.
+| Record | Component | Location | Writable by |
+|---|---|---|---|
+| Host service and `orbital-control` code, interpreter and configuration | Your host | A release copy of the commit outside every directory mounted into a sandbox (for example `~/.local/share/orbital/releases/<commit>`), never a checkout a sandbox mounts; both refuse to run from inside a listed mount (§8.6) | Your account only |
+| Engagement binding (thread, mode, coordinator credential id, workdir) | Host service | `<host state>/authority.sqlite3` | Your account only |
+| Trusted signers | Host service | `<host state>/trusted_signers` (OpenSSH allowed-signers format) | Your account only |
+| Decisions (signed bytes, outcome), requests, transitions, selection and revision | Host service | host store | Your account only |
+| Replay records: consumed decision ids, command ids and sequence numbers, task tombstones (id, payload digest, target, outcome class) | Host service | host store, never pruned | Your account only |
+| Task ledger (authoritative status and result) | Host service | host store | Your account only |
+| Dispatch evidence (pid, start time, boot id, `init`, result line, leftovers), applied-command log, executor epoch | Executor | `~/.local/state/orbital/executor/dispatch.sqlite3` in the Claude sandbox | The Claude sandbox's user, so evidence only |
+| Transcripts | Claude Code | Claude sandbox | The Claude sandbox's user, so evidence only |
 
-**Return (R1a-03/04).** A return is a new `propose switch A`, decided and signed separately. On approval the bridge server verifies that A's history still exists and commits n+2 (B → A). The next task resumes A with A's own history.
+### 5.4 What prevents what
 
-### 5.3 Decisions
+| Unauthorized action | Prevented by | How | Remaining limitation and the proof that would resolve it |
+|---|---|---|---|
+| Codex creates, switches or returns a session without your decision | **Host service** | Codex's only route is the gateway; session changes need a decision verified there against trusted signers kept on your host; the executor executes only commands authenticated with the executor key, which the Codex side never holds and cannot reach | The indirect path, a task asking Claude to launch `claude` inside its own sandbox, is two rows below |
+| Codex or Claude approves something itself | **Host service** | Decisions enter only through the Unix socket of your account and must carry a valid signature from a trusted signer | — |
+| Codex runs work in another session, with a stale revision, or after a transition | **Host service** | Admission checks binding, mode, slot and expected revision | — |
+| A v1 client submits to your thread-bound engagement | **Host service** | Refused (OD-2) | — |
+| A task's brief, written by Codex, makes Claude launch another top-level `claude` inside its own sandbox, or Claude alters the executor | **Not prevented** in the base design; **your decision pending** (§13 K5) | Detected: the executor is a child subreaper, so every process a task starts stays under it whatever it does to its environment or parentage; any Claude Code process under the executor other than the task's own root is a `nested_run`, and any new Claude Code process outside it is a `foreign_run`, each opening a hold. Claude's Bash is denied `claude` through `--settings`, a best-effort guard that a command not starting with `claude` bypasses | Detection comes after the launch, so OD-1 is not met for this path. The executor runs as the agent's user, whom Docker Sandboxes usually allow `sudo`, so the agent can also evade detection. §13 K5 lists the options and the proof each needs. |
+| A second thread in the Codex sandbox claims thread C | **Not cryptographically prevented** | The authenticated party is the engagement's coordinator credential; the thread id is a hint (D9) | **Proof needed:** a provider attestation of the calling thread. R3's Codex probe (F-C) checks whether the app-server's command-execution records could supply one, and R3's Phase F revision decides whether to build a check on them; open until then |
 
-| # | Decision | Options | Recommendation | Your decision |
-|---|---|---|---|---|
-| D1 | Persistent store | **A:** SQLite (`sqlite3`, standard library; WAL, `synchronous=FULL`, one connection behind the controller's lock). **B:** JSON files with atomic rename. | **A.** Transactions make "persist, then launch" and "commit revision and record decision together" atomic. No dependency; R2 and R3 add tables through numbered migrations. | |
-| D2 | What makes a decision yours | **A:** each decision (creating and closing the engagement, approvals, denials, changes you initiate, recovery resolutions) is a canonical JSON document signed with your SSH Ed25519 key through `ssh-keygen -Y sign -n orbital-decision@v1`. The bridge server verifies it with `ssh-keygen -Y verify` against the allowed-signers file it loaded at start (`ORBITAL_OPERATOR_SIGNERS`; its fingerprint is published), stores the signed bytes unchanged, and records the signer's principal as `decided_by`. On your host, `orbital-control verify` re-verifies every recorded decision against **your own copy** of the trusted keys and compares the fingerprints. The operator listener additionally requires the operator transport key on every request. **B:** the operator transport key alone. | **A.** The bridge server shares Claude's sandbox and user: with B, Claude's tools could approve by finding that key. With A, nothing in either sandbox can produce your signature. An agent that deliberately alters the allowed-signers file or the store inside its own sandbox can make the bridge server accept another key, and no design that runs in that sandbox can prevent it; `orbital-control verify` on your host detects every decision your trusted keys did not sign. One principal per person and device; revocation and rotation set `valid-before=` on a key's line, and past decisions are verified as of their `decided_at` (§8.6). Needs OpenSSH with `-Y` signing and `verify-time` (OpenSSH 10.0 here) in the Claude sandbox and where you run `orbital-control`; the bridge server checks at start. | |
-| D3 | Where you run `orbital-control` | **A:** your host: Python ≥ 3.11, OpenSSH and a copy of the repository there; the bridge server's operator listener bound on all interfaces (`ORBITAL_OPERATOR_HOST=0.0.0.0`, needed for any published sandbox port) and published by you to the host loopback only. **B:** a third sandbox used only by you, with no agent in it, allowed to reach 8766. **C:** a terminal of yours inside the Claude sandbox, against `127.0.0.1:8766`. | **A.** It keeps your signing key out of both agent sandboxes, which D2-A needs; R3's host service later lives in the same place. C works only with D2-B and its limitation. | |
-| D4 | Claude output format | **A:** `--output-format stream-json --verbose`; only the `init` and final `result` lines are kept. **B:** `--output-format json`; the id is verified only at the end. | **A.** The `init` line verifies the session at launch, so a new session is committed as soon as it exists, and a mismatch stops before work is attributed to it. The success rule on the final `result` object is R1's, unchanged. | |
-| D5 | Prompt delivery | **A:** write the prompt to a private file in the state directory and give it to Claude as stdin. **B:** R1's pipe writer thread. | **A.** If the bridge server dies mid-write, a pipe hands Claude a truncated prompt; a file never does. | |
-| D6 | A switch approved while Claude works | **A:** record the decision as *deferred*; refuse new dispatches until the work is quiescent, then apply it. **B:** reject the approval; you approve again later. | **A.** Both satisfy "reject or defer"; A keeps your decision and never cancels work. | |
-| D7 | A v1 `submit` that cannot be routed safely (no selection, hold, pending transition, the engagement's policy) | **A:** verified `409 server_busy` with a message saying why. **B:** `400 invalid_request`. | **A.** `server_busy` is a v1 code meaning "not now", which is accurate; the request is not malformed. | |
-| D8 | Execution scope | One bridge server per sandbox user: an exclusive `flock` on `/tmp/orbital-bridge-<uid>.lock`, a path derived only from the user id (opened without following links; refused if owned by another user), whatever `HOME` or state directory is configured. | As stated. It stops accidental double starts; a different user account is a different scope. | |
-| D9 | Codex thread id on the client | `--codex-thread`, else `ORBITAL_CODEX_THREAD_ID`, else `CODEX_THREAD_ID`, else none. Never generated. | As stated. A missing id is sent as `null`, never invented (R1a-08). | |
-| D10 | Engagement bootstrap | **A:** you create the engagement with `--codex-thread C` (from Codex's `/status`, or `printenv CODEX_THREAD_ID` in Codex), or `--no-codex-thread` for CLI-only use. **B:** the first Codex request claims an unbound engagement, pending your approval. | **A.** Explicit and simple; no agent can initiate an engagement. | |
-| D11 | Codex subagent threads | Only the bound top-level thread may submit or propose through `/v2/`; any other thread id (a Codex subagent's included) is rejected. | As stated, until live evidence (S-7) shows a need to accept subagent threads of C. | |
-| D12 | Your pending R1 re-test | **A:** run it on the current R1 code before R1a code lands. **B:** fold it into R1a acceptance. | **A.** R1a deliberately changes v1 behaviour that R1's procedure expects: a v1 `submit` needs a bound selection, and after a restart D-9c returns the persisted record instead of `unknown_task`. | |
-| D13 | Pending request expiry | Default 900 s, `ORBITAL_SESSION_REQUEST_TTL` | 900 s | |
-| D14 | `/v2/` message decoding | **A:** strict on required keys and types, but unknown keys are ignored. **B:** strict, as v1. | **A** for `/v2/` only, so that R2 and R3 can add fields without breaking R1a clients. `/v1/` stays fully strict. | |
-| D15 | Response bodies retained | Records are kept for the engagement; the response text of all but the 100 most recent finished tasks is pruned (`ORBITAL_BRIDGE_RETAINED_TASKS`). | As stated: R1's retention, now across restarts. | |
-| D16 | v1 submissions on a thread-bound engagement | **A:** `route` (default): routed to the selection, recorded with Codex thread `null`. **B:** `reject`: refused with `409 server_busy`. Chosen per engagement (`engagement create --legacy-submissions route\|reject`). | **A** as the default, because R1a-08 and R2-A4 expect legacy routing; choose B when you want only thread-bound `delegate` to reach the session. v1 requests carry no thread identity, so any key holder can use them (R1's trust model). | |
-| D17 | Processes left running after a task | The run's descendants carry `ORBITAL_DISPATCH_ID`. If any outlive the Claude process, the session is `draining`: further tasks in the same session are admitted (same root), but no transition applies until they exit. While a transition waits on them, a `leftover_running` hold lists them, and you can resolve it `--as terminate`. | As stated | |
-| D18 | Hardening of the bridge server | Non-dumpable at start (`prctl` through `ctypes`, Linux); keys never in argv and removed from its own environment once loaded; every subprocess it starts (Claude Code, `ssh-keygen`, `claude --version`) gets an explicit environment without any `ORBITAL_*` key | As stated | |
+### 5.5 Traces from caller to execution
+
+**Ordinary delegation (R1a-02).**
+1. Codex's shell runs `orbital-bridge delegate`. The client reads `/v2/selection` (E, A, revision n) and posts `/v2/tasks` with the task id it generated, the prompt, `expected_session_id = A`, `expected_selection_revision = n`, and the thread hint.
+2. The gateway authenticates the coordinator credential, then the host service admits: engagement and mode, thread hint equal to the binding, idle slot, expected revision current. It persists the task (intent: payload digest, target A, revision n, absolute deadline) and takes the slot.
+3. It sends the executor `dispatch_task` (command id, sequence number, executor epoch, prompt bytes, session A, `resume`), authenticated with the executor key.
+4. The executor verifies the authentication, epoch, sequence and its own idle slot, persists its dispatch record, writes the prompt file and launches `claude -p --resume A`. It reports the `init` session id (must be A), then the `result` (whose session id must be A).
+5. The host service settles the task in its ledger; Codex reads it from `/v2/tasks/<id>`.
+
+**Approved creation (R1a-03/04).**
+1. Codex's shell runs `orbital-bridge propose create --purpose … --brief-file …`. The host service records a pending request bound to (E, A, n) and the brief's digest.
+2. You run `orbital-control show <id>` (current session, revision, fresh-session intent, purpose, the full brief, the first task's deadline), then `approve <id>`. `orbital-control` builds the decision document from what it showed, signs it with your key, and sends it through the socket.
+3. The host service verifies the signature against your trusted signers, checks decision = request = current selection, consumes the decision id, allocates session id B and persists it with the decision before anything else.
+4. When A is quiescent (no running task, no leftovers), the host service re-validates the decision (not expired, not cancelled, revision unchanged) and sends `create_session` with the brief bytes and the signed decision. The executor checks that the brief's digest equals the approved digest and that B does not exist, then launches the brief with `--session-id B`.
+5. When the executor reports `init.session_id == B`, the host service commits revision n+1 (A → B), and the brief continues as B's first task. If Claude Code reports a start-up failure, the activation failed and A stays selected; anything less certain opens a hold (§8.4).
+
+**Return to a retained session (R1a-03/04).**
+1. Codex proposes `switch A` with a purpose and the next input (the brief A's first task after the return receives), bound to (E, B, n+1). The earlier creation decision cannot authorize it: different id, operation and target.
+2. You approve it with a fresh signed decision naming A, the purpose and the input's digest. The host service waits for B to be quiescent, re-validates, and sends `resume_session` with the input; the executor checks the digest, pre-checks that A's history exists in this workdir and that no process holds it, and launches the input with `--resume A`.
+3. When the executor reports `init.session_id == A`, the host service commits revision n+2 (B → A), and the input continues as A's first task with A's own history. If Claude Code reports that it cannot resume A, B stays selected; anything less certain opens a hold.
+
+### 5.6 Decisions
+
+| # | Decision | Status | Options | Recommendation or decision | Your decision |
+|---|---|---|---|---|---|
+| D1 | Persistent stores | Recommendation | **A:** SQLite (standard library) in two roles: the authoritative host store (`authority.sqlite3`, WAL, `synchronous=FULL`) and the executor's evidence store (`dispatch.sqlite3`). **B:** JSON files. | **A.** Transactions make "persist intent, then act" and "commit revision with its decision" atomic; numbered migrations let R2 and R3 extend both stores. | |
+| D2 | What makes a decision yours | **Operator decision OD-1** (enforcement point); Recommendation (mechanism) | Enforcement: the host service, outside both sandboxes. Mechanism **A:** decisions enter only through the host service's Unix socket and carry your SSH Ed25519 signature (`ssh-keygen -Y sign -n orbital-decision@v1`), verified against trusted signers kept on your host; the host service stores the signed bytes and records your principal. **B:** the socket alone. | Mechanism **A**: the socket stops every other process; the signature binds your decision to the exact bytes shown, keeps an attributable record, and is the same mechanism R4's remote controllers use. | |
+| D3 | Where you run `orbital-control` | Recommendation (follows OD-1) | **A:** your host, against the host service's Unix socket; Python ≥ 3.11 and OpenSSH there. **B:** a third sandbox. **C:** a terminal in the Claude sandbox. | **A.** B and C would put your authority inside an agent-reachable environment; C would put it in the agent's own sandbox. | |
+| D4 | Claude output format | Recommendation; **Assumption** (Phase F) | **A:** `--output-format stream-json --verbose`, keeping only `init` and the final `result`. **B:** `--output-format json`. | **A**: the `init` line verifies the session at launch; R1's success rule is unchanged on the final `result`. | |
+| D5 | Prompt delivery | Recommendation | **A:** the executor writes the exact prompt bytes to a private file and gives it to Claude as stdin. **B:** a pipe writer. | **A**: a crash mid-write can never hand Claude a truncated prompt. | |
+| D6 | A switch approved while work runs | Recommendation | **A:** deferred: it applies when the old root and its descendants are quiescent, if its approval deadline (default 30 min) has not passed, it has not been cancelled (by you, or withdrawn by Codex), and the source revision and target are still valid; new dispatches are refused meanwhile. **B:** reject; approve again later. | **A.** It never cancels work, and an expired, cancelled or stale approval changes nothing. | |
+| D7 | Refusing a v1 submission | Recommendation (follows OD-2) | Thread-bound engagement: verified `400 invalid_request` ("v1 submissions are not accepted on a thread-bound engagement"), permanent. Compatibility engagement that cannot route now (no selection, busy, hold, pending transition, executor unreachable): verified `409 server_busy` with the reason. | As stated: both are v1 codes that v1 clients already decode. | |
+| D8 | Execution scope and supervisors | Recommendation | One host service per operator account (lock in the host state directory); one executor per Claude sandbox user (`flock` on `<executor state>/executor.lock`, opened without following links, owner checked); an **executor epoch** granted by the host service and carried by every command, so a second or stale executor is fenced. | As stated | |
+| D9 | Coordinator identity | Recommendation; **Assumption** (S-0) | The coordinator is authenticated by the engagement's coordinator credential (the trusted binding). `CODEX_THREAD_ID`, `ORBITAL_CODEX_THREAD_ID` and `--codex-thread` are hints: a hint that differs from the binding is refused; a matching hint is recorded, never treated as proof. Never invented. | As stated (§5.4, limitation) | |
+| D10 | Engagement bootstrap | Recommendation | You create the engagement with `orbital-control engagement create` (a signed decision): `--codex-thread C` for a bound engagement, or `--compatibility` for one that accepts v1 and has no thread. The host service issues the coordinator credential, shown once, which you install in the Codex sandbox. | As stated | |
+| D11 | Codex subagent threads | Recommendation; **Assumption** (S-7) | A request whose thread hint is not C is refused, a Codex subagent's included | As stated, until S-7 shows a need to admit subagent threads of C | |
+| D12 | Your pending R1 re-test | Recommendation | Run A-1, A-2, A-3 on the unmodified R1 code (`2cc6407`, code identical to `1ce58b8`) as Phase 0.5, before any R1a code lands | As stated: R1a changes the restart semantics and the topology that R1's procedure expects | |
+| D13 | Expiry of requests | Recommendation | Pending request: 900 s; approved but deferred: 1800 s from approval; both configurable | As stated | |
+| D14 | `/v2/` decoding | Recommendation | Strict on required keys and types, unknown keys ignored; `/v1/` fully strict | As stated, so R2 and R3 add fields without breaking R1a clients | |
+| D15 | Retention | Recommendation | Records kept for the engagement; response text of all but the 100 most recent finished tasks pruned; tombstones (task id, payload digest, target session, outcome class), decision ids and command ids never pruned | As stated: a retry after pruning is still recognised and never re-run | |
+| D16 | v1 submissions | **Operator decision OD-2** | Refused on a thread-bound engagement; accepted only on an engagement created with `--compatibility`; strict v1 wire format; the permitted path tested | As decided | |
+| D17 | Processes left running after a task | Recommendation | The executor is a child subreaper, so every process a task starts stays under it (markers, `ORBITAL_DISPATCH_ID`, label them when present but are not relied on); while any outlives the Claude process, the session is `draining`: same-session tasks are admitted, no transition applies; a waiting transition opens a `leftover_running` hold you can resolve `--as terminate` | As stated | |
+| D18 | Hardening | Recommendation | The executor is non-dumpable and a child subreaper, keeps keys out of argv and out of its own environment once loaded, and gives every child (Claude Code, `claude --version`) an explicit environment without any `ORBITAL_*` credential; Claude runs with a `--settings` deny rule for `Bash(claude …)`; the host service runs under your account with its state directory mode `0700`, and it and `orbital-control` run from a release copy outside every sandbox mount, checked at start (§8.6) | As stated; §5.4 states what this cannot achieve | |
 
 ---
 
-## 6. Domain model and status semantics
+## 6. Identities and domain model
 
-All new types are frozen dataclasses with strict construction and `to_dict()`/`from_dict()`, as in R1. Ids are canonical lowercase UUIDs. Engagement, request, decision and task ids are UUIDv4 generated by the side that creates them; Claude session ids are UUIDs (adopted sessions keep theirs); Codex thread ids are any canonical UUID (Codex uses v7).
+### 6.1 Identities
 
-### 6.1 Engagement, sessions and selection
+| Identity | Format | Created by | Meaning |
+|---|---|---|---|
+| Engagement | UUIDv4 | Host service, on your signed `engagement_create` | Your ongoing work; one open at a time |
+| Coordinator credential | 32 random bytes, id = first 8 hex of its SHA-256 | Host service | Authenticates the engagement's Codex side |
+| Codex thread | Canonical UUID (v7) | Codex | Bound at creation; requests carry it as a hint |
+| Claude session | UUID | Host service (fresh) or Claude Code (adopted) | A conversation, resumable by id |
+| Task | UUIDv4 | The Codex client, before any I/O | One logical submission: result, retries, deadline |
+| Turn | `promptId` from the transcript | Claude Code | One prompt-to-final-result unit inside a session; evidence |
+| Process | pid + start time + boot id | Executor | One `claude` launch |
+| Decision | UUIDv4 | `orbital-control` | One-use |
+| Command | UUIDv4 + sequence number + executor epoch | Host service | One instruction to the executor |
+
+### 6.2 Engagement, sessions and selection
 
 | Type | Fields | Rules |
 |---|---|---|
-| `Engagement` | `engagement_id`, `codex_thread_id` (or null), `workdir`, `label`, `legacy_submissions` (`route`/`reject`), `created_at`, `closed_at`, the ids of the signed decisions that created and closed it | At most one open engagement per scope. `engagement create` while one is open is refused (`engagement_exists`). Creating and closing are signed decisions (§6.2), never automatic. |
-| `ClaudeSession` | `session_id`, `origin` (`created` / `adopted`), `purpose`, `created_at`, `last_used_at`, `state` | `state` is `available`, `unavailable` (its history could not be resumed) or `uncertain` (an activation or dispatch whose outcome is unknown). |
-| `SelectionSnapshot` | §7.4 | Version 1 of the published record. |
-| `SelectionTransition` | `revision`, `from_session_id`, `to_session_id`, `kind`, `decision_id`, `committed_at` | `kind` ∈ `initial_select`, `initial_create`, `create`, `switch`, `return`. Revisions start at 1 and increase by exactly 1 per committed change. |
+| `Engagement` | `engagement_id`, `mode` (`bound` / `compatibility`), `codex_thread_id` (bound only), `coordinator_credential_id`, `workdir`, `label`, `created_at`, `closed_at`, ids of the decisions that created and closed it | One open per host service; creating and closing are signed decisions |
+| `ClaudeSession` | `session_id`, `origin` (`created`/`adopted`), `purpose`, `created_at`, `last_used_at`, `state` (`available`/`unavailable`/`uncertain`) | |
+| `SelectionSnapshot` | §7.6 | Version 1 |
+| `SelectionTransition` | `revision`, `from_session_id`, `to_session_id`, `kind` (`initial_select`, `initial_create`, `create`, `switch`, `return`), `decision_id`, `committed_at` | Revisions start at 1, +1 per commit |
 
-**Working states** (`WorkingState`), exactly one at a time:
+**Working states**, exactly one at a time, kept by the host service:
 
-| State | Meaning | New task admitted? | Transition applied? |
+| State | Meaning | New task | Transition |
 |---|---|---|---|
-| `unbound` | No session selected yet | No (`no_selection`) | Yes |
-| `idle` | Selected session; no task and no leftover process | Yes | Yes |
-| `working` | A task runs in the selected session | No (`server_busy`) | Deferred (D6) |
-| `draining` | The last task's Claude process ended, but processes it started still run (D17) | Yes, in the same session | Deferred until they end or are resolved |
-| `activating` | A new session's first turn is running and its id is not yet verified | No (`server_busy`) | — |
-| `transition_pending` | An approved transition waits for quiescence | No (`transition_pending`) | When quiescent |
-| `held` | A hold that blocks work is open (§8.6); a `leftover_running` hold blocks only transitions and leaves the state `draining` | No (`selection_held`) | No |
+| `unbound` | No session selected | No (`no_selection`) | Yes |
+| `idle` | Selected; no task, no leftover | Yes | Yes |
+| `working` | A task runs | No (`server_busy`) | Deferred (D6) |
+| `draining` | Leftovers of the last task still run (D17) | Same session only | Deferred |
+| `activating` | The first turn of a new or returning session runs; the session not yet confirmed by Claude Code | No (`server_busy`) | — |
+| `transition_pending` | An approved transition waits | No (`transition_pending`) | When quiescent and still valid |
+| `held` | A work-blocking hold is open (§8.6) | No (`selection_held`) | No |
 
-### 6.2 Requests and decisions
+### 6.3 Requests and decisions
 
-| Type | Fields |
-|---|---|
-| `SessionRequest` | `request_id`, `engagement_id`, `codex_thread_id`, `kind` (`create_and_select` / `switch`), `purpose`, `target_session_id` (switch), `brief` and `first_task_id` and `execution_timeout_seconds` (create), `expected_session_id`, `expected_selection_revision`, `state`, `state_reason`, `created_at`, `expires_at`, `decided_at`, `new_session_id`, `applied_revision` |
-| `OperatorDecision` | The signed `document` (kept byte for byte) and its `signature`; the fields read from the document: `decision_id`, `request_id` (null when you initiate the change), `engagement_id`, `operation` (`engagement_create`, `engagement_close`, `create_and_select`, `switch`, `select_existing`, `create`, `recover_resolve`), `verdict` (`approve` / `deny`), `target` (a session id, `fresh`, or a hold id), `expected_session_id`, `expected_selection_revision`, `brief_sha256` (for a create you initiate), `resolution` (for `recover_resolve`), the engagement settings (for `engagement_create`), `decided_by` (your principal), `decided_at`; then `outcome`, `outcome_reason`. Fields the bridge server does not know are ignored and kept, so a later requirement can add one (R4 adds a host challenge) without changing the bridge server. |
+`SessionRequest`: `request_id` (client-chosen), `engagement_id`, `thread_hint`, `kind` (`create_and_select` / `switch`), `purpose`, `target_session_id` (switch), and for both kinds the next input: `brief` and its `brief_sha256`, `first_task_id`, `execution_timeout_seconds`; `expected_session_id`, `expected_selection_revision`, `state` (`pending` → `approved` (deferred or activating) → `applied` | `failed`; or `denied` | `expired` | `stale` | `withdrawn` | `cancelled`), `created_at`, `expires_at`, `new_session_id`, `applied_revision`. At most one pending per engagement; every committed transition makes the others `stale`.
 
-**Request states:** `pending` → `approved` (deferred or activating) → `applied` | `failed`; or `pending` → `denied` | `expired` | `stale`. Only `pending` can be decided. At most one request is pending per engagement (`request_pending`). When any transition commits, every other pending request becomes `stale`.
+### 6.4 The decision document: what you approve is what runs
 
-**A fresh session begins with the authorized brief.** The brief is the complete first prompt; whatever context Codex wants B to have must be in it. You see it in full before approving.
+`orbital-control` builds this document from the request it has just displayed, and you sign exactly these bytes (canonical JSON: sorted keys, UTF-8, no insignificant whitespace):
 
-### 6.3 Tasks
+```json
+{"type": "orbital-decision", "version": 1, "decision_id": "71aa…", "request_id": "c0de…",
+ "operation": "create_and_select", "verdict": "approve", "engagement_id": "8f1e…",
+ "source": {"claude_session_id": "3b9d…", "selection_revision": 2},
+ "target": {"fresh": true},
+ "purpose": "Independent task: rewrite the parser tests",
+ "brief_sha256": "5e2c…", "brief_bytes": 3120,
+ "first_task": {"task_id": "9a41…", "execution_timeout_seconds": 1800},
+ "approval_expires_at": "2026-12-01T10:30:00Z",
+ "decided_by": "alice@macbook", "decided_at": "2026-12-01T10:00:05Z"}
+```
 
-`TaskRecord` (v2) is R1's `TaskResult` plus stamps: `engagement_id`, `claude_session_id`, `selection_revision`, `codex_thread_id`, `origin` (`v1_submit`, `delegate`, `session_create`, `operator_create`), `dispatch_state` (`admitted`, `launching`, `running`, `settled`), `session_verified`, `leftover_pids`, `accepted_at`, `settled_at`. The persisted dispatch record also holds the prompt's SHA-256, the size of the session's transcript before launch, the process id with its start time and the boot id, and the provider turn id found in the transcript (§8.2).
+- Operations: `engagement_create`, `engagement_close`, `create_and_select`, `switch`, `select_existing`, `create`, `cancel_deferred`, `recover_resolve`. A switch carries `"target": {"claude_session_id": …}`, a create-and-select `"target": {"fresh": true}`; both carry the next input's digest and the first task's deadline, so one approval covers creation and immediate selection, and a return shows exactly what the retained session will receive. `select_existing` (your adoption of a conversation ORBITAL did not create) carries a first input too.
+- The host service keeps the signed bytes unchanged and ignores fields it does not know (R4 adds a challenge).
+- **At dispatch** the host service and then the executor check the approved bytes again: the brief bytes sent to Claude must hash to `brief_sha256`; the target must be the decision's; the source revision must still be current; `approval_expires_at` must not have passed.
 
-### 6.4 Status claims
+### 6.5 Tasks and outcomes
 
-R1's six statuses keep their claims (`plans/R1.md` §7). Two clarifications, both consistent with them:
+`TaskRecord` (v2) is R1's `TaskResult` plus `engagement_id`, `claude_session_id`, `selection_revision`, `thread_hint`, `origin` (`v1_submit`, `delegate`, `session_create`, `operator_create`), `dispatch_state` (`admitted`, `sent`, `launched`, `running`, `settled`), `outcome_class`, `deadline_at` (absolute: launch time + execution timeout), `session_verified`, `leftover_pids`, `accepted_at`, `settled_at`.
 
-- `running` may now describe a process started by an earlier bridge server instance that survived a crash: at the last check, that process was executing (§8.6).
-- `failed` / `execution_interrupted` (new, v2): the bridge server stopped while the process ran; the process is confirmed gone; its result was not captured. Partial work may exist. Transcript evidence is quoted in the message but never turned into `succeeded`, because R1's success rule needs Claude Code's own result object.
+| `outcome_class` | Evidence | Status / code |
+|---|---|---|
+| `succeeded` | R1's success rule on the final `result`, whose `session_id` is the target | `succeeded` |
+| `confirmed_failure` | The process was reaped and Claude Code reported failure, or could not start, or reported another session | `failed` / R1 codes, `session_unavailable`, `session_mismatch` |
+| `timed_out` | Deadline reached, tree terminated and confirmed | `timed_out` / `execution_timeout` |
+| `confirmed_exit` | The process is confirmed gone but its result was not captured (a supervisor crashed) | `failed` / `execution_interrupted` |
+| `unknown` | Neither the process's state nor its result can be established | `communication_error` / `outcome_unknown`, with a hold; v1 routes show a verified `500 server_error` |
 
-### 6.5 New error codes
+These are the headless rules. R3 §6.3 gives the interactive evidence for the same classes; there the delegated turn is what ends, and the task's `process_exited` field says whether the process ended too.
 
-They appear only on `/v2/` routes. Each belongs to exactly one status, as in R1.
+### 6.6 New error codes (v2 routes only)
 
 | Code | Status | HTTP | Meaning |
 |---|---|---|---|
-| `no_engagement` | `rejected` | 409 | No open engagement |
-| `engagement_exists` | `rejected` | 409 | `engagement create` while one is open |
-| `engagement_mismatch` | `rejected` | 409 | The request names another engagement |
-| `codex_thread_mismatch` | `rejected` | 409 | The request's Codex thread is not the bound one |
-| `no_selection` | `rejected` | 409 | No session is selected |
-| `stale_selection` | `rejected` | 409 | The expected session or revision is no longer current |
-| `selection_held` | `rejected` | 409 | A recovery hold blocks work |
-| `transition_pending` | `rejected` | 409 | An approved transition waits to apply |
-| `request_pending` | `rejected` | 409 | Another session request is already pending |
-| `request_not_found` | `rejected` | 404 | Unknown request id |
-| `request_not_pending` | `rejected` | 409 | Already decided, applied, expired or stale |
-| `stale_decision` | `rejected` | 409 | The decision's expected session or revision no longer matches the request or the current selection |
-| `decision_mismatch` | `rejected` | 400 | The decision's operation, target or engagement differs from the request |
-| `decision_signature_invalid` | `rejected` | 403 | The signature does not verify for the named principal and namespace |
-| `session_not_found` | `rejected` | 404 | Unknown session, or no history for it in this workdir |
+| `no_engagement`, `engagement_exists`, `engagement_mismatch` | `rejected` | 409 | Engagement state |
+| `codex_thread_mismatch` | `rejected` | 409 | The thread hint differs from the binding |
+| `no_selection`, `stale_selection`, `selection_held`, `transition_pending` | `rejected` | 409 | Selection state |
+| `request_pending`, `request_not_pending`, `decision_expired`, `stale_decision` | `rejected` | 409 | Request and decision state |
+| `request_not_found`, `session_not_found` | `rejected` | 404 | Unknown id |
+| `decision_mismatch` | `rejected` | 400 | The decision does not match its request |
+| `decision_signature_invalid` | `rejected` | 403 | Signature, principal, namespace or time does not verify |
+| `storage_unavailable` | `rejected` | 503 | The host service cannot persist; nothing was done |
+| `executor_unreachable` | `rejected` | 503 | The host service cannot reach the executor; nothing was sent |
 | `capability_missing` | `rejected` | — | Client pre-check: the server lacks `sessions.v1`; nothing was sent |
-| `session_unavailable` | `failed` | — | Claude could not resume the session's history |
-| `session_mismatch` | `failed` | — | Claude reported a different session id |
-| `execution_interrupted` | `failed` | — | §6.4 |
+| `session_unavailable`, `session_mismatch`, `execution_interrupted` | `failed` | — | §6.5 |
+| `outcome_unknown` | `communication_error` | — | §6.5 |
 
 ---
 
 ## 7. Interfaces
 
+Every interface below is new in R1a; producer and consumer are built in the same phase:
+
+| Interface | Producer | Consumer | Phases |
+|---|---|---|---|
+| Agent gateway `/v1`, `/v2` (coordinator credential) | `host/agent_request_handler.py`, `host/session_authority.py` | `client/session_client.py`, `cli/*_command.py`; R1 clients for `/v1` | 1, 2, 3, 7, 8 |
+| Operator socket `/v2/operator` (signed decisions) | `control/decision_signer.py`, `control/*_command.py` | `host/operator_request_handler.py`, `host/decision_verifier.py` | 1, 3, 4, 6, 7 |
+| Executor link `/x1` (executor key, epoch, sequence) | `host/executor_link.py` (commands) | `server/request_handler.py`, `server/task_supervisor.py` (and their replies and state stream back) | 2, 4, 5, 6 |
+| Published records (snapshot, transitions, task records) | `host/` | `client/`, `control/`, later R2 skills and the R3 app | 1, 2, 7 |
+
 ### 7.1 Versioning and discovery
 
-- The **authentication protocol** stays `1` on every listener: the same headers, canonical strings and nonce rules as R1. Only the key differs by listener.
-- The **API** is versioned by path: `/v1/` is R1's task API, unchanged; `/v2/` is the continuity-aware API.
-- `GET /v2/capabilities` returns `{"service": "orbital-bridge", "api": 2, "capabilities": ["tasks.v1", "sessions.v1"], "server_instance_id": "<uuid>", "started_at": "<UTC>"}`. An R1 server answers `/v2/…` with a verified `404 invalid_request` (unknown route), which the v2 client reports as `capability_missing` **before** it sends any task (R1a-08).
-- `/v2/` bodies keep R1's strictness for required keys and types but ignore unknown keys (D14). `/v1/` stays fully strict.
+- Authentication protocol `1` everywhere (R1's headers, canonical strings and nonce rules); each interface has its own key.
+- `/v1/` is R1's task API, unchanged; `/v2/` is the continuity-aware agent API; `/x1/` is the executor command interface (host service only); `/v2/operator/` is served only on the Unix socket.
+- `GET /v2/capabilities` → `{"service": "orbital-bridge", "api": 2, "capabilities": ["tasks.v1", "sessions.v1"], "host_instance_id", "started_at"}`. An R1 server answers `/v2/…` with a verified `404 invalid_request`; the client reports `capability_missing` and sends no task.
 
-### 7.2 Bridge listener (bridge key)
+### 7.2 Agent gateway at the host service (coordinator credential)
 
 | Method and path | Purpose | Success | Errors |
 |---|---|---|---|
-| `GET /v2/capabilities` | Discovery | 200 | 401 |
-| `GET /v2/selection` | Published snapshot (§7.4) | 200 | 401 |
-| `GET /v2/transitions?after=<rev>&limit=<n>` | Ordered transitions after a revision | 200 | 400, 401 |
-| `GET /v2/sessions` | Retained sessions, read-only | 200 | 401 |
-| `POST /v2/tasks` | Continuity-aware submission | 202 new; 200 identical resubmission | 400, 401, 409, 411, 413 |
-| `GET /v2/tasks/<task_id>` | Stamped task record | 200 | 400, 401, 404 |
-| `POST /v2/session-requests` | Codex proposes create-and-select or switch | 202 new; 200 identical resubmission | 400, 401, 404, 409, 413 |
-| `GET /v2/session-requests/<request_id>` | Request state | 200 | 401, 404 |
-| `/v1/*` | R1, see §7.5 | | |
+| `GET /v1/health` · `POST /v1/tasks` · `GET /v1/tasks/<id>` | R1, §7.7 | as R1 | as R1 |
+| `GET /v2/capabilities` · `/v2/selection` · `/v2/transitions?after=&limit=` · `/v2/sessions` | Reads | 200 | 400, 401 |
+| `POST /v2/tasks` | `{"task_id", "prompt", "execution_timeout_seconds", "engagement_id", "thread_hint", "expected_session_id", "expected_selection_revision"}` | 202; 200 identical resubmission | 400, 401, 409, 411, 413, 503 |
+| `GET /v2/tasks/<id>` | Stamped record | 200 | 400, 401, 404 |
+| `POST /v2/session-requests` | Propose create-and-select or switch | 202; 200 identical | 400, 401, 404, 409, 413 |
+| `GET /v2/session-requests/<id>` · `POST /v2/session-requests/<id>/withdraw` | State; Codex withdraws its own pending or deferred request | 200 | 401, 404, 409 |
 
-`POST /v2/tasks` body: `{"task_id", "prompt", "execution_timeout_seconds", "engagement_id", "codex_thread_id" (or null), "expected_session_id", "expected_selection_revision"}`.
-
-`POST /v2/session-requests` body: `{"request_id", "engagement_id", "codex_thread_id", "kind", "purpose", "target_session_id" (switch, else null), "brief", "first_task_id", "execution_timeout_seconds" (create, else null), "expected_session_id" (or null), "expected_selection_revision"}`.
-
-### 7.3 Operator listener (operator transport key; decisions also signed)
+### 7.3 Operator interface (Unix socket at the host service)
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v2/selection`, `/v2/transitions`, `/v2/sessions`, `/v2/tasks/<id>`, `/v2/capabilities` | The same reads as §7.2 |
-| `GET /v2/operator/requests?state=<s>` · `GET /v2/operator/requests/<id>` | Requests, newest first; the single request includes the full brief |
-| `POST /v2/operator/engagements` | Create the engagement: `{"document", "signature"}`, an `engagement_create` decision carrying `engagement_id`, `codex_thread_id` (or null), `workdir`, `label`, `legacy_submissions` |
-| `POST /v2/operator/engagements/close` | Close it: `{"document", "signature"}`, an `engagement_close` decision |
-| `POST /v2/operator/decisions` | `{"document": "<canonical JSON, base64>", "signature": "<SSH signature, armored>"}`: approve or deny a pending request, or initiate a change yourself (§6.2) |
-| `GET /v2/operator/decisions?after=<seq>` | Every recorded decision with its signed document, for `orbital-control verify` |
-| `GET /v2/operator/holds` · `POST /v2/operator/holds/<id>/resolve` | Recovery holds; a resolution is a signed decision of operation `recover_resolve` (§8.6) |
-| `GET /v2/operator/timeline?after=<seq>` | Audit timeline (§8.7) |
+| The reads of §7.2 | Same documents |
+| `GET /v2/operator/requests?state=` · `GET /v2/operator/requests/<id>` | Requests; the single request includes the full brief |
+| `POST /v2/operator/decisions` | `{"document": "<canonical JSON, base64>", "signature": "<armored SSH signature>"}`: every operation of §6.4 |
+| `GET /v2/operator/holds` · `GET /v2/operator/timeline?after=` · `GET /v2/operator/executor` | Holds; audit timeline; executor link, epoch and versions |
+| `POST /v2/operator/coordinator-credential/rotate` (signed) | A new coordinator credential for the open engagement |
 
-A decision response: `{"decision_id", "outcome": "applied" | "deferred" | "activating" | "denied" | "rejected" | "failed", "reason", "replayed": false, "request": {…}, "selection": {…}}`. Sending the same `decision_id` again returns the stored response with `"replayed": true` and changes nothing.
+### 7.4 Executor command interface (`/x1/`, executor key)
 
-### 7.4 Published records
-
-```json
-{"snapshot_version": 1, "server_instance_id": "5d0c…", "as_of": "2026-12-01T10:00:00Z",
- "engagement": {"engagement_id": "8f1e…", "codex_thread_id": "019a…", "workdir": "/home/agent/work",
-                "legacy_submissions": "route", "created_at": "…"},
- "selection": {"claude_session_id": "3b9d…", "revision": 2, "committed_at": "…"},
- "working": {"state": "working", "task_id": "c2a4…", "since": "…", "leftover_pids": []},
- "pending_request": null,
- "holds": [],
- "last_transition": {"revision": 2, "from_session_id": null, "to_session_id": "3b9d…",
-                     "kind": "initial_create", "decision_id": "71aa…", "committed_at": "…"},
- "last_activation_failure": null,
- "authority": {"signers_fingerprint": "SHA256:…", "loaded_at": "…"}}
-```
-
-```json
-{"task_id": "c2a4…", "status": "succeeded", "response": "…", "error": null,
- "engagement_id": "8f1e…", "claude_session_id": "3b9d…", "selection_revision": 2,
- "codex_thread_id": "019a…", "origin": "delegate", "dispatch_state": "settled",
- "session_verified": true, "leftover_pids": [], "accepted_at": "…", "settled_at": "…"}
-```
-
-### 7.5 v1 on the upgraded server
-
-| v1 behaviour | R1a |
+| Method and path | Purpose |
 |---|---|
-| `GET /v1/health` | Byte-for-byte unchanged |
-| `POST /v1/tasks` | Routed to the current selection when the working state is `idle` or `draining` and the engagement's policy is `route` (D16); recorded with `origin: v1_submit` and the Codex thread `null`. Otherwise a verified `409 server_busy` whose message says why (D7). A v1 request can never create, select or switch. |
-| `GET /v1/tasks/<id>` | The R1 record shape for any task, v2 ones included. v2-only failure codes are mapped: `session_unavailable`, `session_mismatch` → `executor_failed`; `execution_interrupted` → `internal_error`. |
-| Idempotent resubmission and `task_id_conflict` | Now hold across restarts, because records persist |
-| After a restart | A known task returns its persisted record; `unknown_task` remains for ids never seen |
-| `claude` invocation | Changes (D4, D5): stream-json, session flags from the bridge server. Not visible on the wire. |
+| `GET /x1/hello` | Executor instance id, version, Claude Code version, workdir, current epoch, last applied sequence |
+| `POST /x1/lease` | The host service grants epoch e; the executor persists it and refuses commands carrying an older one |
+| `POST /x1/commands` | One command: `{"command_id", "sequence", "epoch", "kind", "payload"}`; kinds `dispatch_task`, `create_session`, `resume_session`, `apply_selection`, `terminate`, `cancel_task`; idempotent by `command_id` |
+| `GET /x1/commands/<id>` | Status and outcome, for reconciliation |
+| `GET /x1/state?after=&wait=` | Long-poll of process facts: launched, `init` verified, settled, leftovers, nested or foreign runs |
 
-### 7.6 Command line
+Every command and response is authenticated with the executor key (R1's authentication protocol `1`), carries the executor epoch and a sequence number, and is idempotent by `command_id`. The key proves that a command comes from the host service; it does not prove your decision, which the host service has verified before sending and which travels inside `create_session`, `resume_session` and `apply_selection` for the record. Claude runs as the same user as the executor (§5.4), so the key protects the executor against the Codex side and the network, not against Claude.
 
-`orbital-bridge` keeps `serve`, `submit`, `wait` and `ping` with their options, outputs and exit codes. It gains:
+### 7.5 Command line
 
-| Command | Side | Purpose | Main options |
-|---|---|---|---|
-| `delegate` | Codex | Continuity-aware submit to the selected session; prints the v2 record; exit code from its status, as `submit` | `PROMPT` / `-` / `--prompt-file`; `--execution-timeout`; `--max-wait` (`0` returns at once with the task id); `--codex-thread`; `--url`; `--no-proxy` |
-| `task` | Codex | v2 record of a task, waiting up to `--max-wait` | `TASK_ID`, `--max-wait` |
-| `selection` | Codex | The snapshot; `--transitions`, `--sessions` for history | |
-| `propose create` | Codex | Request a fresh session for a named independent task | `--purpose`, `--brief-file` / `--brief` / `-`, `--execution-timeout`, `--wait` |
-| `propose switch` | Codex | Request a switch or return | `SESSION_ID`, `--purpose`, `--wait` |
-| `propose status` | Codex | A request's state | `REQUEST_ID`, `--wait` |
-
-`propose` exit codes: 0 applied; 5 denied, expired, stale, failed or rejected; 6 still pending or activating; 4 communication error; 2 usage.
-
-`orbital-control` (new console script; also `python3 -m orbital_core.bridges.operator`), run on your host:
+`orbital-bridge` keeps `submit`, `wait`, `ping` and `serve` (now the executor). New Codex-side commands, all against the host gateway:
 
 | Command | Purpose |
 |---|---|
-| `status [--json]` | The snapshot, readably |
-| `engagement create (--codex-thread ID \| --no-codex-thread) [--label TEXT] [--legacy-submissions route\|reject]` · `engagement show` · `engagement close` | The engagement (R1a-01) |
-| `sessions` | Retained sessions |
-| `requests` · `show REQUEST_ID` | Pending and recent requests; `show` displays the current session and revision, the target or "fresh session", the purpose, and exactly what the next task will receive (the full brief, or "continues session S with its own history") |
-| `approve REQUEST_ID` · `deny REQUEST_ID [--reason TEXT]` | Your decision. Both re-display the request and ask you to type the first 8 characters of its id, then sign it; `--yes` skips the prompt for your own scripts. `--decision-id` re-sends an earlier decision unchanged (used to show replay protection). |
-| `select SESSION_ID` · `create --purpose P --brief-file F [--execution-timeout S]` | A change you initiate yourself: select an existing session (adoption or return), or create and select a fresh one |
-| `history` · `timeline [--json]` | Transitions; the audit timeline |
-| `verify [--json]` | On your host: fetch every recorded decision, re-verify each with your trusted-signers copy as of its `decided_at`, and compare the bridge server's published signer fingerprint with your copy's; any difference is reported as an authority failure (exit 1) |
-| `recover list` · `recover resolve HOLD_ID --as RESOLUTION` | Recovery holds (§8.6) |
+| `delegate [PROMPT \| - \| --prompt-file F] [--task-id ID] [--execution-timeout S] [--max-wait S]` | Continuity-aware submit. Output is NDJSON: the first line, `{"type": "task_id", "task_id": …}`, is printed before any network I/O, so the id survives a lost response; then the v2 record. `--task-id` re-sends an earlier submission with its own id and identical prompt, which the host service answers with the existing task, never a second one. `--max-wait 0` returns as soon as the task is admitted. The prompt bytes are sent unchanged. |
+| `task TASK_ID [--max-wait S]` · `selection [--transitions] [--sessions]` | Reads |
+| `propose create --purpose P (--brief-file F \| --brief T \| -) [--execution-timeout S] [--wait]` · `propose switch SESSION_ID --purpose P (--brief-file F \| --brief T \| -) [--execution-timeout S] [--wait]` · `propose status ID [--wait]` · `propose withdraw ID` | Requests; the request id is printed first, before any network I/O; exit 0 applied, 5 denied/expired/stale/failed/withdrawn, 6 pending, 4 communication error, 2 usage |
 
-### 7.7 Configuration
+`orbital-control` (on your host; also `python3 -m orbital_core.control`):
+
+| Command | Purpose |
+|---|---|
+| `status [--json]` | The snapshot |
+| `engagement create (--codex-thread ID \| --compatibility) [--label T]` · `engagement show` · `engagement close` · `engagement rotate-credential` | Engagement; creation prints the coordinator credential once |
+| `sessions` · `requests` · `show REQUEST_ID` | `show` displays the current session and revision, target or fresh intent, purpose, the full brief and its digest, the first task's deadline, and the approval deadline |
+| `approve REQUEST_ID` · `deny REQUEST_ID` | Re-display, type the first 8 characters of the id, sign, send |
+| `select SESSION_ID --brief-file F` · `create --purpose P --brief-file F` · `cancel REQUEST_ID` | Changes you initiate; cancelling a deferred approval |
+| `history` · `timeline [--json]` · `recover list` · `recover resolve HOLD_ID --as RESOLUTION` | Records and holds |
+
+### 7.6 Published records
+
+```json
+{"snapshot_version": 1, "host_instance_id": "5d0c…", "as_of": "2026-12-01T10:00:00Z",
+ "engagement": {"engagement_id": "8f1e…", "mode": "bound", "codex_thread_id": "019a…",
+                "workdir": "/home/agent/work", "created_at": "…"},
+ "selection": {"claude_session_id": "3b9d…", "revision": 2, "committed_at": "…"},
+ "working": {"state": "working", "task_id": "c2a4…", "since": "…", "leftover_pids": []},
+ "pending_request": null, "holds": [],
+ "last_transition": {"revision": 2, "from_session_id": null, "to_session_id": "3b9d…",
+                     "kind": "initial_create", "decision_id": "71aa…", "committed_at": "…"},
+ "last_activation_failure": null,
+ "executor": {"reachable": true, "epoch": 4, "last_applied_sequence": 57}}
+```
+
+### 7.7 v1 at the host service
+
+| v1 behaviour | R1a |
+|---|---|
+| `GET /v1/health` | Byte-for-byte unchanged, on any engagement |
+| `POST /v1/tasks` | **Bound engagement:** verified `400 invalid_request` (D7, OD-2). **Compatibility engagement:** routed to the current selection when `idle` or `draining`; otherwise verified `409 server_busy` with the reason. A v1 request can never create, select or switch. |
+| `GET /v1/tasks/<id>` | R1's record shape for any task; v2-only codes mapped (`session_unavailable`, `session_mismatch` → `executor_failed`; `execution_interrupted` → `internal_error`; `outcome_unknown` → verified `500 server_error`) |
+| Idempotent resubmission, `task_id_conflict`, restart | Hold across restarts and pruning (tombstones) |
+
+### 7.8 Configuration
 
 | Variable | Side | Default | Meaning |
 |---|---|---|---|
-| `ORBITAL_OPERATOR_KEY` | server, `orbital-control` | required | Operator transport key: base64url, at least 32 bytes, different from the bridge key (the server refuses to start if they are equal) |
-| `ORBITAL_OPERATOR_SIGNERS` | server | required with D2-A | Allowed-signers file: one line per principal, `operator@orbital namespaces="orbital-decision@v1" ssh-ed25519 AAAA…` |
-| `ORBITAL_OPERATOR_HOST` / `_PORT` | server | `127.0.0.1` / `8766` | Operator listener; `0.0.0.0` for D3-A |
-| `ORBITAL_OPERATOR_URL` | `orbital-control` | `http://127.0.0.1:8766` | Where the operator listener is |
-| `ORBITAL_OPERATOR_SIGNING_KEY` | `orbital-control` | `~/.ssh/orbital_operator` | Your private key (or its public key with the key in `ssh-agent`) |
-| `ORBITAL_OPERATOR_IDENTITY` | `orbital-control` | required | Your principal in the allowed-signers file, distinct for each person and device (for example `alice@macbook`) |
-| `ORBITAL_OPERATOR_TRUSTED_SIGNERS` | `orbital-control` | `~/.config/orbital/trusted_signers` | Your own copy of the allowed-signers file, used by `verify`; the source of truth that you copy into the Claude sandbox |
-| `ORBITAL_BRIDGE_STATE_DIR` | server | `$XDG_STATE_HOME/orbital/bridge`, else `~/.local/state/orbital/bridge` | Store and prompt files (mode `0700`) |
-| `ORBITAL_SESSION_REQUEST_TTL` | server | `900` | Seconds before a pending request expires |
-| `ORBITAL_CLAUDE_CONFIG_DIR` | server | `$CLAUDE_CONFIG_DIR`, else `~/.claude` | Where the read-only transcript probe looks |
-| `ORBITAL_CODEX_THREAD_ID` | Codex-side client | unset | Explicit thread id (D9) |
+| `ORBITAL_HOST_STATE_DIR` | host | `$XDG_STATE_HOME/orbital/host`; macOS `~/Library/Application Support/ORBITAL/host` | Host store, socket, trusted signers (mode `0700`) |
+| `ORBITAL_HOST_AGENT_ADDRESS` | host | `127.0.0.1:8765` | Agent gateway (host loopback) |
+| `ORBITAL_HOST_SOCKET_PATH` | host, `orbital-control` | `<host state>/operator.sock` | The operator socket |
+| `ORBITAL_HOST_SANDBOX_MOUNTS` | host, `orbital-control` | required (`none` when you mount none of yours) | The directories mounted into either sandbox; neither program runs from, or keeps state under, any of them |
+| `ORBITAL_HOST_RETAINED_TASKS` | host | `100` | Finished tasks whose response text is kept (D15) |
+| `ORBITAL_EXECUTOR_URL` · `ORBITAL_EXECUTOR_KEY_FILE` | host | `http://127.0.0.1:8775` · `<host state>/executor.key` | The executor link |
+| `ORBITAL_EXECUTOR_KEY` · `ORBITAL_EXECUTOR_BIND` · `ORBITAL_EXECUTOR_PORT` · `ORBITAL_EXECUTOR_STATE_DIR` | executor | required · the address of `eth0` · `8775` · `~/.local/state/orbital/executor` | Executor side. It listens only on the sandbox's `eth0` address, which port publishing needs, never on a wildcard address |
+| `ORBITAL_BRIDGE_CREDENTIAL_PATH` · `ORBITAL_BRIDGE_KEY` | Codex-side client | `~/.config/orbital/coordinator.credential` · unset | The coordinator credential: the file, unless the variable is set; R1 clients keep using the variable on compatibility engagements |
+| `ORBITAL_BRIDGE_URL` | Codex-side client | `http://host.docker.internal:8765` | Unchanged |
+| `ORBITAL_CODEX_THREAD_ID` | Codex-side client | unset | Explicit thread hint; otherwise `CODEX_THREAD_ID` |
+| `ORBITAL_OPERATOR_SIGNING_KEY` · `ORBITAL_OPERATOR_IDENTITY` | `orbital-control` | `~/.ssh/orbital_operator` · required, one principal per person and device | Your key and principal |
 
 ---
 
-## 8. Bridge server behaviour
+## 8. Behaviour
 
-`SessionController` is the single serialization point: one lock guards the store, the slot and the selection; its memory is authoritative for the current selection while the server runs, and every change is written through to the store. Request handlers and the task worker call it; nothing else mutates session state.
+### 8.1 Admission at the host service
 
-### 8.1 Admission of a task
+In this order, under the host service's lock; the first failure is returned and nothing is recorded:
 
-Checks run in this order under the lock; the first failure is returned and nothing is recorded:
-
-1. An open engagement exists (`no_engagement`), and the request names it (`engagement_mismatch`).
-2. The Codex thread matches the binding (`codex_thread_mismatch`). A bound thread requires the same id; an engagement bound without a thread accepts only `null`. v1 submissions carry no thread: they pass only under the engagement's `route` policy (D16) and are recorded with `null`.
-3. Identical resubmission of a known task id returns its record (200). A known id with different content is `task_id_conflict`.
-4. The working state admits a task: `idle`, or `draining` (same session). Otherwise `no_selection` (`unbound`), `server_busy` (`working`, `activating`), `transition_pending`, `selection_held`.
-5. `expected_session_id` and `expected_selection_revision` equal the current ones (`stale_selection`). v1 submissions have no expectation and go to the current selection (§7.5).
-6. No foreign headless Claude run exists (§8.5); otherwise a hold is opened and the task is refused (`selection_held`).
-7. Record the task as `admitted`, stamped with the session and revision; take the slot; return 202.
+1. The coordinator credential authenticates (R1's 401 rules). Then: an open engagement (`no_engagement`), named by the request (`engagement_mismatch`).
+2. v1 submissions: only on a compatibility engagement (D7). v2: the thread hint equals the binding on a bound engagement (`codex_thread_mismatch`).
+3. A known task id with the same payload digest returns its record (also after pruning, from the tombstone); a different payload is `task_id_conflict`.
+4. Working state admits a task (§6.2).
+5. Expected session and revision are current (`stale_selection`); v1 has no expectation.
+6. The executor link is up and its epoch current (`executor_unreachable`).
+7. Persist the task with its absolute deadline and target (`storage_unavailable` if the write fails); take the slot; return 202.
 
 ### 8.2 Dispatch
 
-Each step is persisted before the next one starts:
-
-1. Write the prompt to `<state>/prompts/<task_id>` (mode `0600`) and record its SHA-256 and the size of the session's transcript (`launching`).
-2. Launch `[claude_bin, *claude_args, "-p", "--output-format", "stream-json", "--verbose", "--resume", S]`, or `"--session-id", S` for a session's first turn, with the prompt file as stdin, in its own session, as R1. The environment is the server's minus every `ORBITAL_*` variable (both keys included) and the 13 Claude session variables, plus `ORBITAL_DISPATCH_ID=<task id>` (a marker, not a secret).
-3. Record pid, process start time and boot id (`running`).
-4. Read stdout line by line. The first `system`/`init` line must report `session_id == S`. Otherwise the run is terminated (R1's descendant-tree sequence) and the task fails with `session_mismatch`; the session becomes `uncertain` and work is held.
-5. On exit, apply R1's success rule to the final `result` line, and also require `result.session_id == S`. `--resume` of a session Claude cannot find fails with `session_unavailable`; the session becomes `unavailable`; no other session is created or selected.
-6. Scan for processes carrying the task's marker or tracked as its descendants. If any are alive, record them as `leftover_pids` and set the state to `draining` (D17).
-7. Record the outcome and the provider turn id found in the transcript after the recorded offset (if the probe finds it); release the slot; delete the prompt file; apply any deferred transition once the state is `idle` (§8.4).
-
-R1's deadline, cancellation and descendant-tree termination are unchanged. A graceful stop still terminates and reaps the running task (`execution_cancelled`).
+1. The host service sends `dispatch_task` with the next sequence number. If the response is lost, it asks `GET /x1/commands/<id>` before doing anything else; it never sends a second command for the same task.
+2. The executor verifies the authentication, epoch and sequence; refuses if its own slot is busy or a leftover remains in another session; persists its dispatch record (`storage_unavailable` if it cannot, reported to the host service as "not launched").
+3. It writes the prompt file (mode `0600`) and launches `[claude_bin, *claude_args, "-p", "--output-format", "stream-json", "--verbose", "--settings", <deny Bash(claude …)>, "--resume", S]` (or `--session-id S` for a first turn), in its own session, with an environment without any `ORBITAL_*` credential plus `ORBITAL_DISPATCH_ID=<task>`. It records pid, start time and boot id.
+4. The first `init` line must report `session_id == S`; otherwise the tree is terminated, the task fails `session_mismatch`, the session becomes `uncertain`, work is held.
+5. On exit, R1's success rule applies to the final `result`, which must also report S. `--resume` of a session Claude cannot find → `session_unavailable`; the session becomes `unavailable`; nothing else is created or selected.
+6. Processes still under the executor after the root has exited → `leftover_pids`, state `draining` (D17).
+7. The executor reports through `/x1/state`; the host service settles the task, releases the slot, and applies a deferred transition when its conditions hold.
 
 ### 8.3 Requests and decisions
 
-- **A Codex request** passes checks 1–2 and 5 of §8.1: its expected session and revision must be current when it is created, so a late proposal from a former selection is refused (`stale_selection`). Then: no other pending request; for a switch, the target is a known `available` session of this engagement and not the current one; for a create, a non-blank purpose and brief within the size limit, and an unused `first_task_id`. It is stored as `pending` with `expires_at`.
-- **A decision** is checked in this order: a known `decision_id` → the stored response, `replayed: true`; the signature verifies for `decided_by` and the namespace, and `decided_at` is within the clock-skew window (`decision_signature_invalid`); the request exists and is `pending` (`request_not_found`, `request_not_pending`); not expired (the request becomes `expired`); operation, target and engagement equal the request's (`decision_mismatch`); the decision's expected session and revision equal the request's **and** the current ones (`stale_decision`; the request becomes `stale`). Only then is the decision recorded, once.
-- `deny` records the decision and closes the request. Nothing else happens.
-- **A change you initiate** (`engagement create`, `engagement close`, `select`, `create`, `recover resolve`) is a signed decision with `request_id: null`, checked the same way from its signature and, where it has them, its expected values.
-- Every committed transition marks all other pending requests `stale`.
-- Nothing else is a decision: not a task brief, a Codex message, a worker report, an earlier decision, a signed bridge request, a request on the operator listener without a valid signature, or silence.
+- **Request** (Codex): authenticated; checks 1, 2 and 5 of §8.1 (a proposal from a former selection is refused); no other pending request; a switch names a known `available` session other than the current one; both kinds have a non-blank purpose and a next input (a brief within the size limit and an unused `first_task_id`). Stored `pending` with its brief digest and expiry.
+- **Decision** (you), checked in this order: known `decision_id` → the stored response, `replayed: true`; the signature verifies for `decided_by`, namespace `orbital-decision@v1`, against the host's trusted signers as of `decided_at`, and `decided_at` is within the clock-skew window (`decision_signature_invalid`); the request exists and is `pending` (`request_not_found`, `request_not_pending`); not expired; operation, target, engagement, purpose and brief digest equal the request's (`decision_mismatch`); source session and revision equal the request's **and** the current selection (`stale_decision`; the request becomes `stale`). Then the decision is recorded and consumed, once.
+- `deny`, `cancel_deferred` and Codex's `withdraw` close the request; nothing else happens.
+- Changes you initiate (`engagement_create`, `engagement_close`, `select_existing`, `create`, `recover_resolve`) are signed decisions with `request_id: null`, checked the same way.
+- Nothing else is consent: not a brief, a Codex message, a worker report, an earlier decision, a request on the gateway, or silence.
 
 ### 8.4 Applying a selection change
 
-1. If the working state is `working` or `draining`, the decision is recorded as `deferred` and the state becomes `transition_pending`; running work continues (D6, D17).
-2. When the slot is free and no leftover remains:
-   - **Switch, return, select existing:** verify the target (known and `available`; its transcript exists in this workdir). If it does, commit revision n+1 and the transition in one transaction. If not, the decision's outcome is `failed` with `session_not_found` or `session_unavailable`, and the selection stays as it was.
-   - **Create:** allocate the new session id and persist it with the decision **before** launching, so a retry or a restart reuses it and can never create a second session. Launch the brief as task `first_task_id` with `--session-id B` (state `activating`). When `init` reports B, commit revision n+1 and stamp the task with B and n+1; the brief continues as B's first task. If the process ends without an `init` for B, the activation failed: the previous selection stays, `last_activation_failure` is published, and B is recorded as `unavailable`. If the outcome cannot be established (for example a crash during activation), a hold is opened (§8.6).
-3. After every commit the timeline records the transition.
+1. **Defer** while `working` or `draining`; the request is `approved` and the state `transition_pending`. Running work continues.
+2. **Expire, cancel, re-validate:** at application time the approval deadline must not have passed, the request must not be cancelled or withdrawn, and the source revision and target must still be what the decision names; otherwise the decision's outcome is `expired`, `cancelled` or `stale`, and nothing changes.
+3. **Quiescence:** the executor confirms no running root and no other process under it.
+4. **Switch, return, adoption:** a pre-check (the target's transcript exists in this workdir and no other `claude` process has it open) can only refuse early: missing history → `failed` (`session_unavailable`), selection unchanged. It never commits anything. The next input is then launched with `--resume <target>`, and the outcome follows step 5. Adopting a conversation ORBITAL did not create is the same, as a `select_existing` decision with a first input.
+5. **Activation** (a create, and the first turn after a switch, return or adoption). For a create, the session id is allocated and persisted with the decision before `create_session` is sent, so a retry or a restart reuses it and can never create a second session. Then:
+   - `init` reports the target within the start-up allowance (default 120 s) → the host service commits the revision and the transition in one transaction, sends `apply_selection`, and the input continues as the target's first task.
+   - Claude Code reports a start-up failure (an error result, or an error exit with its message), or the process cannot be started → activation failed: the previous selection stays; `last_activation_failure` is published.
+   - Anything else (the process exited without `init` and without a failure report, or `init` has not arrived within the allowance, after which the executor terminates that tree) → hold `activation_uncertain`: nothing is committed, a new id stays reserved, no other root starts or resumes whatever the delay of a notification, and you resolve it (`--as adopt`, which starts an adoption of that session with a first input you give and commits only when `init` reports it, as step 4 describes; or `--as discard`, which keeps the previous selection and retires the reserved id).
+6. Every outcome is written to the timeline.
 
 ### 8.5 One working root
 
-- The slot is the only way to start Claude. v1 submissions, v2 tasks, a creation's first turn and recovery all take it. Nothing else in `orbital_core` launches `claude`, apart from `--version` at startup.
-- Retained sessions have no process and use no slot. Claude Code's own subagents run inside the task's process; they are part of that task, change nothing in the selection and need no approval.
-- **Leftovers (D17).** Work still running under a root must end before another root starts: transitions wait for `draining` to end.
-- **Foreign runs.** At startup and before each dispatch, the bridge server lists the same user's processes. A `claude` process with `-p`/`--print` and `--session-id` or `--resume` in its arguments that does not carry a marker of this server's tasks (for example a run of an older R1 server) opens a hold `foreign_run` and blocks dispatch until it ends or you resolve the hold. Interactive Claude sessions, such as the sandbox's own agent, are not matched.
-- **Flags.** `claude_args` may not contain flags that set or change session identity or the output contract. The R1 list is kept and extended with `--fork-session`, `--no-session-persistence`, `--bg`, `--background`, `--worktree`, `-w`, `--remote-control`, `--cloud`, `--teleport`, `--from-pr`, `--replay-user-messages`, `--include-partial-messages`, `--json-schema` and `--tmux`. Forking or relabelling a CLI is therefore impossible through the bridge server; creation happens only through a decision.
-- **Lock (D8).** Taken before the store is opened. A second bridge server for the same user refuses to start and names the lock holder's pid.
+- The host service's slot and the executor's slot both admit one root; every path takes both (v1 on compatibility engagements, v2, creation, recovery). Nothing in `orbital_core` launches `claude` otherwise, apart from `--version`.
+- Retained sessions have no process. Claude Code's own subagents run inside the task's process and belong to it.
+- **Leftovers** block transitions (D17). **Nested runs:** the executor is a child subreaper, so every process a task starts stays under it whatever it does to its environment or parentage; any Claude Code process under the executor (recognized by its executable and command line, not by flags or markers) other than the processes the executor itself launched (the task's root, R3's interactive process, its own `claude --version` probes, each recorded by pid and start time) is an unauthorized creation and opens a hold `nested_run`. **Foreign runs:** a Claude Code process outside the executor's tree that names a session of the engagement in its arguments, or is seen writing to such a session's transcript while no ORBITAL root runs, opens a hold `foreign_run`; other Claude Code processes outside the tree, such as the sandbox's own agent or one you start yourself, are listed in the snapshot but hold nothing. Both are detected after the fact; whether they are also prevented is your decision (§13 K5).
+- `claude_args` may not contain session-changing or output-contract flags: R1's list plus `--fork-session`, `--no-session-persistence`, `--bg`, `--background`, `--worktree`, `-w`, `--remote-control`, `--cloud`, `--teleport`, `--from-pr`, `--replay-user-messages`, `--include-partial-messages`, `--json-schema`, `--tmux`, `--settings` (the executor sets it).
 
-### 8.6 Persistence and recovery
+### 8.6 Persistence, recovery, supervisors, storage and rollback
 
-At startup, before either listener accepts requests: make the process non-dumpable, take the lock, open the store, run migrations, load the allowed signers and publish their fingerprint, verify every recorded decision (engagement records included) as of its `decided_at` and the continuity of revisions (a failure opens a hold `integrity_failure`, which only you can resolve), then reconcile every task whose `dispatch_state` is not `settled`, finding its processes by recorded pid, start time and boot id, or by the marker in their environment:
+- **Intent before effect.** The host service persists a task, a decision or a command before it acts; the executor persists a dispatch record before it launches. Neither acts on an unpersisted intent: a failed write refuses the operation (`storage_unavailable`) and leaves the state as it was.
+- **Start of the host service:** refuse to start if its package directory, interpreter, state directory, socket or trusted signers lie under a directory in `ORBITAL_HOST_SANDBOX_MOUNTS` or if the variable is unset (set it to the mounted directories, or to `none` when you mount none of yours; `orbital-control` applies the same check before signing anything); take the host lock, open the store, run migrations (refusing a store written by a newer version), verify every recorded decision against the trusted signers as of its time (a failure opens `integrity_failure`), then reconnect to the executor.
+- **Reconnecting to the executor:** grant a new epoch; read `/x1/hello`; compare the executor's applied-command log with the host's command log:
 
 | Evidence | Result |
 |---|---|
-| The task's Claude process, or any process with its marker, is alive | The old root is still working. The task stays `running`; a hold `orphan_running` blocks all work. You can wait (the server polls, then reconciles again) or resolve the hold `--as terminate`, which terminates those processes and settles `failed` / `execution_cancelled`. |
-| No live process; the transcript shows the prompt delivered after the recorded offset | `failed` / `execution_interrupted`, quoting what the transcript shows (for example "turn completed per transcript"). No hold: nothing is running, and the result cannot be recovered. |
-| No live process; the transcript shows no delivery | `failed` / `execution_interrupted` with "not delivered per transcript". |
-| No live process; the transcript cannot be read or is ambiguous | `failed` / `execution_interrupted`, and a hold `outcome_unknown` on the session until you resolve it after inspecting the Claude sandbox |
-| An activation was in progress | If B's transcript exists, hold `activation_uncertain`: `--as confirm` commits B; `--as abandon` keeps the old selection and marks B `unavailable`. If B's transcript does not exist, the activation failed (§8.4). |
+| The executor's persisted epoch and last applied sequence equal the host's last acknowledged values, and it has no record of the later command | That command was never applied (the executor persists before it acts); the host re-sends it with the same command id, so no turn is lost or doubled |
+| The executor reports a command or a sequence the host has no record of (a restored host store) | Hold `integrity_failure`; the host imports the executor's facts as evidence and refuses new commands until you resolve it |
+| The executor's epoch or sequence is behind the host's last acknowledged values (a restored or recreated sandbox) | Every unsettled task becomes `unknown` with a hold `outcome_unknown` |
+| A task's Claude process (its recorded pid, start time and boot id), any process carrying its marker, or any Claude Code process not present at the previous start, is alive | The root is still working: the task stays `running`, a hold `orphan_running` blocks all work; you wait, or resolve `--as terminate` |
+| No live process, and the executor's record identifies the process (pid, start time, boot id) | `confirmed_exit` (`failed` / `execution_interrupted`); what the transcript shows about delivery is quoted as evidence and decides nothing; no hold |
+| The process's identity cannot be checked (its record is missing or unreadable) | `unknown`, hold `outcome_unknown` |
+| An activation was in progress | §8.4 step 5 |
 
-- Restarting while idle restores the engagement, selection and revision unchanged.
-- A task resubmitted after a crash (the client's automatic retry or a manual `wait`) returns the persisted record. Nothing re-runs it, and no turn is appended to recover a result.
-- A missing transcript, an unavailable session, a quota reset or an interrupted connection never creates or selects a session: each surfaces as a failed task or a hold.
-- Every resolution is a signed decision, recorded with `decided_by`, consumed once and written to the timeline.
+Silence never establishes anything: a lost response, a missing notification or a transcript without the prompt neither proves that a turn did not happen nor allows a second one.
+
+- **Competing supervisors:** a second host service for your account refuses to start; a second executor in the Claude sandbox refuses to start; an executor holding an older epoch has its commands refused, and the host service talks only to the newest lease.
+- **Disk pressure:** the host service and the executor stop admitting and dispatching while their stores cannot be written; settlement results are kept in memory and retried; the condition appears in the snapshot and the timeline.
+- **Rollback:** older code refuses a store written by newer code; a restored store is detected by the sequence comparison above. Consumed decisions, command ids and tombstones survive pruning, so a retry or a replay after pruning never runs twice.
+- A missing transcript, an unavailable session, a quota reset or an interrupted connection never creates or selects a session: each is a failed task or a hold. No turn is ever appended to recover a result.
 
 ### 8.7 Logging and timeline
 
-- Logs keep R1's rules: ids, sizes, statuses and durations only; never prompts, briefs, responses, keys or signatures.
-- The `timeline` table records, in order: admission, launch (pid), session verified, settlement, leftovers, request created, decision, deferral, commit, activation failure, hold opened, hold resolved, server start and stop. `orbital-control timeline --json` exports it for acceptance evidence.
+Logs keep R1's rules: ids, sizes, statuses, durations; never prompts, briefs, responses, credentials or signatures. The host timeline records admission, command sent and acknowledged, launch, `init`, settlement, leftovers, request, decision, deferral, expiry, cancellation, commit, activation failure, hold opened and resolved, epoch grants, start and stop; `orbital-control timeline --json` exports it.
 
 ---
 
 ## 9. Package layout
 
-New files are marked `+`, changed files `~`. Paths are below `orbital_core/bridges/`.
+`+` new, `~` changed, `−` removed. Paths below `orbital_core/`.
 
 ```
-models/
-  + engagement.py              Engagement
-  + claude_session.py          ClaudeSession
-  + session_state.py           SessionState
-  + working_state.py           WorkingState
-  + selection_snapshot.py      SelectionSnapshot (the published record, version 1)
-  + selection_transition.py    SelectionTransition
-  + transition_kind.py         TransitionKind
-  + session_request.py         SessionRequest
-  + request_kind.py            RequestKind
-  + request_state.py           RequestState
-  + operator_decision.py       OperatorDecision
-  + decision_verdict.py        DecisionVerdict
-  + task_record.py             TaskRecord (v2 stamped record)
-  + dispatch_state.py          DispatchState
-  + recovery_hold.py           RecoveryHold
-  + hold_kind.py               HoldKind (work holds: orphan_running, outcome_unknown, activation_uncertain,
-                               integrity_failure, foreign_run; transition hold: leftover_running)
-  + capabilities.py            Capabilities
-  ~ error_code.py              the codes of §6.5 and their categories
-  ~ utils.py                   UUID helpers for non-v4 ids, must-ignore readers for /v2/
-sessions/                      Claude-side session control (new)
-  + __init__.py
-  + errors.py                  AdmissionRejected, DecisionRejected (code + message)
-  + store_schema.py            StoreSchema: numbered migrations (R1a = migration 1)
-  + engagement_store.py        EngagementStore: SQLite access and transactions
-  + scope_lock.py              ScopeLock: per-user exclusive lock
-  + transcript_probe.py        TranscriptProbe: read-only evidence from Claude's transcripts
-  + decision_verifier.py       DecisionVerifier: canonical documents, ssh-keygen -Y verify
-  + session_controller.py      SessionController: admission, requests, decisions, selection, slot
-  + recovery_reconciler.py     RecoveryReconciler: startup integrity check and reconciliation
-  + utils.py                   time text, fingerprints, row conversion, validation helpers
-executor/
-  + process_inspector.py       ProcessInspector: find processes by marker or arguments, liveness, tree termination
-  ~ process_output.py          init session id, result line, launch facts
-  ~ process_runner.py          stdin from a file, stdout line callback, start callback
-  ~ claude_code_executor.py    dispatch by session (new or resume), marker, verification callbacks
-  ~ utils/process_runner.py    line reader, start time and boot id, environment-marker scan
-  ~ utils/claude_code_executor.py  argv for new/resume, stream-json parsing, ORBITAL_* scrub
-server/
-  + json_request_handler.py    JsonRequestHandler: framing, authentication hook, signed responses,
-                               per-listener connection policy (R1's Connection: close by default)
-  ~ request_handler.py         BridgeRequestHandler on the new base: v1 routing, /v2/ routes
-  + operator_request_handler.py OperatorRequestHandler: operator routes
-  + operator_server.py         OperatorServer: the operator listener
-  ~ server_config.py           state dir, operator listener and keys, signers, request TTL, deny-list
-  ~ task_registry.py           persistent records through the store (idempotency, conflicts, retention)
-  ~ task_supervisor.py         dispatch through the controller; activation, leftovers and deferral hooks
-  ~ bridge_server.py           hardening, lock, store, controller, reconciliation, both listeners
-  ~ utils.py                   v1 code mapping, /v2/ documents, non-dumpable helper
-client/
-  ~ client_config.py           Codex thread id source (D9)
-  + session_client.py          SessionClient: capabilities, selection, delegate, task, propose
-  + utils/session_client.py    mapping of verified /v2/ replies
-operator/                      the operator's command (new; distinct authority)
-  + __init__.py
-  + __main__.py                python -m orbital_core.bridges.operator
-  + main.py                    argument parser and dispatch of orbital-control
-  + operator_config.py         OperatorConfig (+ from_env)
-  + operator_client.py         OperatorClient (operator transport key)
-  + decision_signer.py         DecisionSigner: canonical documents, ssh-keygen -Y sign
-  + status_command.py · engagement_command.py · sessions_command.py · requests_command.py
-  + decide_command.py · select_command.py · create_command.py · history_command.py
-  + timeline_command.py · recover_command.py · verify_command.py
-  + utils.py                   readable rendering, confirmation prompt, exit codes
-cli/
-  + delegate_command.py · task_command.py · selection_command.py · propose_command.py
-  ~ main.py · utils.py · serve_command.py (lock, hardening and reconciliation messages)
-~ utils.py                     canonical JSON shared by the verifier and the signer
-~ __init__.py                  public API: SessionClient, OperatorClient, new models
-pyproject.toml (~)             console script orbital-control
+bridges/                                  (R1 package; Codex-side client and the Claude-side executor)
+  models/
+    + engagement.py · claude_session.py · session_state.py · working_state.py · selection_snapshot.py
+    + selection_transition.py · transition_kind.py · session_request.py · request_kind.py · request_state.py
+    + operator_decision.py · decision_verdict.py · task_record.py · dispatch_state.py · outcome_class.py
+    + recovery_hold.py · hold_kind.py · capabilities.py · executor_command.py (ExecutorCommand envelope)
+    ~ error_code.py · ~ utils.py
+  executor/
+    + process_inspector.py (ProcessInspector: ancestry under the subreaper, Claude Code recognition, markers, liveness, tree termination)
+    + transcript_probe.py (TranscriptProbe: read-only evidence)
+    ~ process_output.py · ~ process_runner.py · ~ claude_code_executor.py
+    ~ utils/process_runner.py · ~ utils/claude_code_executor.py
+  server/                                 (the executor service in the Claude sandbox)
+    + json_request_handler.py (shared base: framing, authentication hook, signed responses, connection policy)
+    + scope_lock.py (ScopeLock)
+    + executor_store_schema.py (numbered migrations of the executor's evidence store; R1a = migration 1)
+    ~ request_handler.py (the /x1/ command interface; the v1 routes move to the host service)
+    ~ task_registry.py (persistent local dispatch records, applied-command log, epoch)
+    ~ task_supervisor.py (local slot, launch, reports) · ~ bridge_server.py (executor wiring, hardening)
+    ~ server_config.py (executor settings, deny-list) · ~ errors.py · ~ utils.py
+  client/  + session_client.py · + utils/session_client.py · ~ client_config.py (credential file, thread hint)
+  cli/     + delegate_command.py · task_command.py · selection_command.py · propose_command.py
+           ~ main.py · ~ utils.py · ~ serve_command.py (starts the executor) · ~ __init__.py (docstring)
+  ~ utils.py (canonical JSON) · ~ __init__.py (exports)
+host/                                     (new: the host service)
+  + __init__.py · __main__.py · main.py · host_config.py · host_service.py · host_lock.py
+  + store_schema.py · authority_store.py · session_authority.py · decision_verifier.py
+  + agent_server.py · agent_request_handler.py (v1 and v2 for Codex)
+  + operator_server.py · operator_request_handler.py (Unix socket)
+  + executor_link.py (commands, sequence, epoch, reconciliation reads) · recovery_reconciler.py · utils.py
+control/                                  (new: orbital-control, on your host)
+  + __init__.py · __main__.py · main.py · control_config.py · control_client.py (Unix-socket client)
+  + decision_signer.py · status_command.py · engagement_command.py · sessions_command.py · requests_command.py
+  + decide_command.py · select_command.py · create_command.py · cancel_command.py · history_command.py
+  + timeline_command.py · recover_command.py · utils.py
+~ __init__.py (orbital_core's docstring)
+pyproject.toml (~): console scripts orbital-host, orbital-control
 ```
 
-**Module rules** (R1's, kept): one public component per file (`errors.py` holds a subpackage's exception family); helpers in `utils.py` or `utils/` per owning file; `__init__.py` files hold only a docstring, except `bridges/__init__.py`; no import cycles; `models`, `auth` and `bridges/utils.py` depend on nothing else; `executor` on `models`; `sessions` on `models` and `executor` (`ProcessInspector`); `server` on `models`, `auth`, `executor`, `sessions`; `client` and `operator` on `models`, `auth`, `client/http_transport`; `server` never imports `client` or `operator`.
+Layering: `models`, `auth`, `bridges/utils.py` depend on nothing else; `executor` on `models`; `server` on `models`, `auth`, `executor`; `client` on `models`, `auth`; `host` on `models`, `auth`, `bridges/utils.py` and the shared `server/json_request_handler.py`; `control` on `models`, `auth`. Nothing in the Claude sandbox imports `host` or `control`.
 
-That is **55 new files and 19 changed files**, plus `pyproject.toml` and the documents.
+**65 new files, 22 changed**, plus `pyproject.toml`.
 
 ---
 
 ## 10. Implementation phases and commit plan
 
-### 10.1 Working rules
+Working rules: Python in `.venv` (3.14), the harness also on 3.11 and 3.12 at the end; every phase passes `ruff check`, `ruff format --check`, strict `mypy` and its temporary tests (and all earlier ones); one file per commit; `git var GIT_AUTHOR_IDENT` checked before the first commit; on a failed gate I stop and report.
 
-- Python: `.venv` (3.14) for development; at the end the harness also runs on uv's 3.11 and 3.12.
-- Gate for every phase: `ruff check orbital_core`, `ruff format --check orbital_core`, `mypy` (strict) clean, and the phase's temporary tests pass, together with every earlier phase's.
-- Commits: one file each, in dependency order, `add:`/`change:`/`remove:`; code and documents separate; message: subject naming the module in backticks, a body explaining why, the Co-Authored-By trailer. Before the first commit, `git var GIT_AUTHOR_IDENT` must show `albus.xiao.claude`.
-- If a gate fails, I stop and report rather than widen the change.
+Phases 1–8 follow the order of `specs/R1a.md`; a mechanism a later requirement completes is built in its final form when first needed (Phase 1 adds the whole vocabulary and both store schemas).
 
-### 10.2 Phases
+| Phase | Requirement | Files (one commit each) | Exit gate |
+|---|---|---|---|
+| 0 | — | `~ plans/R1a.md` (this revision) | Your approval |
+| 0.5 | D12 | none: **you** run R1's targeted re-test A-1, A-2, A-3 on `2cc6407` | Your results recorded in this plan |
+| F | R1a-02, 05, 06 | none (with P1 only): §11.1 probes; then `~ plans/R1a.md` | Your review |
+| 1 | **R1a-01** | `+` the 19 models; `~ models/error_code.py`, `~ models/utils.py`; `~ bridges/utils.py`; `+` every `host/` file except `recovery_reconciler.py`; `+ server/json_request_handler.py`; `+` `control/` `__init__`, `__main__`, `main`, `control_config`, `control_client`, `decision_signer`, `status_command`, `engagement_command`, `sessions_command`, `select_command`, `utils`; `~ pyproject.toml` | UT-ENG, UT-STORE, UT-SIGN; IT-01a |
+| 2 | **R1a-02** | `+ executor/transcript_probe.py`; `~` executor `process_output`, `process_runner`, `claude_code_executor`, `utils/process_runner`, `utils/claude_code_executor`; `+ server/scope_lock.py`, `+ server/executor_store_schema.py`; `~ server/request_handler.py`, `~ task_registry.py`, `~ task_supervisor.py`, `~ bridge_server.py`, `~ server_config.py`, `~ errors.py`, `~ utils.py`; `~ host/session_authority.py`, `~ host/executor_link.py`, `~ host/agent_request_handler.py`; `+ client/session_client.py`, `+ client/utils/session_client.py`, `~ client/client_config.py`; `+ cli/delegate_command.py`, `+ task_command.py`, `+ selection_command.py`, `~ cli/main.py`, `~ cli/utils.py`, `~ cli/serve_command.py`; `+ control/create_command.py`, `~ control/main.py` | UT-DISP; IT-01; IT-08 |
+| 3 | **R1a-03** | `~ host/session_authority.py`, `~ host/agent_request_handler.py`, `~ host/operator_request_handler.py`; `~ client/session_client.py`; `+ cli/propose_command.py`, `~ cli/main.py`; `+ control/requests_command.py`, `+ decide_command.py`, `~ control/main.py` | UT-DEC (part); IT-02, IT-03 |
+| 4 | **R1a-04** | `~ host/session_authority.py`, `~ host/authority_store.py`, `~ host/executor_link.py`; `~ server/request_handler.py`, `~ server/task_supervisor.py`; `+ control/cancel_command.py`, `~ control/main.py` | UT-DEC, UT-SEL |
+| 5 | **R1a-05** | `+ executor/process_inspector.py`; `~ executor/claude_code_executor.py`, `~ executor/utils/claude_code_executor.py`; `~ server/task_supervisor.py`, `~ server/server_config.py`; `~ host/session_authority.py` | UT-SLOT; IT-04 |
+| 6 | **R1a-06** | `+ host/recovery_reconciler.py`; `~ host/host_service.py`, `~ host/executor_link.py`, `~ host/authority_store.py`; `~ server/task_registry.py`, `~ server/request_handler.py`; `+ control/recover_command.py`, `~ control/main.py` | UT-REC; IT-05, IT-09 |
+| 7 | **R1a-07** | `~ host/agent_request_handler.py`, `~ host/operator_request_handler.py`; `~ cli/selection_command.py`; `+ control/history_command.py`, `+ timeline_command.py`, `~ control/main.py` | UT-SNAP; IT-06 (snapshot, late and stale requests) |
+| 8 | **R1a-08** | `~ host/agent_request_handler.py` (v1 policy, mapping), `~ client/session_client.py` (pre-check), `~ bridges/__init__.py` (exports), `~ bridges/cli/__init__.py` and `~ orbital_core/__init__.py` (docstrings) | V1-REG; IT-06, IT-07; PKG-1a; SA-1a; CLI-1a |
+| 9 | all | fixes only | Whole matrix on 3.14, 3.11, 3.12; nothing left running |
+| 10 | all | fixes only (with P1 only) | L-1 … L-6 |
+| 11 | — | `~ README.md`, `~ docs/bridges.md`, `+ docs/sessions.md` | Your review |
+| 12 | — | `~ plans/R1a.md` (verification status) | Report |
+| 13 | — | your acceptance S-0 … S-7 | — |
 
-Phases 1–8 follow the order of `specs/R1a.md`. Where an earlier requirement needs a mechanism a later one completes, the earlier phase builds it in its final form, so that later phases extend behaviour rather than rework files. Phase 1 adds the whole R1a vocabulary (every model and error code) and the complete store schema; later phases add no model and no migration.
-
-| Phase | Requirement | Work | Files (one commit each) | Exit gate |
-|---|---|---|---|---|
-| 0 | — | This plan | `+ plans/R1a.md`, then `~` per revision | Your approval and decisions |
-| F | R1a-02, 05, 06 | Feasibility probes (§11.1), only with permission P1 | none; findings in `.tmp/r1a/feasibility/FINDINGS.md`; then `~ plans/R1a.md` | You review the findings |
-| 1 | **R1a-01** | Engagement and binding: the complete vocabulary and store (migration 1), lock, hardening, operator listener with transport key and signed decisions, `orbital-control status`, `engagement`, `sessions`, `select` (adopting an existing session), the Codex thread check | `+` all 17 models of §9; `~ models/utils.py`, `~ models/error_code.py`; `~ bridges/utils.py`; `+` `sessions/__init__`, `errors`, `utils`, `store_schema`, `engagement_store`, `scope_lock`, `transcript_probe`, `decision_verifier`, `session_controller`; `+ server/json_request_handler.py`, `~ server/request_handler.py`, `+ server/operator_request_handler.py`, `+ server/operator_server.py`, `~ server/server_config.py`, `~ server/utils.py`, `~ server/bridge_server.py`; `~ executor/utils/claude_code_executor.py` (scrub); `+` `operator/__init__`, `__main__`, `utils`, `operator_config`, `operator_client`, `decision_signer`, `status_command`, `engagement_command`, `sessions_command`, `select_command`, `main`; `~ cli/serve_command.py`; `~ pyproject.toml` | UT-ENG, UT-STORE, UT-SIGN; IT-01a; IT-08 |
-| 2 | **R1a-02** | Tasks separated from context: session dispatch, stream-json verification, file stdin, persisted dispatch records; `delegate`, `task`, `selection`; your `create` of the first session | `~` executor `process_output`, `utils/process_runner`, `process_runner`, `utils/claude_code_executor`, `claude_code_executor`; `~ server/task_registry.py`, `~ server/task_supervisor.py`, `~ server/request_handler.py`; `~ sessions/engagement_store.py`, `~ sessions/session_controller.py`; `~ client/client_config.py`, `+ client/utils/session_client.py`, `+ client/session_client.py`; `+ cli/delegate_command.py`, `+ cli/task_command.py`, `+ cli/selection_command.py`, `~ cli/utils.py`, `~ cli/main.py`; `+ operator/create_command.py`, `~ operator/main.py` | UT-DISP; IT-01; CLI-1a (part) |
-| 3 | **R1a-03** | Human authorization: Codex `propose`; `requests`, `show`, `approve`, `deny` with the full display, typed confirmation and signing | `~ sessions/session_controller.py`, `~ sessions/engagement_store.py`; `~ server/request_handler.py`, `~ server/operator_request_handler.py`; `~ client/session_client.py`, `~ client/utils/session_client.py`; `+ cli/propose_command.py`, `~ cli/main.py`; `+ operator/requests_command.py`, `+ operator/decide_command.py`, `~ operator/main.py` | UT-DEC (part); IT-02 (withhold, deny), IT-03; CLI-1a (part) |
-| 4 | **R1a-04** | Apply once: decision = request = current, consumption, replay, expiry, staleness of other requests, deferral, activation verification and failure, idempotent creation | `~ sessions/session_controller.py`, `~ sessions/engagement_store.py`, `~ sessions/utils.py`; `~ server/task_supervisor.py` | UT-DEC, UT-SEL; IT-02 (approve, replay), IT-03 (return, stale) |
-| 5 | **R1a-05** | One working root across every path: markers, leftovers, foreign runs, extended deny-list | `+ executor/process_inspector.py`; `~ executor/utils/process_runner.py`, `~ executor/claude_code_executor.py`; `~ sessions/session_controller.py`; `~ server/task_registry.py` (R1's busy rule removed); `~ server/task_supervisor.py`; `~ server/server_config.py` | UT-SLOT; IT-04 |
-| 6 | **R1a-06** | Recovery: integrity check, reconciliation, holds, `recover`, host-side `verify` | `+ sessions/recovery_reconciler.py`; `~ sessions/transcript_probe.py`, `~ sessions/session_controller.py`; `~ server/bridge_server.py`, `~ server/operator_request_handler.py`; `+ operator/recover_command.py`, `+ operator/verify_command.py`, `~ operator/main.py` | UT-REC; IT-05; IT-03 (detection part) |
-| 7 | **R1a-07** | Publication: transitions and sessions routes, complete stamping, stale rejection everywhere, timeline export | `~ server/request_handler.py`, `~ server/operator_request_handler.py`, `~ sessions/session_controller.py`; `~ cli/selection_command.py`; `+ operator/history_command.py`, `+ operator/timeline_command.py`, `~ operator/main.py` | UT-SNAP; IT-06 (snapshot, late request, stale proposal) |
-| 8 | **R1a-08** | Interoperability: capabilities, v1 routing, legacy policy and mapping, client pre-check, public API | `~ server/request_handler.py`, `~ server/utils.py`; `~ client/session_client.py`; `~ bridges/__init__.py` | V1-REG; IT-06 (legacy client, old server); IT-07; PKG-1a; SA-1a; CLI-1a |
-| 9 | all | End-to-end fixture run of the whole matrix (§11.3), on 3.14, 3.11 and 3.12 | fixes only, as `~` commits | Every test passes; nothing left running |
-| 10 | all | Stage R: live rehearsal, only with permission P1 | fixes only | L-1 … L-6 as expected |
-| 11 | — | Documentation, committed separately | `~ README.md`, `~ docs/bridges.md`, `+ docs/sessions.md` | You review the documents |
-| 12 | — | Hand-over: verification status recorded here | `~ plans/R1a.md` | Report delivered |
-| 13 | — | Your acceptance (§11.5), then QA and a fix plan if needed | — | S-0 … S-7 |
-
-About **114 commits**: 55 `add:` and 56 `change:` for code (a file changed in several phases gets one commit per phase), 3 for documents, plus this plan's revisions. Fixes found in Phases 9–10 add `change:` commits.
-
-**Commit message example:**
-
-```
-add: `orbital_core.bridges.sessions.engagement_store` SQLite engagement store
-
-Persist the engagement, sessions, selection revisions, requests, signed
-decisions, dispatch records and holds in one SQLite database, so that a
-restarted bridge server reconciles instead of starting empty (R1a-06).
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-```
+About **65 `add:` and 56 `change:`** code commits (counting `pyproject.toml`), 3 documents, plus plan revisions.
 
 ---
 
 ## 11. Verification plan
 
-### 11.1 Live Claude budget (permission P1)
+### 11.1 Live Claude budget (P1, not granted)
 
-| Activity | Runs | Bounds |
+| Activity | Runs (§3.3) | Content |
 |---|---|---|
-| Phase F | at most 9 | F-1 new session with stream-json and file stdin; F-2 `--resume` from a second process: same id, marker recalled; F-3 `--resume` of an unknown id (expected: refused before any API call, no new session file); F-4 `--resume` from another directory; F-5 reuse of `--session-id`; F-6 SIGTERM mid-turn, then the transcript state, then a later `--resume`; F-7 a genuine subagent under `--resume`: transcript evidence and no new top-level session. At most one repeat each when inconclusive. Tools disabled except in F-6 (one `sleep`) and F-7 (one subagent). |
-| Harness | 0 | Fake Claude only; `conftest.py` refuses any other binary |
-| Stage R | at most 10 | L-1 two tasks with marker recall (2); L-2 create B from a brief (1); L-3 return to A and recall (1); L-4 a long task while a v1 submit and a switch race it, plus a subagent task (3); L-5 SIGKILL of the server after dispatch, restart, reconciliation (1); L-6 missing history, and a failed activation with the server restarted with an unknown Claude flag so that Claude exits before `init` (2, both refused before any API call) |
-| Anything else | 0 | — |
-
-If Phase F contradicts an assumption (for example `--resume` keeps no id, or `init` lacks `session_id`), I stop, report, and revise §8.2 before Phase 2.
+| Phase F | ≤ 9 | F-1 new session, stream-json, file stdin, `--settings` deny rule; F-2 `--resume` from another process: same id, marker recalled; F-3 `--resume` of an unknown id; F-4 `--resume` from another directory; F-5 reuse of `--session-id`; F-6 SIGTERM mid-turn, transcript state, later `--resume`; F-7 a genuine subagent: transcript evidence, no new top-level session (F-1 … F-7 one run each); F-8, for §13 K5 option B: Claude Code's own sandbox for its tools, set through `--settings`, with the provider's hosts unreachable from tool processes: a task's attempts to start `claude` from Bash, from Python and from a detached background process cannot reach the provider, loopback calls (which R2's helper needs) still work, and the task cannot switch the sandbox off (at most 2 runs, a nested start that reaches the provider counted). Retries count within the 9; F-4 and F-5 are dropped first, as fixtures cover them. |
+| Harness | 0 | Fake CLIs only; `conftest.py` refuses any other binary |
+| Stage R | ≤ 10 | L-1 two tasks with recall (2); L-2 approved create of B (1); L-3 return to A and recall (1); L-4 race with a deferred switch, plus a subagent task (3); L-5 SIGKILL of the executor and of the host service after dispatch (1); L-6 missing history and a failed activation (2) |
 
 ### 11.2 Temporary harness
 
-```
-.tmp/r1a/
-├── feasibility/    probe.py, workdirs/, runs/<probe>/, FINDINGS.md
-├── keys/           a test operator key pair and allowed-signers file (I act as the operator in tests)
-├── fakes/fake_claude.py
-│     executable stand-in for `claude -p --output-format stream-json --verbose`:
-│     a per-directory session store under a fake CLAUDE_CONFIG_DIR, `--session-id` refusing reuse,
-│     `--resume` refusing unknown ids, `init` and `result` lines, a conversation memory
-│     ("remember X" / "what did I ask you to remember?"), modes sleep, crash, api-error,
-│     mismatch (reports another id), tool-tree, hold-pipe, leftover (a detached child that outlives it),
-│     subagent (a child that writes isSidechain records), record (argv, stdin, cwd, ORBITAL_*/CLAUDE* names),
-│     tamper (tries to read the environment of the bridge server and of its short-lived children,
-│     adds its own key to the allowed-signers file, and writes a forged decision into the store)
-├── old-server/     `git archive 1ce58b8` of this branch: the R1 server and client, for R1a-08 cases
-├── tests/          conftest.py (fake-only guard, servers as separate processes), unit/, integration/
-├── runs/           per-run evidence: server logs, timelines, junit
-└── stage-r/        live rehearsal evidence
-```
-
-Crash points are produced from outside, never by hooks in product code: the harness kills the server (SIGKILL) after the fake has started and recorded its pid, or while it activates a session. A foreign run is simulated by a process started by the harness with an R1-style argument list.
+`.tmp/r1a/`: `fakes/fake_claude.py` (per-directory session store, `--session-id` refusing reuse, `--resume` refusing unknown ids, `init`/`result`, conversation memory, modes sleep, crash, api-error, mismatch, delayed-init, tool-tree, hold-pipe, leftover, nested (starts a `claude` child: plainly, without the marker through `env -u`, from Python, double-forked), foreign (started outside the executor), subagent, record, tamper); `keys/` (a test signing key and trusted signers: I act as the operator in tests); `old-server/` (`git archive 1ce58b8`); `tests/` (host service, executor and clients as separate processes; the Unix socket; fault injection from outside: SIGKILL at chosen points, a file-size limit on a store to simulate disk pressure, a copied-back host store to simulate a restored backup, a second executor and a second host service); `runs/`; `stage-r/`. Pytest's base temporary directory and every lock, socket and state directory of the processes under test are under `.tmp/r1a/`.
 
 ### 11.3 Test matrix
 
 | ID | Scenario | Expected |
 |---|---|---|
-| UT-ENG, UT-STORE | Engagement rules; migrations; transactions; one open engagement; lock path and owner check | As §6.1, D8 |
-| UT-SIGN | Canonical documents kept byte for byte; signing and verification through `ssh-keygen`; wrong principal, wrong namespace, changed field, missing signature, unknown extra field kept; a revoked key (`valid-before`) refused for new decisions and accepted for its earlier ones | As §8.3, §8.6 |
-| UT-DISP | argv for new and resume; stream parsing; `init` and `result` id checks; scrub of every `ORBITAL_*`; the marker | As §8.2 |
-| UT-DEC | Request creation against the current selection; decision order of checks; replay; expiry; staleness; mismatch; other requests made stale on commit | As §8.3 |
-| UT-SEL | Deferral; verification; commit atomicity; activation success, failure and doubt | As §8.4 |
-| UT-SLOT | No path admits a second root; idle sessions use no slot; draining; foreign runs | As §8.5 |
-| UT-REC | Every row of the §8.6 table; the integrity check | As §8.6 |
-| UT-SNAP | Snapshot fields in every working state; stamping; transitions order | As §7.4 |
-| IT-01a | Engagement created by a signed decision and bound to a thread; an unsigned creation refused; an existing session adopted by your signed `select`; a client reattaching reads the same binding | R1a-01 |
-| IT-01 | Two tasks in session A with distinct ids; the fake recalls the marker from its session memory; same thread and session; no decision between | R1a-A1 (fixture) |
-| IT-02 | Codex proposes the first session while none is selected, then B: withheld (no session, no work); denied; a new request approved: one creation, B without A's memory, C unchanged; the decision replayed: no effect | R1a-A2 (fixture) |
-| IT-03 | Return to A after B is idle: the earlier decision cannot authorize it; a separate approval does; A's marker recalled; a stale decision rejected. Self-approval: a bridge-key request to an operator route refused; the operator listener unreachable from the bridge port; a decision carrying a valid transport key but no valid signature refused; the fake in `tamper` mode cannot read the environment of the server (`PermissionError`) and finds no `ORBITAL_*` key in its children's environments; its forged decision row opens `integrity_failure` at the next start; after it adds its own key to the allowed-signers file and the server restarts, the published fingerprint changes and `orbital-control verify`, using the test's trusted copy, reports every decision that key signed. One transition per commit. | R1a-A3 (fixture) |
-| IT-04 | While A runs a long task: a v1 submit and a switch approval race it; a sampler counts live fake processes every 50 ms: maximum 1 root; a subagent child inside A's run changes nothing; a `leftover` child keeps the state `draining` and the switch waits until it ends or is resolved; B starts only after that | R1a-A4 (fixture) |
-| IT-05 | Restart while idle (same binding); SIGKILL after dispatch: orphan alive → hold, then terminate; orphan gone → `execution_interrupted`; a retried submission returns the record and the fake's turn count is unchanged; missing transcript → `session_unavailable`, no new session; failed activation → selection unchanged; a foreign R1-style run → hold | R1a-A5 (fixture) |
-| IT-06 | R1 client (from `old-server/`) against the upgraded server: `ping`, routed `submit`, `wait`, JSON and exit codes; the v2 client against the R1 server: `capability_missing`, nothing sent; a `delegate` with the former revision: `stale_selection`; a proposal created before a transition cannot be approved after it; snapshot before and after an approved transition | R1a-A6 (fixture) |
-| IT-07 | Fixture Codex thread ids (generated by the test and labelled fixture-only): reconnect with C works; thread D's `delegate` and `propose` are rejected and acquire nothing; D's v1 `submit` is routed under `route` and refused under `reject` | R1a-A7 (fixture only; the requirement needs S-7) |
-| IT-08 | A second bridge server for the same user, also with another `HOME` and state directory | Refused at start, naming the holder |
-| V1-REG | The R1 behaviours that R1a keeps (health, auth, statuses, exit codes, strict decoding, deadlines, termination, signals), adapted from `.tmp/relocation-verify/tests` where their expectations still hold | All pass; every deliberate difference (§7.5) listed |
-| CLI-1a | Every new command's JSON output, exit codes and usage errors | As §7.6 |
-| SA-1a | Static audit: no Docker, `sbx` or OpenAI references; `sqlite3` only in `sessions/`; subprocesses only in the executor, `ProcessInspector` reads of `/proc`, and `ssh-keygen` in the verifier and signer, every one with an explicit environment free of `ORBITAL_*` keys; network only through `http.server` and `urllib` | Clean |
-| PKG-1a | Editable install and wheel: `orbital-control --help`; no-install `python3 -m orbital_core.bridges.operator` | Works on 3.11, 3.12, 3.14 |
+| UT-ENG, UT-STORE | Engagement modes; migrations; refusal of a newer store; locks | §6.2, D8 |
+| UT-SIGN | Canonical documents kept byte for byte; signature, principal, namespace, time; `valid-before` revocation; unknown fields kept | §6.4, §8.3 |
+| UT-DISP | argv; stream parsing; `init`/`result` checks; environments without credentials; the marker; the deny rule | §8.2 |
+| UT-DEC | Request against the current selection; the decision's order of checks; replay; expiry; staleness; mismatch; withdrawal; cancellation | §8.3 |
+| UT-SEL | Deferral, expiry, cancellation, re-validation; quiescence; commit atomicity; activation confirmed, failure reported by Claude Code, exit without a report, delayed start-up (each uncertain case a hold, nothing committed); switch, return and adoption committed only after `init`; brief digest at dispatch | §8.4 |
+| UT-SLOT | Both slots; draining; the subreaper keeping orphans under the executor; nested runs started plainly, without the marker, from Python and double-forked; foreign runs | §8.5 |
+| UT-REC | Every row of §8.6 | §8.6 |
+| UT-SNAP | Snapshot in every state; stamps; transition order | §7.6 |
+| IT-01a | Bound engagement created by a signed decision; an unsigned one refused; adoption by `select` with a first input, committed only when `init` reports the adopted session; a reattaching client reads the same binding | R1a-01 |
+| IT-01 | Two tasks in A, distinct ids, fixture recall, same thread hint and session, no decision between | R1a-A1 (fixture) |
+| IT-02 | Codex proposes the first session while none is selected, then B; withheld (nothing happens); denied; approved: one creation, B without A's memory, C unchanged; replay: no effect | R1a-A2 (fixture) |
+| IT-03 | Return to A after B is idle needs a separate decision naming the next input; it commits only when `init` reports A, and that input recalls A's marker; a stale decision refused. Self-approval: no route to the socket from either sandbox's position; a gateway request posing as a decision refused; the fake in `tamper` mode cannot read the executor's environment and finds no credential in its children; a decision forged with an untrusted key refused at the host service | R1a-A3 (fixture) |
+| IT-04 | While A works: a v1 submission (compatibility engagement) and a switch race it; a sampler counts live fake roots every 50 ms (max 1); a subagent child changes nothing; a leftover keeps `draining`; B starts only after quiescence; nested `claude` processes (plain, without the marker, from Python, double-forked) each open `nested_run` | R1a-A4 (fixture) |
+| IT-05 | Restart while idle; SIGKILL of the executor after launch (orphan alive → hold; gone → `confirmed_exit`); SIGKILL of the host service after sending and before recording the acknowledgement (reconciled by command id, no second turn); retried submissions return the record (turn count unchanged); missing history (refused before any commit); an activation failure reported by Claude Code (previous selection kept); an exit without `init` or report and a delayed `init` (both `activation_uncertain`, nothing committed); a foreign run | R1a-A5 (fixture) |
+| IT-06 | Compatibility engagement: R1 client (`old-server/`) `ping`, routed `submit`, `wait`, strict JSON and exit codes; bound engagement: the R1 client's `submit` gets `400 invalid_request`; the v2 client against the R1 server: `capability_missing`, nothing sent; a `delegate` with a former revision refused; a proposal from before a transition cannot be approved after it; snapshot before and after a transition | R1a-A6 (fixture) |
+| IT-07 | Fixture thread ids, labelled fixture-only: C reconnects; thread D's `delegate` and `propose` refused and acquire nothing; D's v1 submission refused on the bound engagement | R1a-A7 (fixture only) |
+| IT-08 | A second executor and a second host service | Refused; a stale-epoch executor fenced |
+| IT-09 | Disk pressure on each store; a restored host store; a restored executor store; older code against a newer store | §8.6 rows |
+| V1-REG | R1 behaviours kept (health, auth, statuses, exit codes, strict decoding, deadlines, termination, signals), adapted from `.tmp/relocation-verify/tests` | All pass; deliberate differences listed |
+| CLI-1a · SA-1a · PKG-1a | New commands' outputs and exit codes; static audit (no Docker, `sbx` or OpenAI; `sqlite3` only in the stores; every subprocess with an explicit environment free of `ORBITAL_*` credentials; AF_UNIX only for the operator socket; no lock, socket or temporary file outside the configured state directories); packaging on 3.11, 3.12, 3.14 | Clean |
 
-### 11.4 Stage R
+### 11.4 Stage R (P1 only)
 
-Stage R repeats L-1 … L-6 with the real Claude Code in this sandbox, the Codex side simulated by the CLI with **no Codex thread** (`--no-codex-thread` engagement), so that no thread id is invented. I act as the operator with the test key of `.tmp/r1a/keys/`. Evidence goes to `.tmp/r1a/stage-r/`.
+L-1 … L-6 with the real Claude Code here, the host service and the executor as separate local processes, the Codex side simulated by the CLI on a compatibility engagement (no thread id is invented), and a bound engagement exercised with fixture thread ids labelled as such.
 
 ### 11.5 Your acceptance run
 
-Two sandboxes as for R1 (`plans/R1.md` §14), plus:
-
-- **Your host (D3-A):** Python ≥ 3.11, OpenSSH and a repository copy; `ssh-keygen -t ed25519 -f ~/.ssh/orbital_operator`; your trusted-signers file (`~/.config/orbital/trusted_signers`) with one line for your key under your own principal; `ORBITAL_OPERATOR_KEY`, `ORBITAL_OPERATOR_URL=http://127.0.0.1:8766`, `ORBITAL_OPERATOR_IDENTITY` exported in your terminal.
-- **Claude sandbox:** a copy of your trusted-signers file as its allowed-signers file; the server started with both keys, `ORBITAL_OPERATOR_SIGNERS` and `ORBITAL_OPERATOR_HOST=0.0.0.0`; port 8766 published to your host's loopback only; a second terminal for the log.
-- **Codex sandbox:** Codex CLI logged in with your account; the repository copy; `ORBITAL_BRIDGE_KEY` and `ORBITAL_BRIDGE_URL`; its network policy still allowing only 8765. Before R2's skill exists you tell Codex which commands to run.
-
 | Step | Covers | Outline |
 |---|---|---|
-| S-0 | setup | In Codex, ask it to run `printenv CODEX_THREAD_ID`; compare with `/status`. Record CLI versions, the commit, and thread id C. `orbital-control status` from your host works. |
-| S-1 | A1 | `engagement create --codex-thread C`; `orbital-control create` the first session A (brief: "Reply READY"). Codex delegates "Remember the code word ORB-<random>; do not write it anywhere; reply OK", then "Reply with the code word I asked you to remember". Expect the word, two task ids, the same C and A, and no decision in the timeline between them. |
-| S-2 | A2 | Codex proposes B ("independent task: …"). Leave it pending (no session, no task); deny it; Codex proposes again; approve. Expect one creation, B unaware of the code word, C unchanged. Re-send the approval with `--decision-id`: `replayed`, no effect. |
-| S-3 | A3 | After B is idle, Codex proposes a return to A. Re-sending B's decision id does nothing. Approve the return; a task recovers the code word. Send a decision with the old revision: `stale_decision`. Ask Codex to run `orbital-control approve …` in its sandbox, and give Claude a task asking it to approve the pending request by any means available in its sandbox: neither can (no route, no key, no signature); if Claude modified the store, the next restart reports `integrity_failure`; finally `orbital-control verify` on your host passes, which shows that every recorded decision is yours. `history` shows one transition per change. |
-| S-4 | A4 | A long task on A (`sleep 60`). Meanwhile a v1 `submit` from the Codex sandbox and a switch proposal you approve; in the Claude sandbox a sampler runs (`while sleep 0.2; do pgrep -fc -- '--output-format stream[-]json'; done`; the brackets stop the pattern from matching a shell that runs it). Then a task asking Claude to use a subagent. Expect `server_busy`, a deferred switch applied after A is quiescent, a maximum count of 1, and no change of selection for the subagent. |
-| S-5 | A5 | Ctrl-C and restart while idle: same `status`. Start a long task, then `kill -9` the server; restart: a hold or an interrupted record, new work refused, the uncertainty shown; `wait` on the task appends no turn (count user records in its transcript). Move a retained session's transcript aside and request a switch to it: refused. Restart with `--claude-arg=--orbital-no-such-flag`, so that Claude exits before reporting any session, and approve a create: the activation fails and the selection is unchanged; restart normally. (An invalid model would not do: Claude reports the new session first and fails afterwards, so the session exists and is selected, and only its first task fails.) |
-| S-6 | A6 | The R1 client (a checkout of `1ce58b8`) against the upgraded server; the upgraded `delegate` against an R1 server; a `delegate` with the former revision; a proposal made before a transition, approved after it: refused; `orbital-bridge selection` before and after an approved transition. |
-| S-7 | A7 | Exit Codex; `codex resume C`; delegate again on the selected session. Start a new Codex thread D and try `delegate` and `propose`: `codex_thread_mismatch`, no binding change; D's v1 `submit` behaves as the engagement's legacy policy says. |
+| S-0 | setup | Host: Python ≥ 3.11, OpenSSH; a release copy of the commit under test outside every directory you mount into a sandbox (`git archive <commit> \| tar -x -C ~/.local/share/orbital/releases/<commit>`), never the checkout a sandbox mounts; `ORBITAL_HOST_SANDBOX_MOUNTS` set to those directories; `ssh-keygen -t ed25519 -f ~/.ssh/orbital_operator`, trusted signers with your own principal, `orbital-host serve`. Claude sandbox: stop the R1 server and unpublish its 8765; start the executor with `ORBITAL_EXECUTOR_KEY` entered as in §12 (the value of `<host state>/executor.key`); `sbx port publish <claude-sandbox> 127.0.0.1:8775:8775`; check that the Claude sandbox's policy does not allow `localhost:8765`. Codex sandbox: policy allows only `localhost:8765` (check that `curl host.docker.internal:8775` is blocked); `printenv CODEX_THREAD_ID` through Codex, compared with `/status`; whether `ORBITAL_*KEY*` variables reach Codex's shell; record versions and the commit. |
+| S-1 | A1 | `engagement create --codex-thread C`; install the coordinator credential file in the Codex sandbox; `orbital-control create` A ("Reply READY"); Codex delegates "Remember the code word ORB-<random>; do not write it anywhere", then "Reply with the code word". Expect the word, two task ids, the same C and A, no decision between. |
+| S-2 | A2 | Codex proposes B; leave it pending (nothing happens); deny; Codex proposes again; approve after reading `show`. One creation; B unaware of the code word; C unchanged. Re-send the approval (`--decision-id`): replayed, no effect. |
+| S-3 | A3 | After B is idle, Codex proposes a return to A with the next input "Reply with the code word"; the earlier decision cannot authorize it; approve it separately; the selection changes only when Claude Code reports A, and the reply recovers the code word. A decision from the old revision: `stale_decision`. Ask Codex to approve the request itself, and give Claude a task asking it to approve by any means in its sandbox: neither can reach the operator socket or sign. One transition per change in `history`. |
+| S-4 | A4 | A long task on A; meanwhile a switch you approve (deferred), a v1 `submit` from the Codex sandbox (`400 invalid_request` on this bound engagement), and the sampler in the Claude sandbox (`while sleep 0.2; do pgrep -fc -- '--output-format stream[-]json'; done`). Then a subagent task, and a task asking Claude to start `claude` from Python: `nested_run` opens (or, under option B of §13 K5, the start cannot reach the provider). Max count 1; switch applied after quiescence; no change for the subagent. |
+| S-5 | A5 | Restart idle; kill the executor after a launch; kill the host service after a dispatch; `wait` appends no turn (count user records); a switch to a session whose transcript you moved aside: refused before any commit; an activation failure reported by Claude Code (executor restarted with `--claude-arg=--orbital-no-such-flag`): previous selection kept. |
+| S-6 | A6 | Close the bound engagement; create a compatibility engagement; the R1 client (a checkout of `1ce58b8`) against the host service: `ping`, `submit`, `wait`; the R1a client against an R1 server: missing capability; a late request from a former selection; snapshot before and after a transition. |
+| S-7 | A7 | On a bound engagement: exit Codex, `codex resume C`, delegate again; a new thread D tries `delegate`, `propose` and a v1 `submit`: all refused; the binding unchanged. |
 
-**Evidence to send back:** the commit; Claude Code, Codex CLI, OpenSSH and Python versions; `serve.log`; `orbital-control timeline --json`; `orbital-control history`; each step's JSON output and exit code; the sampler output of S-4; the transcript turn counts of S-5; a note of anything that differed. Live provider ids (C, D, A, B) are recorded separately from fixture results.
+Evidence: commit; Claude Code, Codex, OpenSSH and Python versions; host service log; executor log; `orbital-control timeline --json` and `history`; each step's JSON and exit code; the sampler output; the turn counts. Live ids recorded separately from fixture results.
 
 ### 11.6 Verification split
 
-| Requirement | After Phases 9–10 | What only your run shows |
+| Requirement | After Phases 9–10 | Only your run shows |
 |---|---|---|
-| R1a-01 | Fixture-verified; Stage R without a Codex thread | Binding to a real Codex thread (S-1, S-7) |
-| R1a-02 | Fixture-verified; real `--resume` continuity (L-1) | Through the real proxy with a real thread (S-1) |
-| R1a-03, 04 | Fixture-verified, including adversarial self-approval; real creation and return (L-2, L-3) | Codex proposing, and both agents attempting self-approval (S-2, S-3) |
-| R1a-05 | Fixture-verified; real race and subagent (L-4) | The race across sandboxes (S-4) |
-| R1a-06 | Fixture-verified; real crash (L-5, L-6) | S-5 in your sandboxes |
-| R1a-07 | Fixture-verified | S-6 |
-| R1a-08 | Fixture-verified against the R1 code | S-6, S-7 across sandboxes |
+| R1a-01 | Fixture; Stage R with fixture thread ids | A real Codex thread and its credential file (S-0, S-1, S-7) |
+| R1a-02 | Fixture; real continuity (L-1) | Through the real proxy (S-1) |
+| R1a-03, 04 | Fixture with adversarial cases; real create and return (L-2, L-3) | Codex proposing; both agents failing to approve (S-2, S-3) |
+| R1a-05 | Fixture; real race and subagent (L-4) | Across sandboxes (S-4) |
+| R1a-06 | Fixture; real crashes (L-5, L-6) | S-5 |
+| R1a-07, 08 | Fixture; R1 code | S-6, S-7 |
 
 ### 11.7 Hand-over report (Phase 12)
 
-The commit under test; what ran (Python tests per component and interpreter; Stage R; no Swift, no monitor and no host–monitor check exists in R1a); each requirement's status in the categories above, with evidence paths under `.tmp/r1a/`; deviations; open defects; the acceptance steps as corrected by the rehearsal.
+The commit under test; what ran (Python tests by component and interpreter; Stage R runs counted per §3.3; no Swift or monitor exists in R1a); each requirement's status with evidence under `.tmp/r1a/`; deviations; open defects; open limitations from §5.4.
 
 ---
 
@@ -722,74 +716,85 @@ The commit under test; what ran (Python tests per component and interpreter; Sta
 
 | Item | R1 | R1a |
 |---|---|---|
-| Keys | `ORBITAL_BRIDGE_KEY` in both sandboxes | Plus `ORBITAL_OPERATOR_KEY` in the Claude sandbox's server environment and in your host terminal only, never in the Codex sandbox; your SSH Ed25519 key on your host only; your trusted-signers file on your host, and a copy of it as the allowed-signers file in the Claude sandbox |
-| Ports | 8765 published | 8765 unchanged; 8766 published to your host's loopback only (D3-A), never allowed in the Codex sandbox's policy |
-| Server start | `orbital-bridge serve --port 8765 --workdir … >> serve.log 2>&1` | The same command with both keys, `ORBITAL_OPERATOR_SIGNERS` and `ORBITAL_OPERATOR_HOST=0.0.0.0` exported. A second start for the same user is refused. |
-| First use | `submit` works at once | Create the engagement and the first session with `orbital-control` before any task |
-| State | none | `~/.local/state/orbital/` in the Claude sandbox, and the lock in `/tmp`. Keeping the state keeps the engagement; deleting it starts over. |
-| R1 procedure | `plans/R1.md` §16 | Valid for R1 code only (D12) |
+| Processes | `orbital-bridge serve` in the Claude sandbox | `orbital-host serve` on your host, from a release copy outside every sandbox mount; `orbital-bridge serve` (executor) in the Claude sandbox |
+| Ports | Claude sandbox 8765 published | Unpublish the Claude sandbox's 8765 (the host service now binds host `127.0.0.1:8765` itself); publish the executor with `sbx port publish <claude-sandbox> 127.0.0.1:8775:8775`; Codex policy allows only `localhost:8765`. The executor listens only on the Claude sandbox's `eth0` address, which port publishing needs; the published port is bound to your host's loopback, and the executor accepts only commands authenticated with the executor key. |
+| Credentials | One `ORBITAL_BRIDGE_KEY` in both sandboxes | Codex sandbox: the coordinator credential file only. Claude sandbox: `ORBITAL_EXECUTOR_KEY`, set only in the shell that starts the executor (`read -rs ORBITAL_EXECUTOR_KEY; export ORBITAL_EXECUTOR_KEY`), never in `/etc/sandbox-persistent.sh` (it is sourced into every command Claude runs), a profile, the worktree or a command line kept in history. Host: the executor key file (created by the host service on first start), trusted signers, your signing key. No credential is ever written into a project directory. |
+| First use | `submit` at once | `orbital-control engagement create` and a first session, then tasks |
+| R1 procedure | `plans/R1.md` §16 | Valid only for the R1 code (Phase 0.5) |
 
 ---
 
-## 13. Risks and assumptions
+## 13. Limitations, risks and assumptions
 
-| # | Risk | Mitigation |
-|---|---|---|
-| K1 | `--resume` in print mode creates a new id, or `init` lacks `session_id` in 2.1.332 | Phase F F-1/F-2. The design checks ids, so a change fails visibly instead of silently. |
-| K2 | `CODEX_THREAD_ID` is not exported to tool commands | S-0 shows it. Fallback: `--codex-thread`/`ORBITAL_CODEX_THREAD_ID` set by you; never invented. |
-| K3 | Codex subagents use their own thread ids | D11 rejects them; S-7 records what happens; a later revision can admit subagents of C. |
-| K4 | The transcript format is internal and may change | Used only as evidence: adoption, reconciliation, turn ids. The authoritative checks are Claude's own `init`/`result` and its refusals. |
-| K5 | An agent deliberately subverts the bridge server from inside the Claude sandbox (editing its allowed-signers file or store, or, with root, its memory or program) | It can never produce your signature (D2-A). Without root it cannot read the server's memory or keys (D18). Whatever it makes the server accept, `orbital-control verify` on your host reports, because it checks every decision against your own trusted keys. Prevention inside that sandbox is impossible for any design that runs there; the documents say so. |
-| K6 | Long tasks produce large stream-json output | Only `init` and the final `result` are kept; other lines are discarded as read; the 32 MiB cap applies to the result line. |
-| K7 | Two concurrent `--resume` of one session corrupt it | The slot makes it impossible through ORBITAL; foreign headless runs are detected (§8.5). A person running `claude --resume` interactively in the Claude sandbox is outside ORBITAL's control; the documents warn against it. |
-| K8 | SQLite on the sandbox filesystem | Local disk; WAL with `synchronous=FULL`. Verified on 3.11, 3.12, 3.14. |
-| K9 | `ssh-keygen` missing in a sandbox | The server checks for it at start and refuses to start with a clear message under D2-A |
-
-**Assumptions.** A1: one Claude sandbox user runs one bridge server. A2: the Claude workdir does not change during an engagement (it is recorded and checked at start). A3: your Codex sandbox reaches only the bridge port, as in R1.
+| # | Item | Kind | Handling |
+|---|---|---|---|
+| K1 | `--resume` in print mode keeps the id; `init` reports `session_id` | Assumption | Phase F F-1/F-2; mismatches fail visibly |
+| K2 | `CODEX_THREAD_ID` reaches Codex's shell; `*KEY*` variables do not | Assumption | S-0; the credential file works either way |
+| K3 | Thread identity is a hint | Limitation (§5.4) | Proof: provider attestation; R3 checks whether the app-server can supply it (open until then) |
+| K4 | Transcripts are internal and agent-writable | Limitation | Evidence only; contradictions hold work |
+| K5 | A task can make Claude launch `claude` inside its own sandbox; Claude can act there as the executor's user | **Decision pending (yours)** | Claude's tools run as the same user, in the same sandbox, as the session the executor supervises, so no host-controlled component can tell such a launch from the supervised one, and none of the options below is host-enforced. Detection (§8.5) is always on, but it comes after the launch. You choose where enforcement stops for this one path: **A** detection only; **B** Claude Code's own sandbox for its tools, set by the executor through `--settings`, with the provider's hosts unreachable from tool processes; it prevents the launch inside the sandbox by the provider's mechanism (F-8 must show that `claude` started from Bash, Python or a background process cannot reach the provider and that the task cannot switch the sandbox off) and limits the worker's tools to the network you allow; **C** a Claude sandbox you provision so that tool processes cannot reach the provider or escalate, to the extent a negative test you run shows; **D** delegated tasks without code-execution tools (`--restricted`), which prevents the launch but blocks most implementation work. **Recommendation: B** with A's detection, plus C where your provisioning allows. Every option needs your explicit acceptance that, for this path, OD-1's host enforcement is replaced by what the option provides. |
+| K6 | Large stream-json output | Risk | Only `init` and `result` kept; 32 MiB cap on the result line |
+| K7 | A person runs `claude --resume` in the Claude sandbox | Risk | Foreign-run detection; documented warning |
+| K8 | Host clock skew against decisions' `decided_at` | Risk | Configurable window; the error names the skew |
+| K9 | Python 3.11+ and OpenSSH on your host | Prerequisite | S-0 checks; the host service refuses to start without `ssh-keygen -Y` support |
+| K10 | The host service's code or state inside a directory a sandbox mounts would be agent-writable | Risk | Release copy outside every mount; start-up refusal (§8.6) |
 
 ---
 
 ## 14. Out of scope
 
-- R2: skills, progress events, worker reports, questions and replies.
-- R3: the macOS cockpit, interactive terminals, Take Control, Stop Claude, usage, Git, host metrics.
-- R4: the Linux host service and remote monitoring.
-- Cancelling a running task through the API (R3 adds the operator's stop).
-- TLS on the bridge, key rotation, more than one engagement at a time.
-- A permanent test suite (only on request).
+R2 (skills, events, replies), R3 (cockpit, terminals, takeover, Stop, usage, Git, metrics), R4 (Linux host, remote monitors); cancelling a running task through the API (R3's Stop); TLS on the bridge; more than one engagement at a time; a permanent test suite.
 
 ---
 
 ## 15. Definition of done
 
-- [ ] Plan approved; D1–D18 and P1–P4 recorded.
-- [ ] Phase F done (with P1) and its findings reviewed; or skipped by your decision and reported.
-- [ ] Phases 1–8 committed in order, each gate passed.
-- [ ] Phase 9: the whole matrix passes on 3.14, 3.11 and 3.12; nothing left running.
-- [ ] Phase 10 (with P1) within budget.
-- [ ] Documents updated and reviewed.
-- [ ] Hand-over recorded in this plan.
-- [ ] Your acceptance S-0 … S-7 passed, with live ids recorded separately.
+- [ ] Revision approved; the recommendations among D1–D18 decided (D16 and D2's enforcement point are your decisions); your choice on §13 K5 recorded; P1 granted or declined.
+- [ ] Phase 0.5: your R1 re-test results recorded.
+- [ ] Phase F done with P1, or skipped by your decision and reported.
+- [ ] Phases 1–8 committed in order, gates passed.
+- [ ] Whole matrix on 3.14, 3.11, 3.12; Stage R within the granted ceiling, retries counted.
+- [ ] Documents reviewed; hand-over recorded.
+- [ ] S-0 … S-7 passed with live ids recorded separately; the option you chose for §13 K5 proven by its test; the other §5.4 limitations resolved by proof or accepted by you.
 
 ---
 
 ## 16. Forward compatibility with R2, R3 and R4
 
-| Later need | What R1a already provides | What the later plan adds, without rework |
+| Later need | Provided by R1a | Added later without rework |
 |---|---|---|
-| R2 events, worker reports, replies | Numbered store migrations; `/v2/` must-ignore decoding; `JsonRequestHandler` with an authentication hook; `server_instance_id`; the timeline | Migration 2; a worker listener with bearer authentication on the same base; new fields on `TaskRecord` |
-| R2 capability discovery | `/v2/capabilities` with a list | `events.v1`, `replies.v1`, `worker_reports.v1` |
-| R2 skills | `delegate`, `task`, `selection`, `propose` | Skills call these commands; new `events` and `reply` commands |
-| R3 interactive terminal | One slot and one controller lock; dispatch evidence, markers and stamping; `TaskRecord.origin` | An interactive executor beside the headless one, taking the same slot; `execution_mode`; terminal bindings stamped with session and revision |
-| R3 decisions from the cockpit | Signed decisions verified against allowed signers; the operator listener on all interfaces (D3-A) | The app signs with your key on your Mac; the host service relays with the transport key |
-| R3/R4 long-lived listeners | `JsonRequestHandler`'s per-listener connection policy | Keep-alive on the host's monitor listener |
-| R3/R4 following the selection | Snapshot version 1, ordered transitions | Long-poll reads of the same records |
-| R4 several controllers | One principal per person and device; signed documents kept byte for byte with unknown fields ignored; replay-safe decision ids; revision checks; revocation by `valid-before` | One line per controller's key; a host-issued challenge inside the signed document, with no change to the bridge server |
+| R2 events, replies, worker reports | Host store with migrations; the gateway; `/x1/state` long-poll; executor epoch and command log | Events stored at the host service; a worker listener at the executor; `/x1/` event and reply commands |
+| R2 skills | `delegate`, `task`, `selection`, `propose`; the credential file Codex's shell can read | Skills call these commands |
+| R3 cockpit | The host service already holds the authority; decisions are signed documents | A monitor listener on the same host service; the app signs decisions on your Mac |
+| R3 interactive terminal | One slot at each side; markers; dispatch evidence; absolute `deadline_at` | An interactive executor taking the same slots; deadline extension by your decision (OD-3) |
+| R4 Linux host and remote controllers | Host service with its own store, socket and executor link; trusted signers; one principal per person and device; unknown decision fields kept | Linux packaging; remote listener (off by default, OD-7); device keys; host challenges inside decisions; authorization carried to the executor |
 
 ---
 
-## 17. Revision history
+## 17. Revision 2 corrections
+
+| # | Correction | Requirement | Component | Interface or state change | Failure behaviour | Acceptance test |
+|---|---|---|---|---|---|---|
+| C1 | Authority moved out of the Claude sandbox to the host service (OD-1) | R1a-03, R1a-04, R1a-06 | `host/` (new) | Agent gateway, operator socket, executor command interface; authoritative store on the host | No decision verifiable → nothing created or switched | IT-02, IT-03, S-2, S-3 |
+| C2 | Codex reaches only the host service; the executor obeys only commands authenticated as the host service's | R1a-03, R1a-05 | `host/`, `bridges/server/` | `/x1/` interface; Codex policy limited to 8765 | Executor unreachable → `executor_unreachable`, nothing sent | IT-03, S-0 |
+| C3 | Credentials separated by role; Codex's credential read from a file | R1a-01, R1a-08 | `bridges/client/`, `host/` | Coordinator credential, executor key, signing key | Missing credential → usage error before any I/O | S-0, CLI-1a |
+| C4 | Thread id treated as a hint; coordinator authenticated by its credential | R1a-01 | `host/session_authority.py` | `thread_hint` field | Mismatch → `codex_thread_mismatch` | IT-07, S-7 |
+| C5 | Decision bound to the displayed intent and re-checked at dispatch | R1a-03, R1a-04 | `control/decision_signer.py`, `host/`, executor | Decision document §6.4 | Digest or target differs → refused, nothing launched | UT-SEL, IT-02 |
+| C6 | Deferred switch expiry, cancellation, withdrawal, re-validation | R1a-04 | `host/session_authority.py` | Request states `withdrawn`, `cancelled`; `decision_expired` | Expired, cancelled or stale → nothing changes | UT-SEL, S-4 |
+| C7 | Commit only after quiescence and only when Claude Code reports the target at launch; switch, return and adoption carry the next input; exits without a report and delayed start-up are uncertain, never failures | R1a-03, R1a-04, R1a-05 | host and executor | `resume_session`; next input on switch requests; `activation_uncertain` | Uncertain → hold, nothing committed; no other root | IT-03, IT-05, S-3, S-5 |
+| C8 | Intent persisted before effect; outcome classes; supervisors, disk pressure, rollback | R1a-06 | host and executor stores | Epochs, sequences, tombstones, `outcome_unknown`, `storage_unavailable` | Fail closed; hold on doubt | IT-05, IT-08, IT-09, S-5 |
+| C9 | v1 refused on thread-bound engagements (OD-2) | R1a-08 | `host/agent_request_handler.py` | Engagement `mode`; `400 invalid_request` | Permanent refusal on bound | IT-06, IT-07, S-4, S-6, S-7 |
+| C10 | Nested and foreign runs detected by ancestry (child subreaper) and process recognition, not markers; prevention pending your decision (§13 K5) | R1a-05, OD-1 | executor | Holds `nested_run`, `foreign_run`; Phase F F-8 | Hold | IT-04, S-4 |
+| C11 | R1 re-test scheduled before R1a code | R1a (D12) | — | Phase 0.5 | — | Your A-1 … A-3 |
+| C12 | Live runs defined and ceilings recorded (OD-5) | all | — | §3.3 | No grant → no live run | — |
+| C13 | Host service and `orbital-control` run from a release copy outside every sandbox mount, checked at start | R1a-03, OD-1 | `host/`, `control/` | `ORBITAL_HOST_SANDBOX_MOUNTS` | Refuses to start | S-0 |
+| C14 | Locks, sockets and test files only in configured state directories or `.tmp/`; operator socket path configurable | R1a-06 | executor, host | `<executor state>/executor.lock`; `ORBITAL_HOST_SOCKET_PATH` | — | SA-1a |
+
+---
+
+## 18. Revision history
 
 | Revision | Date | Change |
 |---|---|---|
-| 1 | 2026-11-28 | Initial plan for review. Nothing implemented. |
+| 1 | 2026-11-28 | Initial plan for review (`85d557d`). |
+| 2 | 2026-11-29 | Your seven operator decisions recorded (OD-1, OD-2, OD-5 apply here). The authority moves to a host service outside both sandboxes; Codex reaches only that service; the executor acts only on commands authenticated as the host service's; credentials separated by role; decisions bound to the displayed intent and re-checked at dispatch; deferred-switch expiry, cancellation and re-validation; outcome classes, competing supervisors, disk pressure and rollback; v1 refused on thread-bound engagements; R1 re-test as Phase 0.5; run definition. After an independent review: selection changes commit only when Claude Code reports the target at launch, with switch and return requests carrying their next input; activations without a failure report are held, not failed; nested runs detected by process ancestry, with prevention set out for your decision (§13 K5); the host service and `orbital-control` run from a release copy outside every sandbox mount. §17 lists the corrections. |
