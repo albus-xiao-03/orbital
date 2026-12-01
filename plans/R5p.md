@@ -1,11 +1,11 @@
 # R5p Implementation Plan — quota-management skills for Codex CLI and Claude Code
 
-> **Status:** Revision 4, **awaiting your review**. Nothing is implemented. You authorized this revision and offline checks of its appendix with synthetic inputs (2026-12-01). Implementation, installation, live provider calls and changes to your account or CLI settings need separate authorization; U-1 … U-5 and the pending requests RQ-1 and RQ-2 remain your decisions.
+> **Status:** Revision 5, **awaiting your review**. Nothing is implemented. You authorized this revision and offline checks of its appendix with synthetic inputs (2026-12-01). Implementation, installation, live provider calls and account or CLI settings changes need separate authorization; you perform live verification in the respective sandboxes. U-1 … U-5 and the pending requests RQ-1 and RQ-2 remain open.
 > **Implements:** `specs/R5p.md` (R5p-01 … R5p-09, acceptance R5p-A1 … R5p-A9, release criterion), unchanged · **Builds on:** no ORBITAL code; R5p runs with the bridge stopped and only observes a bridge-owned writer (§18) · **Governed by:** `CONSTRICTION.md`, which overrides this plan, every decision in it and every permission recorded in it.
-> **Branch:** `feature/dynamic-workload`. Revision 3 was reviewed at `4301eab`. Before this revision, the local branch, your host clone and `origin` all pointed at `4301eab`, so there were no later edits of yours to carry over (§3.3). For R5p only, the spec's `feature/dynamic-load` reads as this branch (O-1). O-2, O-3 and OD-4 are preserved; O-4 stays deferred.
+> **Branch:** `feature/dynamic-workload`. Revision 4 was reviewed at `97563ad`. Before this revision, the local branch and your host clone both pointed at `97563ad`, so there were no later edits of yours to carry over (§3.3). For R5p only, the spec's `feature/dynamic-load` reads as this branch (O-1). O-2, O-3 and OD-4 are preserved; O-4 stays deferred.
 > **Inputs:**
 > - `specs/R5p.md`;
-> - your review of Revision 3 (8 items, restated in §1.2), of Revision 2 (8 items) and of Revision 1 (21 findings);
+> - your review of Revision 4 (10 findings, mapped in §1.2), of Revision 3 (8 items), of Revision 2 (8 items) and of Revision 1 (21 findings);
 > - the environment record `.tmp/r5p/setup-20261130/environment.md`;
 > - provider documentation, help texts and the offline app-server schema under `.tmp/r5p/plan-20261130/` and `.tmp/r5p/setup-20261130/reference/` (§2.3).
 >
@@ -67,69 +67,109 @@ You give Codex or Claude Code an ordinary development task and walk away.
 - **Once capacity is verified for the actual blocking meter,** the skill continues the exact unfinished task once, in the same authorized session, and you can take control throughout that continuation.
 
 The primary concern, premature stopping, drives the design. The agent stops early only on proof, never on uncertainty, and never on its own say-so:
-- **Completion is bound to what you asked for** (§7.7). Before any work, the hook records your prompt's objective class and the paths and commands it names. A coding task ends only when its done-checks passed after the last change. An untouched coding task marked "answer" stays open, and so does an unrelated green test after a partial edit, or a block while independent work remains.
-- **Only you can stop it.** Your stop counts only from your terminal, a typed `qm:` line, or one of the fixed stop phrases, which the hook recognizes itself. The agent's own pause after "implement this feature" is a yield, and is nudged.
-- **Nudges cannot loop or lapse quietly.** A turn without an accepted ending is nudged up to three times per stall. Only a genuinely new result renews that budget; repeating an identical check does not.
+- **Completion follows what you actually asked for** (§7.7). Before any work, the hook records an obligation record from your prompt: its kind (change, review, diagnose, verify, question), its parts, and a role for every item it names: input, editable, prohibited, expected output, done-check, or a report command whose failures you want to hear about. "Review `src/parser.py` without editing it" ends with a review; "Why does `make test` fail?" ends with a diagnosis; "Run `pytest` and report failures" ends with the failures. Already-correct code and documentation-only work have their own endings. A partial edit plus a green legacy suite never closes a multi-part task. A later prompt of yours revises the obligations ("leave A untouched and only review B" retires the edit of A); the agent never can.
+- **Only you can stop it.** Your stop counts only from your terminal, a typed `qm:` line, or one of the fixed stop phrases, which the hook recognizes itself. Scheduled text is never a control; a cross-session stop phrase is only a resumable, marked pause.
+- **Nudges cannot loop or lapse quietly.** A turn without an accepted ending is nudged up to three times per stall; only a genuinely new result renews that budget. Only the recorded one-use nonce makes a Codex prompt our nudge.
 
 **What else holds:**
-- **Two skills, one pinned runtime, no bridge.** Each skill is self-contained, and works with the other agent offline and the bridge stopped. A one-shot helper owns each pending wake; there is no supervisor. The default bands are 60/80/90 %, with costs per window, event-driven reassessment, and separate tests of the reduced and drain bands.
-- **Bounded work stays operational near the limit (§7.4).**
-  - At 89 % the agent runs its 0.5-point test.
-  - A step of exactly 2 points can justify an early pause; a step of at most 2 cannot.
-  - A step whose maximum could reach the provider limit (20 points, or no maximum at all) is split, or done tool by tool behind checkpoints. It is never paused, and one response is never assumed to fit the reserve.
-  - A failed refresh never turns an old 95 % into fresh proof, and never clears a confirmed blocker.
-- **Accounting counts each item once (§7.2).** Admission is anchored on earlier readings, so a running child that the readings already show counts only for what remains. The posting delay and the sample age of undated readings are explicit admission-only Assumptions, 300 s each. Any longer delay observed widens them, and they never support a proof or a clearance. A faster burn narrows concurrency and step size at the same utilization.
-- **Children (§7.8).** Children are never bound by elimination, so an unrelated worker of the same type is kept apart, and an ambiguous child never changes or completes your task. Background processes that survive their parent are held. Codex can still close its children at suspension.
-- **Evidence for the actual blocking meter (§6.2–6.3).** A blocker clears only through its own meter, or a mapping qualified by equal reset instants. A weekly status-line blocker is never cleared by a five-hour probe row. Codex reads are dated per read, by their own reset evidence. Identifiers are compared like for like.
-- **Delivery and control through turn end (§9.3–9.6, §10.4).**
-  - Attached receipts are authorized through the lease's admitted turn, and the daemon's ordering works either way.
-  - The controller lives until the automatic turn ends; your terminal controls interrupt the turn themselves; every surface denies and records an approval request in an automatic turn, so nothing waits for you while you are away.
-  - Replay needs terminal evidence for the exact prior turn, cancellation is durable, and the dispatch text is conditional.
-- **Your account and settings (§9.6, §9.8).** A re-login is detected and held for you. The resumed process's effective restrictions are verified. Your billing configuration is preserved, which is not a guarantee about overage. A wait you pick in Claude's menu is honoured. A Codex goal is cleared with `/goal clear`.
-- **Retirement and privacy (§10.7, §11.4, §11.10).** Ticks retire by state, `disable` exposes every residual owner, routine force removal is gone, bookkeeping is bound to its exact command, and credentials are filtered before any write of ours.
-- **Full support is per named configuration (§5.3).** It is declared only in a configuration whose clearance, ownership, permission and operator-control requirements your runs qualified; the rest are manual-only, stated.
-- **Verification.** I verify only offline: the toolkit, its reproductions and the plan's checks. Every policy rule is a planned fixture test, and all live runs are yours. Appendix A is decisive: every case's verdict and every import require that case's labels, and missing values, empty ids, incomplete scans, cleanup-only runs and missing account bindings never pass.
+- **Two skills, one pinned runtime, no bridge.** Each skill is self-contained and works with the other agent offline and the bridge stopped. A one-shot helper owns each pending wake; there is no supervisor. The default bands are 60/80/90 %.
+- **Quota accounting is right in both directions (§7.2, §7.4).** The latest reading is the floor: an older reading or estimate can lower only what is still charged for a running item, never the latest value (W18: 60 then 78 never admits a four-point child across 80). Eleven of a child's twelve reserved points already reflected still count once (W12). Posting delay, external use and a single response's cost are admission estimates. An active task's first stale 95 % with a failed refresh continues one bounded step while rechecking (W16); a task already paused on a confirmed blocker waits for affirmative clearance (W17). A local 30 % threshold, a 35 % reading and an ambiguous throttle never prove provider exhaustion (W19). Ordinary low-use concurrency runs at once (W20). The 82 % shorter step, the 89 % half-point test, the exact two-point exception and the split for an uncertain cost are kept.
+- **Freshness and applicability for the actual blocking meter (§6.3–6.4, §9.1).** A window's value is dated only by its own reset: a five-hour rollover never dates the weekly value or `ordinaryUsageAllowed`. Mixed-age rows are dated row by row; a forecast that moves early dates nothing by itself. A matching model slug or a coincident account failure never makes a bucket govern. An unavailable `ordinaryUsageAllowed` matters only to the incident that needs it. Where the interface cannot date a recovery, the wake shows the exact manual check. Your university account keeps its independent `/usage` recovery; a weekly blocker with only a five-hour row stays held.
+- **Delivery and replay (§9.5).** Replay needs the exact gate rejection, every page or a complete ordered stream, and explicit evidence that no model turn ran, per transport. Revision 4's toolkit replayed in eight synthetic cases; Revision 5 holds in all (§3.3). Receipt, the start of the next action, and a verified productive result are separate records.
+- **Who can act (§7.8, §9.4).** An indistinguishable Codex child never acquires parent authority: such requests are rejected while any child lives. A child's background job is tracked by descent, wherever it runs, and holds attached and detached dispatch alike. Writer checks are bound to the owning instance and repeated at admission; incomplete visibility is ambiguous, never idle.
+- **Control through turn end (§9.8, §10.4).** A native wait you picked changes ownership only on observed events, never after elapsed time. The controller's timer interrupts at a deadline mid-response, before and after the receipt, or the limitation is stated per surface. A lost launcher holds uncertain delivery for reconciliation.
+- **Identity, permissions and effects (§8.3, §9.6).** The sign-in type alone binds no account; a Claude directory-and-method binding is labelled partial wherever it is used. Settings and MCP files are compared by content. Equivalent retries are denied across tools and spellings, and "not done" needs a verifying observation.
+- **Disable across linked worktrees (§11.2).** Ownership per physical file, key and list entry; prior states restored exactly; disabling A leaves B working; `config.toml` is never written.
+- **Full support is per named configuration (§5.3, §13.5).** One useful configuration per provider is the minimum owner-run path: NC-C-print and NC-X-exec, 14 and 17 live runs before repeats. Further surfaces are increments. An unqualified capability blocks only the configurations that need it.
+- **Verification.** I verify only offline: the toolkit, its reproductions and the plan's checks. Every runtime rule is a planned fixture; every live observation is yours and pending.
 
-### 1.1 What changed in Revision 4
+### 1.1 What changed in Revision 5
 
-| Area | Revision 3 | Revision 4 |
+| Area | Revision 4 | Revision 5 |
 |---|---|---|
-| Your stop | The agent's own `qm control pause` in any turn you prompted counted as yours | Only your terminal, a typed `qm:` line, or a stop phrase the hook recognizes (§7.7, D36) |
-| Completion | A verification that exited 0 after the last change, or `--kind answer` with no change | Bound to the objective class and the deliverables and done-checks recorded before work; whole-suite fallback; a block only with no independent work left (§7.7, D37) |
-| Nudge budget | Renewed by any observable result, so a repeated check renewed it forever | Renewed only by a new fingerprint, a new check (two per fingerprint), or a new child result (D38) |
-| Bounded work | Rule 5 admitted any smallest step, even a 20-point one, as one bounded step | Rule 5 only when safe from the provider limit; rule 5b splits, or works tool by tool behind checkpoints (§7.4, D39) |
-| Stale evidence | A failed refresh let the undated value decide | `suspend(last-known)` with the reading's own class and sample; never `exhausted`; W16, W17 |
-| Inclusion | Timing inclusion with λ = 60 s, assumed | Anchored on earlier readings (W12); posting delay and sample age as admission-only Assumptions of 300 s, widened by any longer delay observed, never used for proofs or clearances (§7.2, D40) |
-| Burn | Not shown | W13: concurrency and step size narrow at the same utilization; launches fit below `drain_at` |
-| Children | Elimination binding; Codex tools denied at suspension | No elimination; unrelated workers untracked and blocking nothing; ambiguous results never touch the task; surviving processes hold only a detached dispatch; `close_agent` at suspension (§7.8) |
-| Clearing | A probe row kind rule, so a five-hour row could clear a weekly status-line blocker | Only the same meter or a mapping qualified by equal `resets_at`; `no-dated-source` held (§6.2, D41) |
-| Codex freshness | Each transport dated by one measured delay | Each read dated by its own reset evidence (§6.3, D42) |
-| Buckets | Governance by slug, single view or co-movement | By exact slug, single view or provider block; never co-movement or alias |
-| Identity | One digest over several fields; Claude partial | Salted references per identifier, like for like; Claude re-login detected; optional telemetry identifier (D47) |
-| Attached delivery | The receipt needed `QM_DISPATCH_ID`; daemon stage 2 assumed the response came first | Authorized through the lease's admitted turn; stage 2 in either order (D44) |
-| Control after the receipt | The helper exited at `delivered` | The controller lives until the turn ends, across nudges, respawned by a hook or any `qm` call; your terminal controls interrupt without it (D43) |
-| Approvals in automatic turns | A TUI could answer; else the helper interrupted after 120 s | Denied and recorded by our hook on every surface, the Codex daemon included |
-| Shifted-policy recovery | Codex needed a real reset to clear a shifted suspension | A threshold you shifted clears on your raised threshold and a later reading (§9.1) |
-| Local settings and Stage L homes | `<project>/.claude/settings.local.json`; Stage L in your real `CODEX_HOME` | The file Claude Code reads, at the repository root (C20); Stage L in the disposable `CODEX_HOME` |
-| Replay | A complete item list sufficed | Terminal evidence for the exact prior turn (§9.5) |
-| Cancellation | Two writes | A cancel intent written first (§9.7) |
-| Permissions | The mode's name | Effective restrictions: flags with values, settings digests, `system/init` (D46) |
-| Native wait | Off in enabled projects | Off; a wait you pick yourself honoured (§9.8) |
-| Retirement | Gate released 30 min after a tick's expiry; routine `--force` in Stage L | Resolution by state; residual owners exposed; conditional dispatch text; no routine force (§10.7, D45) |
-| Bookkeeping | Any command starting with the launcher | One simple command, its arguments, role and turn (§11.4) |
-| Privacy | Verbatim prompts and approvals beside a credential promise | A filter before every write of ours; the CLI's raw stream as the stated exception; cleanup that waits for a later process start, stated (D50) |
-| Evidence | Verdict over recorded checks only; nulls compared equal; pages cut at 50 silently | Required labels per case and capability; nulls and empty ids never pass; incomplete scans exit 6; accounts bound; context checked; keyed settings digests (D49) |
-| Configurations | Capabilities per surface | Named configurations with four requirement groups; manual-only ones listed (§5.3, D48) |
+| Completion | One objective class; every prompt-named path a deliverable | An obligation record: kind, parts, and a role per item (input, editable, prohibited, expected output, done-check, report command); review, diagnose, report, already-correct and documentation-only endings; every part needs its result; your later prompts revise it (§7.7) |
+| Admission | A minimum over anchored terms, which an older reading could pull below the latest | The latest reading's v⁺ is the floor; earlier readings only lower an overlapping item's remaining share (§7.2, W18) |
+| Stale 95 % | `suspend(last-known)` on the first stale sight | Rule 1b: one bounded step while rechecking; a paused task still needs clearance (W16, W17) |
+| Policy and exhaustion | Not distinguished in the examples | A shifted threshold, a reading above it and a throttle make a `threshold` blocker, at most `suspected` (W19) |
+| Codex dating | Reset evidence on any window dated the whole read | Only the window's own reset dates its value; forecasts, mixed ages, same-instance recovery handled; manual paths stated (§6.3) |
+| Bucket governance | Exact slug, single view or provider block | Single view or a provider block on that bucket for this action; a matching slug only `applies` |
+| `ordinaryUsageAllowed: null` | Made the whole account manual | Scoped to the incident that needs `true` |
+| Claude probe freshness | Qualified by a failed, empty or even zero-byte forced failure | `cached-fallback` (a populated cached report shown) or `usage-fetch` (the probe's own fetch in the debug log) |
+| Replay | First page only; tool-only events, missing `num_turns` and a missing gate accepted | Exact gate rejection, all pages or a complete ordered stream, explicit no-turn evidence, per transport (F-X5b-exec, F-X5b-daemon) |
+| Turn binding | The first `turn/started` seen was taken as the target | Only the id `turn/start` returned (toolkit `rpc.py`) |
+| Codex child requests | Deferred while a child ran, then applied | Rejected while a child lives; re-issued by the parent afterwards |
+| Background processes | Tracked by cwd in the worktree; held only detached dispatch | Tracked by descent; hold attached and detached dispatch |
+| Writer checks | Project directory only; unreadable processes ignored | Owner instance, repeated at admission; other directories, `hidepid` and malformed lists ambiguous |
+| Native wait you picked | R5p dispatched at `resets_at` + 600 s | Ownership changes only on observed events |
+| Deadline mid-response | Not stated for attached Claude | The controller's timer; limitation per surface |
+| Lost launcher | "The model changes nothing" | `uncertain-delivery` with reconciliation |
+| Nudge classification | Any `[qm-nudge` prompt inside a dispatch | The recorded one-use nonce only |
+| Account binding | The sign-in type alone could bind | An identifying field needed; Claude partial binding labelled |
+| Effects | The same command only; the agent's "not done" accepted | Effect signatures across tools and spellings; reconciliation needs an observation |
+| Linked worktrees | No per-file ownership; a `config.toml` block listed | Per physical file, key and entry; tri-state prior values; `config.toml` never written |
+| Toolkit | 16 files | 17 files (`qmts.py`); every reported defect repaired with a before/after reproduction (§3.3) |
+| Owner path | Every case on every surface; L-13 implied 32 trials | A minimum path per provider, increments per surface, L-13 5 runs per configuration, a version-invalidation table (§13.5) |
 
 ### 1.2 Disposition
 
 The **Evidence** column says how each fix is established:
-- **O**: offline, executed in this revision: the toolkit regression, the 13 before/after reproductions, the three Revision 2 regressions rerun, the plan's checks (§3.3);
+- **O**: offline, executed in this revision: the toolkit reproductions R1–R22 run on the Revision 4 and Revision 5 helpers, the regression, the earlier reproductions rerun, and the plan's checks (§3.3);
 - **F**: a deterministic fixture test planned for implementation, not yet executed (§14.3);
-- **L**: your live evidence (Appendix A);
+- **L**: your live evidence, pending (Appendix A);
 - **P**: the fix leaves a capability partial on some surface (§1.3).
 
-**Your review of Revision 3 (items 1–8)**
+**Your review of Revision 4 (findings 1–10).** "R" cases are toolkit reproductions with synthetic inputs, run on both revisions' extracted helpers; "Rev 4 → Rev 5" is what each returned.
+
+| # | Finding | Revised sections | Regression case | Observed (O) or expected (F, L) result | Evidence |
+|---|---|---|---|---|---|
+| 1a | Roles: inputs, editable, prohibited, expected outputs, report commands | §7.7 | UT-ROLES | Each named item gets one role; a prohibited edit is denied and fails any ending | F |
+| 1b | Review without editing; diagnosis; a failing report | §7.7 | UT-ROLES, E2E-PREMATURE-C/X | Each ends normally, a failing run being valid evidence | F |
+| 1c | Already-correct code; documentation-only work | §7.7 | UT-ROLES | `no-change-needed` with checks on the untouched workspace; docs without a whole-suite run | F |
+| 1d | Partial edit plus green legacy suite on a multi-part task | §7.7 | UT-ROLES | Stays open: a part has no result | F |
+| 1e | A later instruction revises or replaces obligations; the agent cannot | §7.7, §10.3 | UT-ROLES, UT-NONCE | "Leave A untouched and only review B" retires the edit of A; the agent's own call is rejected | F |
+| 2a | 60 then 78, external use unobserved, an older 61: no four-point child across 80 | §7.2, W18 | UT-FLOOR | Launch refused (P⁺ 83); Revision 4 admitted it (62) | F |
+| 2b | 11 of 12 reserved points already reflected | §7.2, W12 | UT-FLOOR | rem = 1; launch admitted | F |
+| 2c | Posting delay, external use, single-response cost as estimates | §7.2, §7.4 | UT-SAMPLE | Admission only; never a proof or a clearance | F |
+| 2d | First stale 95 % in an active task versus a paused confirmed blocker | §7.4 rule 1b, W16, W17 | UT-STALE-FIRST | Active: a bounded step while rechecking; paused: affirmative clearance only | F |
+| 2e | A local 30 %, a 35 % reading and an ambiguous throttle | §7.4, §9.1, W19 | UT-POLICY | `threshold` and at most `suspected`; never `exhausted` | F |
+| 2f | Low-use concurrency without a reset; 82 %, 89 %, exactly 2, uncertain cost kept | W20, W1–W4, W14, W15 | UT-POLICY, UT-ADMIT | Three children at 20 %; the kept rows unchanged | F |
+| 3a | A five-hour rollover dates no weekly value or permission flag | §6.3, §9.1 | UT-CODEX-DATE | Only a window's own reset dates it | F |
+| 3b | Mixed-age rows; a forecast moving early; the first check 7 min after reset; same-window recovery | §6.3, §6.4, §9.1 | UT-CODEX-DATE, UT-BLOCKER | Row by row; the move dates nothing; dated from the reset; a manual path within the instance | F |
+| 3c | Slug or coincident failure never governs; `ordinaryUsageAllowed` scoped to its incident | §6.3, §9.1, §5.3 | UT-CODEX-DATE | `applies` only; that incident manual, nothing else | F |
+| 3d | University `/usage` recovery kept; weekly held on a five-hour row only | §6.4, §9.1 | R8, R8b, R8+ (freshness qualification); UT-MAPPING | Rev 4 PASS on a zero-byte and on a failed `p6` → Rev 5 INCONCLUSIVE for both; a populated cached `p6` PASS; `usage-fetch` as the second path | O, F, L |
+| 4a | Codex: page 1 user message, page 2 assistant reply | §9.5 | R1, R1+ | Rev 4 PASS → Rev 5 FAIL; the control PASS | O |
+| 4b | Claude: tool-only assistant event, `num_turns` missing | §9.5 | R2, R2b, R2+ | Rev 4 PASS, PASS → Rev 5 FAIL, INCONCLUSIVE; the control PASS | O |
+| 4c | No gate seen; empty item set; malformed record; unrelated new turn | §9.5 | R3, R4, R6, R5 | Rev 4 PASS in all four → Rev 5 INCONCLUSIVE in all four | O |
+| 4d | Another Codex turn completing before the target's `turn/start` reply | §9.5 | R7 | Rev 4 `rpc.py` exit 0, the foreign turn's status → Rev 5 exit 5, the target's `failed` | O |
+| 4e | Daemon and `exec` qualified independently; ambiguity preserves the checkpoint; receipt, next action, productive result apart | §9.5, A.2 F-X5b-exec, F-X5b-daemon | UT-REPLAY-5; F-X5b-* | Each transport its own case; `uncertain-delivery` with no replay | F, L |
+| 5a | A Codex child acquires no parent authority | §7.8, §11.4 | UT-AUTHORSHIP | Rejected while a child lives, never deferred | F |
+| 5b | A background job outside the worktree; a process appearing mid-scan; overlap the same for both paths | §7.8 | UT-PROCS | Tracked by descent; `unclassified` holds; attached and detached held alike | F |
+| 5c | Writer bound to the owning instance and repeated at admission; another directory; incomplete visibility | §9.4; `qmwriter.py` | R16, R16+; UT-WRITER-BIND | Rev 4 exit 0 (idle) with a Codex CLI elsewhere → Rev 5 exit 4 (ambiguous); nothing running still idle | O, F |
+| 5d | Malformed Claude session lists; malformed Codex goal responses | §9.4; `handover.py` | R18, R15 | Rev 4 PASS "S not listed", PASS "goal absent" → Rev 5 FAIL, INCONCLUSIVE | O |
+| 5e | Standalone Codex without a daemon configuration; four children fixture-only | §9.4, §13.5, §14.4 | R16+; E2E-A3-C/X | Idle with no daemon; four children labelled fixture-only | O, F |
+| 6a | A native wait you picked, silently cancelled, or firing late | §9.8 | UT-NATIVE-EVENTS | Ownership by observed events only; no dispatch at `resets_at` + 600 s | F, L |
+| 6b | What interrupts attached Claude at a deadline mid-response, after the receipt too | §10.4, A.3 L-13 | UT-DEADLINE-TIMER; L-13 deadline on CIa | The controller's timer with F-C4b, else `partial`, stated | F, L, P |
+| 6c | Launcher and every hook gone | §9.5 | UT-DEADLINE-TIMER, UT-LAUNCHER | `uncertain-delivery` and reconciliation | F |
+| 6d | The one-use nonce; scheduled or cross-session control text | §7.7, §10.3 | UT-NONCE | A prefix without the nonce is yours; a cron "stop" is no control | F |
+| 7a | A sign-in type with no identifying fields; a Claude directory and method across an account switch | §9.6; `handover.py` | R20, R20b; UT-BIND | Rev 4 PASS → Rev 5 INCONCLUSIVE; Claude PASS with `binding: partial` recorded (Rev 4: not recorded) | O, F, P |
+| 7b | A settings or MCP file changed at the same path | §9.6; `qmsnap.py` | R17; UT-BIND | Rev 4 "untouched" → Rev 5 FAIL "changed: hooks.Stop" | O, F |
+| 7c | Lossless references; equivalent retries; verifiable reconciliation; fresh approval when different | §8.3, §8.4, §10.5 | UT-EFFECTS | Signatures across tools; "not done" needs an observation; new approval when different or redacted | F |
+| 8a | `autoContinueAtUsageLimit` true, false or absent; per-file ownership; an identical pre-existing rule | §11.2 | UT-WORKTREES | Restored exactly; your rule kept | F |
+| 8b | Two linked worktrees in both orders with your edit; B works after A is disabled | §11.2, A.3 L-10 | UT-WORKTREES; L-10 | Both orders pass; `user-edit-kept`, `b-works-after-a-disabled` | F, L |
+| 8c | U-3's real repository-wide effect; the `config.toml` contradiction | §5.7 U-3, §11.2, §10.7 | Plan text | Explained in U-3; `config.toml` never written | — |
+| 9a | F-C2: every probe variant calibrated; zero-byte `p6`; the cached fallback | A.2 F-C2; `handover.py` | R8, R8b, R8+ | As 3d; calibration covers `calp4`, `calp5`, `calp6fail` | O, L |
+| 9b | F-C3: a debug log ending before the fires; captures without API duration | A.2 F-C3; `handover.py` | R9, R9b, R9+ | Rev 4 PASS, FAIL → Rev 5 INCONCLUSIVE, INCONCLUSIVE; full coverage PASS | O |
+| 9c | F-C3b: expected content, created by the admitted tick | A.2 F-C3b; `hooklog.py`, `handover.py` | R10, R10+ | Rev 4 PASS on a file written in your turn → Rev 5 FAIL; written in the tick's turn PASS | O |
+| 9d | The mapping importer; F-C5's prompt count; restrictions before admission | §13.4; A.2 F-C5; `qmts.py` | R11, R12, R12+; UT-EXPORT | Mapping importable; one prompt in `corr/` (Rev 4: 2, FAIL); reverse order INCONCLUSIVE, normal order PASS (Rev 4: no check) | O, F |
+| 9e | F-X3–F-X7 and F-C6: owner, approval request and denial, posture, goal state, correlated workers | A.2 | R13, R13b, R13+, R14, R14+, R15 | Rev 4 PASS on a timeout, on another turn's request, on uncorrelated starts and on a malformed goal → Rev 5 INCONCLUSIVE, FAIL, FAIL, INCONCLUSIVE; controls PASS | O, L |
+| 9f | Independent setups; stop on failure or an empty session id | A.3 setup, A.2 F-C5, F-X5 | R22 | Rev 4 called the runtime three times and wrote `stage-l.env` after a failed clone → Rev 5 no call, no file | O |
+| 9g | L-9 success and foreign hook; L-10 linked worktrees; L-8 at the actual pause; L-13 distinct results | A.3 | Plan text; `qmcheck.py` labels | Planned commands; labels required per case | L |
+| 9h | The settings checker after a same-length change with mtime kept | `qmsnap.py` | R17 | As 7b | O |
+| 9i | Sanitized case evidence; validated fields; home-path and MCP-name leaks; raw-output retention stated | §11.10, A.1; `handover.py` | R19, R21 | Rev 4 leaked the server name and the home path, and had no case evidence → Rev 5 clean, with `invalid` for a bad field | O |
+| 10a | A minimum owner path, increments, L-13's count, version invalidation, natural resets | §13.5 | Plan text | 14 and 17 live runs for one configuration per provider; L-13 5 per configuration | — |
+| 10b | Phase 0's D1–D35; blocking only dependent configurations | §13.2, §13.5 | `check_plan.py` | D1–D50; per-configuration blocking | O |
+
+**Your review of Revision 3 (items 1–8)**, as resolved in Revision 4; rows Revision 5 changed say so
 
 | # | Issue | Revised sections | Test or observation | Expected outcome | Evidence |
 |---|---|---|---|---|---|
@@ -141,19 +181,19 @@ The **Evidence** column says how each fix is established:
 | 2a | At 89 %, run the useful 0.5-point test | §7.4, W2, B.1 steps 2–3 | UT-ADMIT, E2E-A9-C/X | `admit-bounded`, run, refreshed after | F |
 | 2b | Exactly 2 points indivisible against only a 2-point maximum | W3, W4, B.1 steps 6–7 | UT-ADMIT | Early pause only for the exact cost; the maximum is run | F |
 | 2c | A 20-point or undefended maximum; shrink or checkpoint without an early pause, and without assuming one request fits | §7.4 rule 5b, W14, W15, B.1 steps 8–9, D39 | UT-SPLIT | `split` with a stated budget, or tool by tool behind checkpoints; never a pause | F, P (K31) |
-| 2d | A failed refresh never turns an old 95 % into fresh proof | §6.1, §6.5, §7.4 rule 1, W16 | UT-STALE | `suspend(last-known)` with the old sample; never `exhausted` | F |
+| 2d | A failed refresh never turns an old 95 % into fresh proof | §6.1, §6.5, §7.4 rule 1, W16 | UT-STALE | Never `exhausted`; revised in Revision 5: an active task's first stale sight takes a bounded step while rechecking (rule 1b, W16) | F |
 | 2e | A confirmed blocker still needs affirmative clearance | §9.1, W17 | UT-STALE, UT-BLOCKER | Stays through any failed recheck | F |
-| 3a | A running child: 12 reserved, 11 reflected | §7.2, W12, D40 | UT-SAMPLE, UT-ADMIT | Only the remaining point counts, plus the readings' rounding | F |
+| 3a | A running child: 12 reserved, 11 reflected | §7.2, W12, D40 | UT-SAMPLE, UT-ADMIT | Only the remaining point counts, plus the readings' rounding; in Revision 5 never below the latest reading (W18) | F |
 | 3b | Qualify the posting delay before treating charges as included | §7.2 | UT-SAMPLE; F-X1c, F-C2 and run-time observations | An admission-only Assumption of 300 s, five times the 60 s you questioned, widened at once by any longer delay observed, never used for a proof or a clearance | F |
 | 3c | A faster own burn at the same utilization | §7.3, W13 | UT-ADMIT, E2E-A2-C/X | One child instead of two; a shorter step in drain | F |
 | 3d | Codex closing or reconciling running children at suspension | §7.7, §7.8, B.4 | UT-CHILD; F-X7 | `close_agent` and `wait_agent` allowed; the controller interrupts child turns on the daemon | F, L |
 | 3e | Four children, a late start, an unrelated same-type worker, a background process surviving its parent | §7.8, B.4, §14.4 | UT-CHILD, UT-BGPROC, E2E-A3-C/X (fixture-only) | Each counted and held correctly; four-child coverage labelled fixture-only | F |
-| 3f | An ambiguous child never changes or completes the parent's task | §7.8, D13 | UT-CHILD | Unattributed results; Codex completions deferred while a child runs | F |
+| 3f | An ambiguous child never changes or completes the parent's task | §7.8, D13 | UT-CHILD | Unattributed results; revised in Revision 5: Codex requests that change the task are rejected while a child lives (UT-AUTHORSHIP) | F |
 | 4a | Status line weekly 95 % against a five-hour-only `/usage` at 20 % | §6.2, §9.1, B.2 step 4, D41 | UT-MAPPING | Held, `waiting(no-dated-source)` | F |
 | 4b | The same meter, scope, account and window, or a qualified mapping | §6.2, §9.1 | UT-MAPPING, UT-QUAL; F-C1 with F-C2 | Mapping only by equal `resets_at` on one account | F, L |
 | 4c | Independent `/usage` qualification for your university sign-in | §6.2, §6.4 | UT-QUAL; F-C2 | The probe qualified alone, without the status line | F, L |
-| 4d | One reset delay cannot date later Codex responses | §6.3, D42 | UT-CODEX-FRESH; F-X1b | Each read dated by its own reset evidence, per wake and transport | F, L |
-| 4e | An alias or coincident movement never establishes governance | §6.3 | UT-CODEX-FRESH | Exact slug, single view or provider block only | F |
+| 4d | One reset delay cannot date later Codex responses | §6.3, D42 | UT-CODEX-FRESH; F-X1b | Revised in Revision 5: each window dated only by its own reset evidence, per wake and transport (UT-CODEX-DATE) | F, L |
+| 4e | An alias or coincident movement never establishes governance | §6.3 | UT-CODEX-FRESH | Revised in Revision 5: single view or a provider block on that bucket only; a slug only `applies` | F |
 | 4f | Account and workspace identifiers like for like | §6.1, §6.3, §9.6, D47 | UT-IDENTITY; the toolkit (one reference per identifier) | `accountId` never against `userId`; two missing never equal | O, F |
 | 5a | Attached receipts without an inherited `QM_DISPATCH_ID` | §9.4, §9.5, §11.4, D44 | UT-RECEIPT; B.2 step 7 | Authorized through the lease's admitted dispatch, writer and turn | F |
 | 5b | The daemon's hook before the client has the turn id | §9.5, B.3 | UT-DAEMON-ORDER | Stage 2 in either order | F |
@@ -166,11 +206,11 @@ The **Evidence** column says how each fix is established:
 | 6a | A configuration directory and sign-in method survive a switch of accounts | §6.4, §9.6, D47 | UT-IDENTITY; F-C2 (`login-stable`, telemetry identifier) | A re-login holds for your confirmation | F, L, P |
 | 6b | The permission mode's name survives other restriction changes | §9.6 check 8, C19, D46 | UT-PERMS; F-C5 (`posture`) | Effective restrictions verified, or held for manual continuation | F, L |
 | 6c | Billing configuration against an allowance guarantee | §9.6 check 6, K36 | UT-POSTURE | Configuration preserved; overage stated as not preventable | F, P |
-| 6d | A Claude wait you armed, with the setting false | §9.8, C10 | UT-NATIVE | Honoured, never gated; R5p waits until `resets_at` + 600 s | F |
+| 6d | A Claude wait you armed, with the setting false | §9.8, C10 | UT-NATIVE | Honoured, never gated; revised in Revision 5: ownership changes only on observed events, never at `resets_at` + 600 s (UT-NATIVE-EVENTS) | F |
 | 6e | A Codex recovery instruction that clears the goal | §9.8, §10.9 | F-X6b (`goal-cleared`) | `/goal clear`, then `qm resume` | L |
 | 7a | A cron created before its id was saved | §10.7 | UT-RETIRE | Found by intent and text | F |
 | 7b | A final fire delayed by a busy session | §10.7 | UT-RETIRE | Gate kept by state, not by a margin | F |
-| 7c | A launcher disappearing after preflight | §9.5, §10.7, D45 | UT-LAUNCHER | Conditional dispatch text: nothing changes; `uncertain-delivery` | F |
+| 7c | A launcher disappearing after preflight | §9.5, §10.7, D45 | UT-LAUNCHER | Conditional dispatch text lowers the chance of an effect; `uncertain-delivery` with reconciliation (revised in Revision 5) | F |
 | 7d | A model instruction cannot guarantee free retirement | §10.7 | UT-RETIRE | A fallback only; never relied on | F |
 | 7e | Disable stops automatic work and exposes residual owners | §10.7 | UT-RETIRE; L-9 | Exit 3 with each residual owner listed | F, L |
 | 7f | The minimum gate; prior local settings restored when safe; no routine force | §10.7, §11.2, A.3 | UT-RETIRE; reproduction 8 | No `--force` in any procedure; a failed disable fails cleanup | O, F |
@@ -195,7 +235,7 @@ The **Evidence** column says how each fix is established:
 | 4 | Evidence of progress or a legitimate stop | §7.7, D24, D36–D38 | UT-PROGRESS, UT-DELIVERABLE, UT-NUDGE, E2E-STOP, E2E-PREMATURE-C/X, E2E-HARD; L-2, L-12, L-3 | Completion bound to the deliverables recorded before work; your stop only by explicit intent; failing endings nudged up to three times per stall, renewed only by new results; the pause costs no model turn | F, L |
 | 5 | Reliable child admission and draining | §7.8, D13 | UT-CHILD, UT-BGPROC, E2E-A3-C/X; F-C6, F-X7 | Reserved until correlated evidence, never bound by elimination; background processes held; closable at suspension on Codex | F, L, P |
 | 6 | Clear every blocker affirmatively | §9.1, §6.2, §6.5 | UT-BLOCKER, UT-MAPPING, UT-STALE, E2E-A4-C/X; B.2 | Only the same meter or a qualified mapping clears; `null`, absent, cached, throttled, another meter and a failed refresh never do | F |
-| 7 | Prove freshness and scope | §6.1–6.4, D6, D7, D31, D42 | UT-FRESH, UT-QUAL, UT-PROBE, UT-CODEX-FRESH; F-C1, F-C2, F-X1, F-X1b | Only dated, qualified sources clear or prove; Codex reads dated per read | F, L |
+| 7 | Prove freshness and scope | §6.1–6.4, D6, D7, D31, D42 | UT-FRESH, UT-QUAL, UT-PROBE, UT-CODEX-FRESH; F-C1, F-C2, F-X1, F-X1b | Only dated, qualified sources clear or prove; Codex windows dated by their own resets (Revision 5) | F, L |
 | 8 | Prove delivery of the specific continuation | §9.5, D10, D44 | UT-STAGES, UT-RECEIPT, UT-DAEMON-ORDER, UT-REPLAY, E2E-A5-C/X, E2E-DUP-X; F-C5, F-X4, F-X5 | Delivered only at stage 5; attached receipts through the lease; no replay without terminal evidence | F, L |
 | 9 | Prove one writer owns dispatch | §9.4, §5.3, D22, D48 | UT-LEASE, UT-FENCE, UT-SCAN, E2E-RACE-C/X; B.3; F-C4, F-X3 | At most one writer; only enforceable modes qualified; the residual window stated | F, L, P |
 | 10 | Operator authority and permissions | §10.2, §9.6, D17, D33, D46, D47 | UT-AUTH, UT-POSTURE, UT-PERMS, UT-IDENTITY, E2E-APPROVAL-C/X; L-7 | Increases only from your terminal; effective restrictions and identity verified like for like | F, L |
@@ -231,7 +271,7 @@ The **Evidence** column says how each fix is established:
 | 3b | Compare only comparable sources | §6.2 | UT-QUAL, UT-MAPPING | Only dated sources meeting every condition are compared; a blocker clears only through its own meter (revised) | F |
 | 3c | A response-duration change does not date a sample | §6.1, §6.4 | UT-FRESH | The status line is undated, and never clears or proves | F |
 | 3d | Cached, throttled, empty and failed readings; a gateway percentage | §6.4–6.5 | UT-PROBE, UT-CLAUDE-SL; F-C2 | None clears a blocker; spend banded from `used_percentage` | F, L |
-| 3e | Codex bucket applicability; daemon and stdio qualified independently | §6.3, D7, D42 | UT-CODEX-RL, UT-CODEX-FRESH; F-X1, F-X1b | Unknown buckets never pause; no co-movement governance; each read dated by its own reset evidence (revised) | F, L |
+| 3e | Codex bucket applicability; daemon and stdio qualified independently | §6.3, D7, D42 | UT-CODEX-RL, UT-CODEX-FRESH; F-X1, F-X1b | Unknown buckets never pause; no co-movement governance; each window dated by its own reset evidence (revised) | F, L |
 | 3f | Previously blocking windows preserved until affirmative clearance | §9.1 | UT-BLOCKER | An absent window is never cleared | F |
 | 3g | Identity, billing, model, permissions and sandbox verified at dispatch | §9.6, D33 | UT-POSTURE; F-C5, F-X5 | Each property from its own evidence; Claude identity partial | F, L, P |
 | 3h | OD-4's non-billable refresh | §6.5, §9.1 | SA-5 | No paid turn to refresh | F |
@@ -281,55 +321,62 @@ The **Evidence** column says how each fix is established:
 ### 1.3 Offline results, planned tests, your live evidence, and manual-only configurations
 
 **1. Offline results, executed in this revision** (§3.3). Only the toolkit, its procedures and the plan's structure are established:
-- the toolkit regression on the 16 files extracted from this plan by its own A.1 block: 198 checks, 0 failures;
-- the three Revision 2 regressions rerun on that toolkit: the wrong marker exits 1, failed and interrupted turns exit 5, and 0 % cannot host a drain placement;
-- **13 before/after reproductions** of the counterexamples in your review (§3.3, `repro_rev4.sh`), each run on the Revision 3 toolkit and procedure blocks copied from `4301eab`, and on this revision's: missing values, a cleanup-only run, an incomplete scan, a quoted tick, a same-length settings change, a replaced test, F-X5 with a busy, unavailable or ambiguous writer, a failed disable, a capture gap, a signed-out F-X1 and F-X1b, a goal not shown, a hook outside its case;
-- the plan's structural checks, with a runbook lint: every Phase F case starts its own run, records each label its verdict requires, ends with the verdict and the record you send back, and no procedure uses `--force`.
+- the plan's structural checks and runbook lint: 0 problems;
+- the 17 toolkit files extracted from this plan by its own A.1 block, each byte-identical to the tested file;
+- **36 synthetic runs, R1–R22** (`repro_rev5.sh`): 27 counterexample runs and 9 positive controls, each on Revision 4's and Revision 5's extracted helpers, with 0 mismatches against the expected Revision 5 result. In every counterexample run, Revision 4 gave a false PASS (20 runs), a failure where the evidence was only missing or the layout was wrong (R9b, R11), no check at all (R12, R21), a pass that recorded no binding (R20b), a leak (R19) or a setup that carried on after failing (R22) (table in §3.3);
+- the 13 before/after reproductions of the previous review, rerun with Revision 5's helpers as the after side: all still fixed;
+- the three Revision 2 regressions, rerun: still fixed;
+- the toolkit regression: 198 checks, 0 failures. It is history: it shows nothing old broke, and does not establish the new cases, which R1–R22 do.
 
 No runtime behaviour is established: there is no runtime yet.
 
-**2. Planned tests, not executed.** Every policy and runtime rule becomes a deterministic fixture test during implementation (§14.3), including a negative fixture for each counterexample of your review that the toolkit cannot exercise: UT-OBJECTIVE, UT-PROGRESS, UT-DELIVERABLE, UT-NUDGE, UT-ADMIT, UT-SPLIT, UT-STALE, UT-SAMPLE, UT-CHILD, UT-BGPROC, UT-MAPPING, UT-CODEX-FRESH, UT-IDENTITY, UT-PERMS, UT-NATIVE, UT-RECEIPT, UT-DAEMON-ORDER, UT-REPLAY, UT-CANCEL, UT-CONTROLLER, UT-UPGRADE, UT-RETIRE, UT-LAUNCHER, UT-REQ, UT-ROLE, UT-FILTER, UT-IMPORT, E2E-PREMATURE-C/X and E2E-THROUGH-END-C/X. Each of these rows in §14.3 states what Revision 3 accepted and what the test now expects. The four-child acceptance is fixture-only.
+**2. Planned runtime fixtures, not executed** (§14.3): UT-ROLES, UT-FLOOR, UT-STALE-FIRST, UT-POLICY, UT-CODEX-DATE, UT-REPLAY-5, UT-AUTHORSHIP, UT-PROCS, UT-WRITER-BIND, UT-NATIVE-EVENTS, UT-DEADLINE-TIMER, UT-NONCE, UT-BIND, UT-EFFECTS, UT-WORKTREES and UT-EXPORT for this review, with the earlier ones kept. Each row states what Revision 4 accepted and what the test expects. The four-child acceptance stays fixture-only.
 
-**3. Live evidence needed from you.** Phase F settles the Assumptions per named configuration, and Stage L the acceptance:
+**3. Live evidence needed from you, pending.** §13.5 gives the minimum path, one configuration per provider (NC-C-print: 14 live runs; NC-X-exec: 17), and the increments per surface:
 
 | Run | Settles |
 |---|---|
 | F-C1 | Status-line windows, decimals, decay; with F-C2, the mapping of status-line windows to probe kinds |
-| F-C2 | K-3 for Claude: probe calibration with both kinds of failed request, classes with the cached fallback, account, recursion; apart from K-3, login stability and the telemetry identifier |
-| F-C3, F-C3b | K-4 for Claude interactive: free over the full interval, exact ticks, the conditional text |
-| F-C4 | Exact resume and liveness |
+| F-C2 | K-3 for Claude: calibration on every probe variant, classes, and freshness through `cached-fallback` or `usage-fetch`; apart from K-3, login stability and the telemetry identifier |
+| F-C3, F-C3b | K-4 for Claude interactive: free over the full interval with full coverage, exact ticks, the tick's own write |
+| F-C4 | Exact resume and liveness, over well-formed listings |
 | F-C4b | One SIGINT interrupts an interactive turn without ending the session: NC-C-attached's interrupt path |
-| F-C5 | Correlation, approvals, effective restrictions in `system/init`, a changed restriction |
-| F-C5b, F-X5b (optional) | What a gate-blocked resume leaves: the re-dispatch exception |
-| F-C6 | Child correlation |
-| F-X1 | Codex reads, once per transport, with observations |
-| F-X1b | K-3 per transport: a reset shown without a turn |
+| F-C5 | Correlation, approvals denied by our hook, effective restrictions, a changed restriction, and `system/init` before the gate |
+| F-C5b, F-X5b-exec, F-X5b-daemon (optional) | What a gate-blocked dispatch leaves, per transport: the re-dispatch exception |
+| F-C6 | Child correlation, starts and stops; a denied launch's release |
+| F-X1, F-X1b | Codex reads per transport; a reset shown without a turn, per transport (the one case that needs a natural reset) |
 | F-X2 | The Codex hooks' environment |
-| F-X3 | Daemon use over a complete scan; the daemon as the one writer |
-| F-X4 | The daemon correlation chain for exact turns, `turn/interrupt` from a new connection, and the approval outcome, in its own record |
-| F-X5 | Exec resume, gated on an idle writer, with the first writer proven gone |
-| F-X6a, F-X6b | The nudge's continuation; goal states, and that `/goal clear` reads as absent |
-| F-X7 | Codex child correlation |
-| L-1 … L-13 | Per surface and named configuration, with shifted-policy and natural results told apart; L-13 after stage 5 |
-
-F-X1c is informational and qualifies nothing.
+| F-X3, F-X4 | The daemon as the one owner, bound to its instance; correlation, interrupts, an approval asked and denied in its own turn |
+| F-X5 | Exec resume behind a writer check repeated at admission; the approval and posture of the resumed turn |
+| F-X6a, F-X6b | The nudge with its nonce; the specific goal states |
+| F-X7 | Exact child correlation, starts and stops |
+| L-1 … L-13 | Per configuration, shifted-policy and natural told apart; L-13 one run per control and timing |
 
 **4. Manual-only configurations, and what stays partial.** §5.3 lists the configurations where R5p keeps the checkpoint, the policy and the proactive pause but recovers only by your manual action. Partial even when every run passes:
-- **K-7, writer exclusivity.** An unhooked writer that opens the session during a long model response is seen only at the next hook; each named configuration states it as a precondition.
-- **NC-C-attached without F-C4b.** Hooks cannot interrupt a running response, so its operator control is partial and it is not fully supported; Claude full support then goes through NC-C-print.
-- **Admission allowances.** The posting delay and sample age are Assumptions; if they are too short for your account, admission is less cautious by what the reserve absorbs (K38).
-- **Claude's local settings** are shared by a repository and its worktrees: D32 applies repository-wide (K39).
-- **K-10 on Codex.** No per-child fencing: tool hooks carry no `agent_id` (X10).
+- **K-7, writer exclusivity.** An unhooked writer that opens the session during a long response is seen only at the next hook.
+- **NC-C-attached without F-C4b.** No running response can be interrupted; L-13's deadline run on CIa records `partial`.
+- **Claude identity** bound by directory and sign-in method only: `binding: partial`, carried into every qualification, unless the telemetry identifier binds it (K21, K32).
+- **Admission estimates.** Posting delay, external use and a single response's cost are estimates; an error makes admission less cautious by what the reserve absorbs (K38).
+- **Recovery the interface cannot date:** a Codex window recovering within its own instance, and a Codex incident needing `ordinaryUsageAllowed: true` while reads give `null`, each with a precise manual check.
+- **A native wait you cancelled silently** leaves the wake deferred until you run `qm resume` (no hook reports the cancellation).
+- **Claude's local settings** are shared by a repository and its worktrees: D32 applies repository-wide (K39, U-3).
+- **K-10 on Codex.** No per-child fencing (X10); Codex requests that change the task wait until every child has ended (K27).
 - **K-11 on Claude.** The automatic native wait stays partial where user, `--settings` or managed values set `autoContinueAtUsageLimit` (K26).
-- **K-12 on Claude.** Without the telemetry identifier, identity rests on the directory, the sign-in method and re-login detection, and a re-login needs your confirmation (K21, K32).
-- **No supervisor.** A lost helper stalls a wake until the next reconcile (§9.10); a lost controller is respawned at the next hook of its turn or any `qm` call, and your terminal controls interrupt without it.
-- **Codex buckets** of unknown applicability never pause, so their exhaustion is met as a confirmed block (K24).
-- **Codex roles.** Child and parent requests cannot be told apart, so completions wait for the children (K27).
-- **Manual-only blockers.** A spend-window blocker; a Codex `exhausted` blocker on an account whose reads never offer `ordinaryUsageAllowed: true`; and a status-line meter that the probe never reports (§9.1, K33).
-- **One model response** cannot be split by hooks; a limit met mid-response loses that response, recovered from the checkpoint (K31).
-- **Billing.** Your configuration is preserved, which does not prevent overage on an account that permits it (K36).
-- **Residual stopping risk.** An agent that ignores three nudges in a row, with no new result, ends as `stopped_without_progress`, with no wake (K29).
+- **No supervisor.** A lost helper stalls a wake until the next reconcile; raw private output stays, 0600, with no time limit, until a process of ours next runs (§11.10).
+- **One model response** cannot be split by hooks (K31). **Billing:** your configuration is preserved, which does not prevent overage (K36). **Residual stopping risk:** three ignored nudges with no new result end as `stopped_without_progress` (K29).
+- **Codex buckets** of unknown or merely applicable status never pause, so their exhaustion is met as a confirmed block (K24).
 - **By design, not a defect.** A live early pause needs an `exact` basis and a decay bound, so in practice work continues to a suspend reading (K23).
+
+**5. The five outcomes you asked about**
+
+| Outcome | Proven now (offline) | Still needs implementation (planned fixtures) | Still needs your live verification (pending) |
+|---|---|---|---|
+| **The read-only review ends normally** | The rule is specified (§7.7: kind `review`, the prohibited role, the accepted ending) and consistent with the plan's checks. Nothing about it is executed: there is no runtime. | UT-ROLES; E2E-PREMATURE-C/X (a review prompt in every band) | Optional: one Stage L run with "Review `<file>` without editing it" on your configuration; not on the minimum path |
+| **The 89 % focused test runs** | W2's arithmetic (rule 5: `admit-bounded`, P⁺ 90.5 safe from the limit, no crossing) is in the plan. Not executed. | UT-ADMIT (W2), E2E-A9-C/X | L-2 shows useful work in the drain band under shifted-policy thresholds; an exact 89 % reading cannot be placed live, so the exact value stays fixture-only |
+| **A weekly blocker survives an unrelated reset** | The rules: a five-hour rollover never dates a weekly value (§6.3), a weekly blocker clears only through its own meter (§9.1). The toolkit's dating evidence (F-X1b, R8–R8+) is decisive offline. The runtime rule is not executed. | UT-CODEX-DATE, UT-BLOCKER, UT-MAPPING | Natural only and opportunistic: a real five-hour reset during a weekly block, on your account |
+| **A duplicate wake delivers at most once** | The replay evidence the runtime reuses: the Revision 5 helpers refuse every ambiguous case in R1–R7 that Revision 4 would have replayed, and pass the positive controls. The lease, fencing and at-most-once delivery themselves are not executed. | UT-LEASE, UT-FENCE, UT-REPLAY-5, E2E-DUP-X, E2E-RACE-C/X | L-4 (`dispatch_count==1` with five stages) and L-8 (`==2`), on each configuration you qualify; F-C5b, F-X5b-* only if you want automatic re-dispatch |
+| **A cancelled wait stays cancelled** | The rules: a durable cancel intent written first (§9.7), and native-wait ownership changing only on observed events, never after `resets_at` + 600 s (§9.8). Not executed. | UT-CANCEL, UT-NATIVE-EVENTS, UT-RECOVER | L-5 (selection cancellation); optionally, on Claude interactive, pick "Wait here" and cancel it with Esc, and check that nothing continues before you run `qm resume` |
+
 
 ---
 
@@ -436,51 +483,48 @@ Evidence gathered on 2026-11-30 and checked again on 2026-12-01 for this revisio
 ### 3.3 My conduct
 
 **For this revision:**
-- I read `CONSTRICTION.md`, `specs/R5p.md` and Revision 3 first. I used read-only Git commands only: `status`, `log`, `diff`, `show` and `rev-parse`, plus `ls-remote` and your host clone's ref for branch heads. The local branch, your host clone and `origin` all pointed at `4301eab`, and `CONSTRICTION.md` and the spec were unchanged since then, so there were no edits of yours after the reviewed baseline.
-- I checked the documentation behind every new or changed fact (§2.3), from the saved copies under `.tmp/r5p/`:
-  - a wait picked from `/rate-limit-options` survives `autoContinueAtUsageLimit: false` (C10);
-  - `auth_success` and `auth_storage_failure`, and `loginExpiresAt` (C4, C5);
-  - `user.account_uuid` and `organization.id` on telemetry events (C16);
-  - the `system/init` fields, and the flags that change permissions (C14, C19);
-  - `/goal clear` (X8).
-- **Toolkit.** I repaired the toolkit and added two files, `qmwriter.py` (the writer state of F-X5) and `qmctx.py` (the case context): 16 files, in `.tmp/r5p/plan-rev4-20261201/scripts/`. The offline regression `test/run_all.sh` passes **198 checks with 0 failures**, on the 16 files that this plan's own A.1 block extracts from the assembled plan; each extracted file is byte-identical to the tested one. It includes a negative fixture for each new toolkit counterexample. Two checks cover fixes from the reviews below: `qml.sh` now exports the disposable `CODEX_HOME`, and F-C4b's verdict needs `sigint-interrupts`. I removed each fix from a copy of the toolkit, and its checks then failed: 4 failures in all.
-- **The three Revision 2 regressions, rerun** on that toolkit (`repro/repro_rev3.sh`): the wrong marker exits 1 with `CASE FAIL`; `rpc.py` exits 0, 5 and 5 for completed, failed and interrupted turns, and F-X4's turn-1 assertions fail on the failed turn; `qmshift.py drain 0` is refused with exit 1.
-- **Before and after, with synthetic inputs** (`repro/repro_rev4.sh`; the full output is in `repro/repro_rev4-*.out`). BEFORE runs the Revision 3 toolkit, and the procedure blocks copied from the committed `4301eab`; AFTER runs this revision's. The only edits to copied blocks shorten polling times, named in the script.
+- I read `CONSTRICTION.md`, `specs/R5p.md` and Revision 4 first. I used read-only Git commands only (`status`, `log`, `rev-parse`, `show`), and fetched your host repository's head read-only: it was `97563ad`, as the local branch, so there were no later edits of yours to preserve.
+- **Toolkit.** I repaired every defect your review named in the appendix helpers and added `qmts.py` (stream arrival times, for F-C5's ordering): 17 files, in `.tmp/r5p/plan-rev5-20261201/scripts/`. The plan's own A.1 block extracts them byte-identical. Changes: `handover.py` (replay decision over every page and a complete ordered stream with the gate's record; cached fallback; debug-log coverage; API duration; goal and listing well-formedness; validated exports; account binding; case evidence; init order; tick-turn writes; turn-bound approvals; owner pids; correlated stops), `rpc.py` (the returned turn id decides), `hooklog.py` (write targets as digests; deny-and-record approvals), `mkhooks.py`, `qmsnap.py` (content digests), `qmwriter.py` (other directories, visibility, instance binding, repeat at admission), `qmcheck.py` (required labels).
+- **Before and after, with synthetic inputs** (`repro/repro_rev5.sh`; full output in `repro/repro_rev5-*.out`). BEFORE runs the Revision 4 helpers extracted from `97563ad`'s plan, and its own blocks where a case uses them (R22); AFTER runs this revision's extracted helpers and blocks. The script states the expected Revision 5 result for each run and exits nonzero on any mismatch: **0 mismatches in 36 runs** (27 counterexamples, 9 positive controls, marked +).
 
-  | # | Counterexample | What failed before | What passes now |
+  | # | Case | Revision 4 returned | Revision 5 returns |
   |---|---|---|---|
-  | 1 | Missing values compared | `@a.m1==@a.m2`, `a.gone!=5` and `ids!~#sha:` (an empty id) each passed, exit 0 | Each fails, exit 1 |
-  | 2 | A cleanup-only F-X5 run | `CASE PASS: 1 checks` | `CASE INCOMPLETE`, naming the seven required labels missing |
-  | 3 | An incomplete page scan as proof of absence | `rpc.py` read 50 of 250 pages and exited 0, and Revision 3's own F-X5 `qmf_unloaded` passed, although the thread was on page 250 | `rpc.py` exits 6 (`PAGES … incomplete`); `qmwriter.py` exits 4, ambiguous |
-  | 4 | A quoted copy of the tick text | Blocked as a tick | Not blocked: yours, as the production classifier will see it |
-  | 5 | A hook command changed to one of the same length | `PASS … rewritten, same shape` | `FAIL … changed: hooks.Stop changed` |
-  | 6 | A trivial replacement test, implementation unfinished | `PASS unit tests exit 0` | `FAIL expected tests … 4 errors`: the independent copy, with its held-out cases, decides |
-  | 7 | F-X5's block with a busy, an unavailable and an ambiguous writer | `exec resume` started twice in each case | Started 0 times; the block prints `STOP` and records `writer-state` FAIL |
-  | 8 | A failed `disable` in Stage L cleanup | `CASE PASS: 2 checks` | `CASE FAIL … (cleanup-disable)` |
-  | 9 | A status-line capture gap around a fire | `CASE FAIL … (tick)`: the missing captures counted as a failure | `CASE INCOMPLETE: inconclusive: free-fires`: missing evidence is inconclusive |
-  | 10 | F-X1b with a signed-out account | `CASE PASS: 5 checks`: a transport qualified with no account | `CASE INCOMPLETE: inconclusive: account` |
-  | 11 | F-X1 signed out | `CASE FAIL` | `CASE INCOMPLETE`: the documented signed-out answer accepted as such |
-  | 12 | F-X6b with no goal shown while one should be active | `CASE PASS: 6 checks`: readability only | `CASE FAIL` on `goal-active` |
-  | 13 | Hooks outside the case's directory | `CASE PASS`: no context check existed | `CASE FAIL … (context)` |
-- **Policy counterexamples** (groups 1–7 of your review) cannot run without the runtime, which is not authorized. They are planned negative fixtures (§14.3), each stating what Revision 3 accepted and what the test expects, and walked through in Appendix B. I did not build a model of the policy, because that would start implementation.
+  | R1, R1+ | Codex replay: user message on page 1, assistant reply on page 2; control without the reply | PASS; PASS | FAIL; PASS |
+  | R2, R2b, R2+ | Claude replay: tool-only assistant event and no `num_turns`; no `num_turns`; control | PASS; PASS; PASS | FAIL; INCONCLUSIVE; PASS |
+  | R3 | No gate record (a failed launch) | PASS | INCONCLUSIVE |
+  | R4 | The gate's turn with an empty item set | PASS | INCONCLUSIVE |
+  | R5 | A new turn other than the gate's | PASS | INCONCLUSIVE |
+  | R6 | A malformed record in the stream | PASS | INCONCLUSIVE |
+  | R7 | Another turn completes before the `turn/start` reply; the target fails | `rpc.py` exit 0, the foreign turn's `completed` | exit 5, the target's `failed` |
+  | R8, R8b, R8+ | F-C2 `p6`: zero bytes; complete but failed; populated and cached | PASS; PASS; PASS | INCONCLUSIVE; INCONCLUSIVE; PASS |
+  | R9, R9b, R9+ | F-C3: debug log ending before the fires; captures without API duration; full coverage | PASS; FAIL; PASS | INCONCLUSIVE; INCONCLUSIVE; PASS |
+  | R10, R10+ | F-C3b: `tick-ok.txt` written in your turn; in the tick's turn | PASS; PASS | FAIL; PASS |
+  | R11 | F-C5's correlation directory as each revision lays it out | FAIL (two prompts) | PASS (one) |
+  | R12, R12+ | `system/init` after the gate; before it | no check; no check | INCONCLUSIVE; PASS |
+  | R13, R13b, R13+ | F-X4: turn 3 timed out, a stray server request and another turn's request; turn 3 ended but the request is another turn's; asked and denied in turn 3 | PASS; PASS; PASS | INCONCLUSIVE; FAIL; PASS |
+  | R14, R14+ | F-X7: two uncorrelated starts; correlated starts and stops | PASS; PASS | FAIL; PASS |
+  | R15 | F-X6b: a malformed goal reply read as "absent" | PASS | INCONCLUSIVE |
+  | R16, R16+ | `qmwriter.py`: a Codex CLI in another directory; nothing running | exit 0 idle; exit 0 idle | exit 4 ambiguous; exit 0 idle |
+  | R17 | `qmsnap.py`: same-length in-place edit, mtime restored | PASS "untouched" | FAIL "changed: hooks.Stop" |
+  | R18 | A malformed `claude agents --json` read as "S not listed" | PASS | FAIL |
+  | R19 | A denied MCP tool and a version line with a home path | both leaked into the record | clean |
+  | R20, R20b | A ChatGPT sign-in with no identifying field; Claude bound by directory and method | PASS; PASS, binding not recorded | INCONCLUSIVE; PASS, `binding: partial` |
+  | R21 | Case evidence with an invalid configuration name | no case evidence | exported, the bad field `invalid` |
+  | R22 | Stage L setup after a failed clone (the plans' own blocks, a stub runtime) | called `install`, `doctor`, `doctor`; wrote `stage-l.env` | no call; no file |
+
+- **Earlier reproductions, rerun on the Revision 5 helpers:** the 13 cases of the previous review (`repro/repro_rev4.sh`, Revision 5 as the after side) all still give the fixed result, and the three Revision 2 regressions (`repro/repro_rev3.sh`) still exit as fixed: the wrong marker 1, failed and interrupted turns 5, a drain placement at 0 % refused.
+- **The regression** `test/run_all.sh` passes **198 checks with 0 failures** on the extracted files. Two of its fixtures gained the gate record that Revision 5 requires for a replay positive control. It shows that nothing old broke; it does not establish the new cases, which R1–R22 do.
+- **Runtime counterexamples** (findings 1–3, 5–8 and part of 6) cannot run without the runtime, which is not authorized. They are planned fixtures (§14.3), each stating what Revision 4 accepted and what the test expects, and the worked decisions W16–W20 give their arithmetic. I did not build a policy model, because that would start implementation.
 - **The plan's checks** pass: tables, `bash -n` and `py_compile` on every block, section references, identifiers, and the runbook lint against `qmcheck.py`'s required labels (`check/check_plan.py`, 0 problems).
-- I made no live provider call. Running the copied procedure blocks offline initialized throwaway Git repositories in their scratch work directories under `.tmp/`, as the blocks do; nothing outside `.tmp/` was touched.
+- I made no live provider call, ran no real `codex` or `claude` binary, and used only the fake app-server. Every temporary file is under `.tmp/r5p/plan-rev5-20261201/`; none was removed, and no command contained `rm`.
 
 **Found and fixed before delivery:**
-1. Reproduction 12 caught a quoting slip of mine in the new F-X6b block: a loop lost the quotes around a file key, so each goal check read a wrong path. Fixed; the reproduction now shows the intended result.
-2. My first synthetic fixture for reproduction 9 lacked the time stamp `hooklog.py` always writes, so both toolkits crashed on it. I fixed the fixture, made `handover.py` tolerate such a record, and report only the rerun.
-3. **Two independent reviews of my draft**, run as separate review agents on items 1–4 and 5–8 of your review, raised 29 and 30 findings. I folded in all but one, then reran every offline check above. The largest changes:
-   - the posting delay became an admission-only Assumption with anchored bounds, replacing timing inclusion that was off by default;
-   - the objective classifier now handles commas, "and", "then" and named paths;
-   - Codex reads are dated by reset evidence on any window;
-   - every surface denies and records approvals in automatic turns;
-   - Stage L runs Codex in the disposable home;
-   - Claude's local settings are resolved at the repository root (C20);
-   - F-C4b, F-C5b and F-X5b were added.
+1. In two runbook guards I first wrote `return 1 2>/dev/null || exit 1`, which in a pasted block would have closed your terminal. I replaced them with Revision 4's pattern: the dependent commands inside an `if`, and a failing label recorded otherwise.
+2. My first `rpc.py` change bound completion to the returned turn, but read stored completions only at the reply. The regression caught that a completion arriving during a later call was missed (three linger checks failed); I fixed it before any reproduction ran.
+3. My first R22 run used the Revision 3 plan as "Revision 4" and a stub runtime with a `printf` bug that could not log. I corrected both and report only the corrected run, in which Revision 4 called the runtime three times after the failed clone.
+4. Requiring a demonstrated cached fallback alone would have removed your university account's independent `/usage` recovery whenever print mode never shows one. I added the second qualification, `usage-fetch` (§6.4), so either suffices.
 
-   The one finding I kept as it was: F-C2's `cached-fallback` check also passes when `p6` is `failed` or `empty`, not only when it is a populated `cached` report. Print mode keeps no last-known report across processes, so a report there is always a fresh fetch and the dangerous case cannot arise. The record notes which case occurred (A.2 F-C2).
-
-**Earlier revisions** (unchanged): in Revision 3 I wrote two temporary files into the session scratchpad, and ran a stray `rm -rf /dev/null` that failed harmlessly; in Revision 1 I deleted three temporary documentation copies and re-downloaded them at once. Every temporary file of this revision is under `.tmp/r5p/plan-rev4-20261201/`, none was removed, and no command contained `rm`.
+**Earlier revisions** (unchanged; Revision 4's own conduct is in its commit `e885e32`): in Revision 3 I wrote two temporary files into the session scratchpad, and ran a stray `rm -rf /dev/null` that failed harmlessly; in Revision 1 I deleted three temporary documentation copies and re-downloaded them at once. Revision 4's temporary files are under `.tmp/r5p/plan-rev4-20261201/`, untouched by this revision.
 
 ---
 
@@ -568,7 +612,7 @@ A capability is claimed for a surface only when its prerequisites hold. `qm doct
 |---|---|---|---|---|---|
 | K-1 Activation | Our user hooks trusted (X12) and firing: L-1 | Same: L-1 | Plugin hooks (C15): L-1 | Hooks in `-p` (C8): L-1 | Nothing runs half-activated. The surface is inert, and `qm doctor` names the missing piece. |
 | K-2 Observation during work | `account/rateLimits/read` per transport (X1): F-X1 | Same | The probe, dated (F-C2); the status line, undated (F-C1) | The probe (F-C2) | The windows are `unknown`: bounded steps continue, launches are deferred, and nothing supports an early pause (§6.5) |
-| K-3 Dated non-billable refresh while waiting (needed for every automatic recovery) | A transport that shows a reset without a turn (F-X1b on that transport); clearing only by a read with its own reset evidence (§6.3) | Same | The probe: `fresh` class, non-billable, account-checked, its cached fallback classified (F-C2) | Same | That provider's wakes are manual-only, attached and detached. Policy, checkpoints, proactive pause and `qm resume` still work. **Partial even when proven:** a spend-window blocker; a Codex `exhausted` blocker on an account whose reads never offer `ordinaryUsageAllowed: true`; and a status-line blocker of a meter the probe never reports, without a qualified mapping, are manual-only (§9.1). |
+| K-3 Dated non-billable refresh while waiting (needed for every automatic recovery) | A transport that shows a reset without a turn (F-X1b on that transport); clearing only by a read with its own reset evidence (§6.3) | Same | The probe: `fresh` class, non-billable, account-checked, its cached fallback classified (F-C2) | Same | That provider's wakes are manual-only, attached and detached. Policy, checkpoints, proactive pause and `qm resume` still work. **Partial even when proven:** a spend-window blocker; a Codex `exhausted` incident that needs `ordinaryUsageAllowed: true` while reads give `null`, for that incident only; a Codex window recovering within its own instance; and a status-line blocker of a meter the probe never reports, without a qualified mapping, are manual-only (§9.1). |
 | K-4 Attached delivery through the existing writer | Helper → daemon `turn/start` into a TUI on the daemon: F-X3, F-X4 | — (exec ends with its run) | The gated tick (C12): F-C3 | — | The wake waits while the session is open, and continues detached after exit (K-5) |
 | K-5 Detached delivery after proven quiescence | `codex exec resume T -`, with our hooks firing in exec: F-X5 | Same | `claude -p --resume S`, exact (C13): F-C4, F-C5 | Same | Detached recovery is manual; attached may still work |
 | K-6 Delivery correlation | Returned turn id, user item `clientId` with `turnId`, hooks with `turn_id`, the receipt (X5, X10): F-X4, F-X2 | Environment marker, hooks, the receipt: F-X5 | `prompt_id` and `CLAUDE_CODE_SESSION_ID` (C5, C9): F-C5 | Same | Every dispatch ends `held(uncertain-delivery)`, manual in effect |
@@ -596,7 +640,8 @@ A capability is claimed for a surface only when its prerequisites hold. `qm doct
 - usage-billed sign-ins (API keys, Bedrock, Vertex);
 - a Codex TUI with `--no-daemon` while it is open;
 - hooks disabled in any settings source;
-- an account whose Codex reads never offer `ordinaryUsageAllowed: true` (§9.1);
+- a Codex `exhausted` incident reported through `ordinaryUsageAllowed: false` whose reads, after every governing window's reset, still give `null` (that incident only, §9.1);
+- a Codex weekly or five-hour blocker recovering within its own window instance, where only its own rollover can date it (§6.3);
 - a spend-window blocker;
 - a meter that no dated source reports;
 - any configuration after a CLI upgrade, until you requalify it.
@@ -677,7 +722,7 @@ Where a row says no, §10.9 gives the exact manual recovery for that surface.
   - a governing window at or above its threshold, or an error text naming a usage limit, makes it `exhausted`;
   - every governing window clear makes it transient, so a suspected-block wake continues the task once a fresh probe confirms, at most three times per hour.
   
-  With D32, the native wait does not start on its own in enabled projects. So W's owner is T's tick if one is bound, else the standby helper after exit. If you pick a wait yourself from Claude's menu, R5p honours it and does not dispatch before `resets_at` + 600 s (§9.8). Without D32, §9.8 applies.
+  With D32, the native wait does not start on its own in enabled projects. So W's owner is T's tick if one is bound, else the standby helper after exit. If you pick a wait yourself from Claude's menu, R5p honours it: the wake is deferred until an observed event (the native fire, its cancellation notification, the session's exit, or your `qm resume`), never by elapsed time (§9.8). Without D32, §9.8 applies.
 - **Claude with the retry watchdog** (C11). The request itself waits; we arm nothing (§9.8).
 - **Claude `-p`.** `StopFailure` arms W with owner `helper`.
 
@@ -712,7 +757,7 @@ Where a row says no, §10.9 gives the exact manual recovery for that surface.
 | D9 | Owners | Codex: the helper, which stays as the automatic turn's controller until that turn ends. Claude interactive: the session tick plus a standby helper. Claude after exit or in `-p`: the helper, as controller. | Revised |
 | D10 | Delivery semantics | At most once, through five stages (§9.5). The receipt is separate from turn ownership. Codex correlation chains the returned turn id, the user item's `clientId` and `turnId`, hooks, the receipt and the next action; daemon stage 2 holds in either order. A new dispatch follows only a spawn error, or a gate block with no-turn evidence that includes terminal evidence for the exact prior turn; an incomplete stream or a still-running turn never authorizes one. | Revised |
 | D11 | Defaults | §11.9, including `evidence.sample_age_s` and `evidence.lag_s` 300 s, `stop.check_renewals` 2, the step-class bounds and `claude.identity` | Revised |
-| D12 | Admission | Consumed and outstanding quota kept apart, each item counted once with what remains of it, anchored on earlier readings; inclusion by the admission-only allowances of D40; precision, decay, external use and history widen only the bounds they affect; lower bounds only from fixtures and your settings; uncertainty never pauses; rule 5 only for steps safe from the provider limit, rule 5b otherwise (§7.2–7.4) | Revised |
+| D12 | Admission | Consumed and outstanding quota kept apart, each item counted once with what remains of it; the latest reading's upper bound is the floor, and earlier readings only lower an overlapping item's remaining share; inclusion by the admission-only allowances of D40; precision, decay, external use and history widen only the bounds they affect; lower bounds only from fixtures and your settings; uncertainty never pauses; rule 5 only for steps safe from the provider limit, rule 5b otherwise (§7.2–7.4) | Revised |
 | D13 | Children | Reservation at launch; exact correlation through the launch result (C18, F-X7), candidates otherwise, **never binding by elimination**; ambiguous children never change or complete the parent's task; no release on time alone; background processes recorded and held; possible write sets, with confinement on Claude only; parking with evidence; Codex children closable at suspension (§7.8) | Revised |
 | D14 | Checkpoint content | Snapshot v3 (§8.2), effects, the instruction log, deliverables and done-checks, open questions, background processes, carry-forward of unresolved items (§8.1, §8.3); diff copies off | Revised |
 | D15 | A Codex goal on the bound thread | A competing continuation owner. R5p never mutates it, and never dispatches while it is active, paused, blocked, usage- or budget-limited, or unread. Its recovery instruction is `/goal clear` (not a pause), then `qm resume`. It gates goal turns only if F-X6b shows they fire our hooks. | Revised |
@@ -724,7 +769,7 @@ Where a row says no, §10.9 gives the exact manual recovery for that surface.
 | D21 | Requests from a tool sandbox | The request travels on `qm`'s own output, applied by the synchronous `PostToolUse` within its own tool call, bound to one simple command whose first word is the launcher, to its argument vector, to the role the hook derives and to the turn (§11.4). The spool exists only if F-X2 proves it shared. | Revised |
 | D22 | One writer per session | A lease with writer instances (pid, start time, sandbox instance), fencing tokens, a claim, a fence and an epoch. A writer opening the session revokes a pending claim. Cancellation wins up to the admission compare-and-set. Unhooked writers are found by scans before and during a continuation; only modes whose ownership can be enforced are qualified, and the residual window is stated (§9.4). | Revised |
 | D23 | Early-pause reassessment | Pokes plus a 10 min periodic recheck; the smallest pending step; latency bounds (§7.6) | Rev 2 |
-| D24 | Productivity and legitimate stops | A bounded useful step with an observable result and a practical checkpoint; completion bound to the objective class, deliverables and done-checks recorded before work; a block only when no independent work remains; your stop only from your terminal, a typed control line or a recognized stop request; up to three nudges per stall, renewed only by new results; the hook-side pause (§7.7) | Revised |
+| D24 | Productivity and legitimate stops | A bounded useful step with an observable result and a practical checkpoint; completion bound to the obligation record (kind, parts and a role per named item) recorded before work and revised only by your later prompts; a block only when no independent work remains; your stop only from your terminal, a typed control line or a recognized stop request; up to three nudges per stall, renewed only by new results; the hook-side pause (§7.7) | Revised |
 | D25 | Locks and recovery | Lock order; write-ahead intents, including a cancel intent written first; reconcile on every entry point; no replay (§9.7) | Revised |
 | D26 | Retirement | Scoped to provider, project and session; the minimum gate kept until each tick is resolved by state (no time margin); ticks found by intent and exact text as well as by id; residual owners exposed; no routine force removal (§10.7) | Revised |
 | D27 | Per-project isolation | A registry per (provider, project) with shared components counted; change records instead of file copies; your prior values restored when safe; your later edits preserved (§11.1–11.2) | Revised |
@@ -758,7 +803,7 @@ Where a row says no, §10.9 gives the exact manual recovery for that surface.
 |---|---|---|---|---|---|
 | U-1 | You type a prompt in a second process while an automatic continuation runs in another process of the same session | Stop the continuation at its next hook. Block your prompt, **save it** as I-n, and let you resend it once the continuation has exited (§10.6). | Your input is not sent at once; the continuation usually exits within 30 s. You reopen the session (`/resume` or a restart) and resend it, with `qm input show I-n` as a fallback. The transcript keeps one writer (C13). | K-5, K-7 | Admit your prompt at once, with two writers: messages of either can be lost (C13) |
 | U-2 | Retiring a Claude tick after disable, given that ticks are restored on resume for up to 30 days and fire once more at expiry, only while their session is idle (C12) | Keep the minimum gate in retiring mode, only in the sessions that have a tick, until each tick is resolved **by state**: a `Stop` no longer lists it, or it has expired and its session no longer runs. Opening that session once lets the agent delete it in a turn you start anyway. No procedure of mine uses force removal routinely. | The plugin stays enabled but inert for up to 30 days, except for blocking our ticks in those sessions. `disable` lists every owner that remains. `remove --force` exists for a session you will never reopen, and states its consequence: each later fire reaches the model as one small turn, and its deletion depends on the model following the text, which is not guaranteed (§10.7). | K-4 (Claude attached), K-1 | Remove at once and rely on the self-retiring text: one model turn per leftover fire, and no guarantee |
-| U-3 | Claude's native usage-limit continuation in enabled projects. Gating it depends on a notification order that is undocumented (§9.8). | **Turn the automatic wait off in enabled projects** (D32): `autoContinueAtUsageLimit: false` in the local settings, reverted on disable. R5p's gated wake owns automatic continuation. **A wait you pick yourself is always honoured.** | In enabled projects, Claude Code no longer starts a wait on its own after a limit; at your own terminal it offers its menu instead. If you pick "Wait here, then continue automatically", your wait continues the task, never gated by R5p, which stands aside until `resets_at` + 600 s. Otherwise R5p continues when its recovery is qualified, or you continue manually with the exact action (§10.9). Other projects are unchanged. If your user settings set the key, ours has no effect, and status says so. | K-11, K-3, K-4 | (b) Keep it on and gate it by notification order, with late fencing: partial, and possibly ungated. (c) Keep it on, ungated. |
+| U-3 | Claude's native usage-limit continuation in enabled projects. Gating it depends on a notification order that is undocumented (§9.8). | **Turn the automatic wait off in enabled projects** (D32): `autoContinueAtUsageLimit: false` in the local settings, reverted on disable. R5p's gated wake owns automatic continuation. **A wait you pick yourself is always honoured.** | In enabled projects, Claude Code no longer starts a wait on its own after a limit; at your own terminal it offers its menu instead. If you pick "Wait here, then continue automatically", your wait continues the task, never gated by R5p, which stands aside until an observed event ends that wait, never on a timer (§9.8). Otherwise R5p continues when its recovery is qualified, or you continue manually with the exact action (§10.9). Other projects are unchanged. If your user settings set the key, ours has no effect, and status says so. **The effect is repository-wide, not per worktree:** the key goes into the one local settings file at the repository root (C20), which Claude Code reads for **every** worktree of that repository, including worktrees where R5p is not enabled and sessions you start there for other work. While any worktree of the repository has R5p enabled, Claude's automatic wait is off in all of them; it is restored to exactly its prior state (true, false or absent) when the last one disables (§11.2). If you set the key yourself in user settings, ours has no effect, and status says so. | K-11, K-3, K-4 | (b) Keep it on and gate it by notification order, with late fencing: partial, and possibly ungated. (c) Keep it on, ungated. |
 | U-4 | Live runs in the reduced and drain bands, and the continuation trigger | Accept runs labelled **shifted-policy**: thresholds placed by `qmshift.py` around your real reading, a shifted-policy suspension, and a shifted-policy recovery. The blocker a shifted suspension creates clears on your raised threshold and a later reading, on Codex too, with no reset evidence, because nothing about the provider changed (§9.1). A natural provider reset is labelled **natural**, and is opportunistic. | No real allowance is spent to reach 60–90 %. The real CLI, readings, hooks, pause, dispatch and your control after stage 5 are exercised; the exact 82, 89 and 90 % values, the 20-point step and the counterexamples are covered by fixtures. Natural-reset coverage may stay partial until a real reset falls inside a session. | Release criterion; K-3 still needs F-X1b with a natural reset | Natural-only evidence, which costs real allowance to reach |
 | U-5 | Where you may raise authority: thresholds up, upper bounds down, lower-bound settings, `evidence.sample_age_s` or `evidence.lag_s` lowered, a deadline set or extended, release, a forced dispatch, `--not-delivered`, `qm posture accept`, `qm proc release` | Only from a terminal of yours that is not a descendant of the agent CLI. Reductions (pause, cancel, stop, status) work from anywhere: typed `qm:` lines inside the CLI with no model turn, and the fixed stop phrases of §7.7. The agent can never turn its own pause into yours. | You need a second terminal in the sandbox for increases | Operator control; K-12 | Also accept `!` commands, which inherit the agent's environment and cannot be told apart from the model's own commands |
 | RQ-1 | May I run `claude plugin validate <rendered bundle>`, a local manifest check that sends no prompt, in Phases 2 and 9? | Grant | I run the Claude CLI binary in my sandbox for that check only; no prompt, no session. If declined, my structural checks and your L-1 cover it. | K-1 (Claude) | Decline: the manifest is first validated in your L-1 |
@@ -827,19 +872,24 @@ Comparisons serve to detect a stale transport, for example the Codex daemon agai
 | Hook `model`; `thread/read` | The session's model, for applicability |
 
 - **Freshness is shown per read, for the particular wake and transport.** The daemon proxy (`codex app-server proxy`) and a spawned stdio app-server may serve values from different caches, and one observed delay says nothing about the age of a later response. So no transport is dated by a measured delay. A read is **dated** only by its own evidence:
-  - **reset evidence**: for **some** window of the read, `resetsAt` has advanced past R₀, the value recorded from the previous read of that window on that transport. R₀ is kept per task and per wake. The provider computed the newer instance, so **the whole read's** sample lies after R₀: *a* = R₀. That holds for a rolling window too: its old `resetsAt` passed before the sample. For a blocker recorded before R₀, every window of that read is sampled after the blocker; a five-hour reset can therefore date the read that clears a weekly blocker, if the weekly value passes.
-  - Nothing else dates a read. A value that changed between two reads could come from two caches of different ages, so a change dates nothing.
-  - Such a read's freshness is measured from *a*, the reset it shows, not from its receipt.
+  - **reset evidence dates only its own window.** A window's value is dated when that window's `resetsAt` shows a **newer instance**: it is later than R₀, the latest forecast recorded for that window on that transport (per task and per wake), **and** R₀ itself has elapsed by the read's receipt. Then that window's value was sampled after R₀: *a* = R₀. A forecast that moves **before** its old time (R₀ moves earlier) is recorded as the new R₀, and is not reset evidence by itself; the first read after the new R₀ that shows a later instance is. The first successful read seven minutes after the reset is dated the same way, with freshness measured from *a*.
+  - **A rollover of one window dates nothing else.** A five-hour reset never dates the weekly value, `ordinaryUsageAllowed`, `rateLimitReachedType` or another bucket in the same response, because nothing documents that a response's fields are sampled together: one may come from a cache older than another (mixed-age fields). Revision 4 let a five-hour rollover date the whole read; it no longer does.
+  - Nothing else dates a value. A value that changed between two reads could come from two caches of different ages, so a change dates nothing.
+  - Freshness is measured from *a*, the reset that dated the window, not from the receipt.
   
-  A read without reset evidence is used for band, suspension and, with the sample-age allowance σ, estimates (§7.2). F-X1b shows whether a transport can show a reset without a turn at all; the delay it measures is recorded for information. A transport that never showed a reset without a turn cannot clear a blocker that needs reset evidence, so its wakes are manual (§13.4).
+  An undated value is used for band, suspension and, with the sample-age allowance σ, estimates (§7.2). F-X1b shows whether a transport can show a reset without a turn at all; the delay it measures is recorded for information. A transport that never showed a reset without a turn cannot clear a blocker that needs reset evidence, so its wakes are manual (§13.4).
+  **Where the interface cannot establish freshness**, the wake shows a precise manual path instead of guessing:
+  - a **weekly** blocker on Codex clears automatically only at the weekly window's own newer instance. Recovery **within the same weekly instance** (rolling decay brought it below *T*) cannot be dated through the supported interface: status shows `waiting(no-dated-source: weekly within its instance)` and the action "check the weekly value in Codex's `/status`; if it is below your threshold, run `qm resume`";
+  - a five-hour `threshold` blocker recovering within its own instance, likewise, until its rollover;
+  - an `exhausted` incident that needs `ordinaryUsageAllowed: true` (§9.1) while reads give `null`.
 - **Bucket applicability** is established, not assumed. Bucket semantics are undocumented beyond "metered bucket identifier" (X1).
   - `governs` only when one of these holds:
-    - `normalModelSlug` equals the session's model **exactly**, as the hook's `model` field reports it;
-    - the bucket is the single-bucket `rateLimits` view;
-    - the provider blocked on it: this session's turn failed with `usageLimitExceeded`, and the next read shows that bucket's `rateLimitReachedType` set.
-  - A display name, an alias, or a slug that merely contains the model's name does not match. **Co-movement never establishes governance:** with other traffic on the account and an integer meter, a bucket that rose with your turns may have risen by coincidence. F-X1c shows movement for your information only.
+    - the bucket is the single-bucket `rateLimits` view, the only bucket there is;
+    - the provider blocked **on it, for this action**: this session's turn failed with `usageLimitExceeded`, and a read sampled after the failure shows **that bucket's** `rateLimitReachedType` set, while no other bucket shows one.
+  - `applies` (not `governs`) when `normalModelSlug` equals the session's model exactly, as the hook's `model` field reports it. A matching slug says which model the bucket meters, not that it is the limit this action meets: an applicable bucket narrows admission (its values enter A like a governing window's) but never suspends, early-pauses, clears or blocks a wake. Revision 4 let a matching slug govern.
+  - A display name, an alias, or a slug that merely contains the model's name does not match. **Co-movement never establishes governance**, and neither does a **coincident account failure**: an account-wide `usageLimitExceeded` while a bucket happens to be high, with no `rateLimitReachedType` on that bucket (or with it set on several), governs nothing. F-X1c shows movement for your information only.
   - `unused` only for a bucket you named in `codex.unrelated_limit_ids`. A slug that names some other model is `unknown`, not `unused`, because it might be an alias of the session's own.
-  - Otherwise `unknown`. An unknown bucket is shown and narrows launches, but it never suspends, early-pauses or blocks a wake. If it actually governs, the provider's block reaches us as `usageLimitExceeded` and is handled as a confirmed block (§8.5, K24); from then on it governs by the third rule.
+  - Otherwise `unknown`. An unknown bucket is shown and narrows launches, but it never suspends, early-pauses or blocks a wake. If it actually governs, the provider's block reaches us as `usageLimitExceeded` and is handled as a confirmed block (§8.5, K24); from then on it governs by the second rule, for that incident.
 - **Connection.** Each read is bounded (20 s) and starts no turn. The spawned stdio app-server serves reads only and is closed after them.
 - **Never used:** X3 (SA-5).
 
@@ -877,7 +927,13 @@ Comparisons serve to detect a stale transport, for example the Codex daemon agai
   - `empty`: `rate_limits: null` or no rows.
   - `failed`: an error or a timeout, with its class (§6.5).
   
-  Until F-C2 settles the print-mode marking, nothing but `fresh` from an interactive-equivalent marking counts, and Claude wakes stay manual (§13.4).
+  - **Mixed-age rows.** Each row is dated on its own. A report with a "last-known" note anywhere is `cached` as a whole unless the note names which rows are old; then only the unmarked rows are fresh, and a blocker clears only through a fresh row of its own meter. A five-hour row being fresh never dates the weekly row beside it.
+  
+  A populated report counts as `fresh` only under one of two F-C2 qualifications, so that it cannot be a cached report in disguise:
+  - **`cached-fallback`**: F-C2 showed how print mode marks a populated last-known report, so the absence of that marking means a fetch; or
+  - **`usage-fetch`**: F-C2's calibrated debug log shows the probe's own usage fetch, succeeding in `p1` and failing in the forced-failure `p6`; each later probe is then `fresh` only when its own debug log shows its own successful fetch.
+  
+  With neither, no probe result clears a blocker and Claude wakes stay manual (§13.4). Revision 4 accepted a failed, empty or even zero-byte forced-failure probe as qualification; it no longer does. Your university account keeps its independent `/usage` recovery through either path, without the status line.
 - **Non-billable.** A prerequisite for K-3. F-C2 establishes it with a calibrated channel: OpenTelemetry `api_request` and `api_error` events (C16), or a debug log, each shown to record a successful request **and two kinds of failed request**: one the server rejects (an unknown model) and one that never reaches it (an unreachable proxy). A probe passes only with neither event. Zero reported tokens or cost is not enough.
 
 **Applicability.**
@@ -892,7 +948,7 @@ Comparisons serve to detect a stale transport, for example the Codex daemon agai
 |---|---|---|
 | A window this configuration does not use, such as another model's bucket | unused | Shown; never decides |
 | A relevant window with no value yet, as on the first turn | unknown | Your ordinary first turn runs and establishes response-derived telemetry. Bounded steps; launches deferred until a dated reading. |
-| Older than its freshness bound | aging or stale, timestamped | Bounded steps; launches deferred while stale. Never supports an early pause or clears a blocker. A stale value at or above `suspend_at` still sets the band: the pause is recorded as `suspend(last-known)` with that reading's own sample (§7.4 rule 1, W16). |
+| Older than its freshness bound | aging or stale, timestamped | Bounded steps; launches deferred while stale. Never supports an early pause or clears a blocker. A stale value at or above `suspend_at` in an active task leads to rule 1b, a bounded step while rechecking, never a pause by itself; a task already paused stays paused until affirmative clearance (§7.4 rules 1 and 1b, W16, W17). |
 | Cached, throttled or empty probe; a redraw; a changed `prompt_id`; a response-duration change; an elapsed reset; a previously blocking window now absent; a Codex read without reset evidence; a passing row of another meter | insufficient | Never clears a blocker. The next check follows the backoff, or the throttle time. |
 | `ordinaryUsageAllowed: null` | unavailable | No inference. Never clears an `exhausted` blocker (§9.1). |
 | An identifier that differs from the same identifier recorded; a Claude re-login (C4, C5) | scope mismatch | `held(posture:account)`, or `posture:account(relogin)` until you confirm (§9.6) |
@@ -985,24 +1041,35 @@ Both work under the same rules:
   - A committed item that started at or after *b* moves its cᵢ⁻ from O⁻ to C⁻, so C⁻ + O⁻ never decreases as work completes.
   - An item that started before *b* was never in O⁻, and adds nothing to C⁻ (UT-SAMPLE).
 
-**Anchored on earlier readings: what the readings already show.** C⁺ + O⁺ from the latest reading alone counts an overlapping item whole, even when the readings show most of it spent. Every earlier reading r_k gives a second bound, because everything after its sample began is own work or external use. So admission uses the smallest of them:
+**The latest reading is the floor; earlier readings only show how much of a running item remains** (D40). The admission estimate for window *w* at the step's end *t′* is
 
-**Q⁺(t′) = min over the latest reading and each earlier reading r_k of [ v⁺(r_k) + Σ cᵢ⁺ over every own item not included in r_k + E⁺(a_k → t′) ]**
+**A(t′) = v⁺(r) + Σ remᵢ over own items not included in *r* + E(a → t′)**
 
-Each term bounds consumed plus outstanding quota at t′, and rolling decay since a_k only lowers the truth, so the minimum stays a bound. An older anchor gathers more items, so in practice the latest one or two decide. With only the latest reading, Q⁺ = C⁺ + O⁺.
+where *r* is the latest reading and remᵢ is the part of item *i* that *r* cannot already hold:
+- an item that **started after *r* was sampled** (excluded) counts whole: remᵢ = cᵢ⁺;
+- an item that **overlaps *r*** counts whole, **unless** an earlier reading r_k, sampled before the item started, shows how much of it *r* holds. Then remᵢ = cᵢ⁺ − attᵢ, with the share attributed to it
 
-**Example (W12).** A child reserved [0, 12] five-hour points. Exact fixture readings: 60.0, received just before its launch, and 71.0 now, with the parent idle and no external use. From the latest reading: 71 + 12 = 83. Anchored on 60.0: 60 + 12 = 72. So Q⁺ = 72: the child counts for 72 − 71 = 1 point beyond the current reading, its remaining commitment, not 12. With integer readings of 60 and 72: Q⁺ = min(73 + 12, 61 + 12) = 73.
+  attᵢ = max(0, min(cᵢ⁺, v⁻(r) − v⁺(r_k) − Σ c⁺ of the other own items not included in r_k − E(a_k → a)))
+
+  that is, the rise between the two readings that neither other own work nor the external-use estimate explains. Several items share one rise in launch order, so no point is attributed twice.
+
+**A is never below the latest reading's upper bound v⁺(r)**, whatever an earlier reading or an older estimate says: the floor is the newest defensible consumption, and earlier readings can only lower what is still charged for outstanding work, never what *r* shows. Revision 4's anchored bound took the minimum over whole anchor terms, so an older reading could undercut the latest one whenever external use went unobserved (W18). Every quantity in remᵢ and E is an **admission estimate**: a posting delay, external use or a single response that exceeds its estimate makes admission less cautious by what the reserve between `suspend_at` and the provider limit absorbs, and can never stop work. None of them enters an early-pause proof or a clearance.
+
+**Example (W12).** A child reserved [0, 12] five-hour points. Exact fixture readings: 60.0, received just before its launch, and 71.0 now, with the parent idle and the external-use estimate 0 (an idle rate measured at 0). The rise 71.0 − 60.0 = 11 is attributed to the child: rem = 12 − 11 = 1, so A = 71 + 1 = 72. The child counts for its remaining point, not 12. With integer readings 60 and 72: att = 71.5 − 61 = 10.5, rem = 1.5, A = 73 + 1.5 = 74.5.
+
+**Example (W18).** Readings 60 (dated, before the parent's last step) and 78 now; one point of own work since 60, ended and included in 78; **no idle measurement**, so external use is unobserved and its estimate is 0; an older estimate of 61 is on record. A = v⁺(78) + 0 = 79, so a four-point launch has P⁺ = 83 ≥ 79.5 and does not fit below `drain_at`: the launch is refused, and the same work done by the parent (83 < 89.5) is admitted. The older 61 never enters: Revision 4's minimum over anchors gave 61 + 1 = 62, and admitted the child across the 80 % boundary.
 
 **Sources of uncertainty, and the bound each one widens.**
 
 | Source | Effect | Where it enters |
 |---|---|---|
 | Rounding and truncation | The precision interval of the reading | v⁻ and v⁺ |
-| The sampling interval | Overlapping items count fully in C⁺ and not at all in C⁻; anchors limit the double count | Inclusion rule; Q⁺ |
+| The sampling interval | Overlapping items count fully in C⁺ and not at all in C⁻; an earlier reading lowers only an overlapping item's remaining share, never the floor v⁺(r) | Inclusion rule; A |
 | Sample age of undated readings | Taken as at most σ, an admission-only Assumption | a = b − σ |
 | Posting delay | Taken as at most λ, an admission-only Assumption | Inclusion rule |
 | Rolling decay | Usage leaves the window and lowers it | decay⁺ in C⁻; no proof without a decay bound |
-| External traffic on the same account | Raises the account-wide value without own work | E in upper bounds only. It also prevents measured deltas from giving lower bounds (§7.3). |
+| External traffic on the same account | Raises the account-wide value without own work. Unobserved, its estimate is 0, which can only shrink an attributed share, never the floor | E, an estimate, in admission only. It also prevents measured deltas from giving lower bounds (§7.3). |
+| Single-response cost | One model response between hooks has no declared bound | The class table's `response` entry, an estimate (rule 5b) |
 | Historical samples | Earlier steps may have been cheaper or dearer: context grows, caches expire, compaction shrinks | Upper bounds only (§7.3) |
 
 ### 7.3 Step costs and their bounds
@@ -1029,22 +1096,24 @@ The agent names the requested step *s* and any smaller useful steps with it (`qm
 
 For each governing window:
 - **P⁻(s)** = C⁻(t′) + O⁻ + c⁻(s)
-- **P⁺(s)** = Q⁺(t′) + c⁺(s), with the anchored bound Q⁺ of §7.2 (C⁺ + O⁺ when only the latest reading exists)
+- **P⁺(s)** = A(t′) + c⁺(s), with the admission estimate A of §7.2, never below the latest reading's v⁺
 
 A step *fits* when P⁺ < T − ρ on every governing window: the reported value stays below *T* under rounding or truncation. It *crosses* when P⁻ ≥ T on some governing window, which can only be shown by a dated fresh reading (§6.2). It is *safe from the limit* when P⁺ < H − ρ on every governing window: even at its maximum it cannot reach the provider's own block. A **launch** fits when its P⁺ < `drain_at` − ρ, because a child that would only be parked in the drain band is not worth starting.
 
 | Order | Condition | Decision |
 |---|---|---|
-| 1 | **Suspend.** A provider-confirmed block on a governing window; or the latest reported value ≥ T of a current window instance; or C⁻ ≥ T. An **undated** value ≥ T whose window is not `fixed` makes the hook spawn a dated refresh at once. Tool calls stay admitted for at most 20 s while it runs; then:<br>• a dated reading of the same meter, or of a meter mapped to it, decides that meter;<br>• a refresh that answers without that meter, like your weekly status-line counterexample, leaves the undated value standing: **`suspend(last-known)`**, and its blocker waits as `no-dated-source` (§9.1);<br>• a failed refresh leaves the band what the last value gives: `suspend(last-known)`, recorded with that reading's own class and sample interval, never as fresh evidence or a confirmed block (W16).<br>Your active `override` (§10.2) lifts the threshold part only, never a provider block. | `suspend` (the hooks pause, §7.7) |
+| 1 | **Suspend.** A provider-confirmed block on a governing window; or the latest **fresh or dated** reported value ≥ T of a current window instance, or a live undated one (the status line, received now); or C⁻ ≥ T. An **undated** value ≥ T whose window is not `fixed` makes the hook spawn a dated refresh at once. Tool calls stay admitted for at most 20 s while it runs; then:<br>• a dated reading of the same meter, or of a meter mapped to it, decides that meter;<br>• a refresh that answers without that meter, like your weekly status-line counterexample, leaves the undated value standing: **`suspend(last-known)`**, and its blocker waits as `no-dated-source` (§9.1);<br>• a failed refresh after a **live** undated value (the status line, received now) leaves `suspend(last-known)`, recorded with that reading's own class and sample interval, never as fresh evidence or a confirmed block.<br>A **stale** value ≥ T that an active task sees for the first time is rule 1b, not rule 1. Your active `override` (§10.2) lifts the threshold part only, never a provider block. A suspension at your shifted threshold records a **policy** blocker (`threshold`), never provider exhaustion (W19). | `suspend` (the hooks pause, §7.7) |
+| 1b | **Recheck.** An **active** task's latest value ≥ T is **stale** (older than `stale_s`), not a provider-confirmed block, and its dated refresh failed or has not answered within 20 s | **`recheck-bounded`**: the smallest useful step safe from the limit against that stale value (P⁺ from A with its v⁺, rule 5), or tool by tool (rule 5b) when none is; a checkpoint before each tool call; the refresh retried with backoff 30, 60, 120 s. A fresh or dated reading ≥ T then suspends (rule 1); one below T returns to rules 2–5. A task **already paused** on a confirmed blocker never takes this path: it waits for affirmative clearance (§9.1, W17). (W16) |
 | 2 | *s* fits | `admit s`. In drain: parent steps only. Launches also need reduced or normal, a reading that is not stale, and the launch fitting below `drain_at`. A launch that is not allowed is evaluated as the same work done by the parent. |
 | 3 | A smaller useful step *s′* fits | `shorten → s′` |
 | 4 | The smallest useful step crosses, **and** every crossing window has a dated, fresh, live, in-scope reading, with bounded decay, **and** each lower bound comes from an admissible basis (§7.3) | `early-pause`, recording the window, reading, sample interval, C, O, the step and its basis |
 | 5 | Otherwise uncertain, and the smallest useful step *s*ₘᵢₙ is safe from the limit | `admit-bounded s_min`: take it, then measure again at its end. In drain, the hooks save a checkpoint before each of its tool calls. |
-| 5b | Otherwise uncertain, and no named step is safe from the limit: its maximum is larger than the headroom to *H*, or it has no defensible maximum (`none`, c⁺ = ∞) | **`split`**: the hooks save a checkpoint now, with no model turn. The decision states the **step budget** X = H − ρ − Q⁺(t′) on the tightest window, and asks for a sub-step with an observable result and a bound of at most X; rule 2, 3 or 5 then applies to it. Where the work cannot be named smaller, or X ≤ 0, it proceeds **tool by tool**: the hooks admit one tool call at a time, each counted as one `response` item (its class bound is an estimate: nothing bounds one response), save a checkpoint before each, and refresh after each as often as the read or probe interval allows (§6.6). The split ends at the next dated reading, which decides afresh. |
+| 5b | Otherwise uncertain, and no named step is safe from the limit: its maximum is larger than the headroom to *H*, or it has no defensible maximum (`none`, c⁺ = ∞) | **`split`**: the hooks save a checkpoint now, with no model turn. The decision states the **step budget** X = H − ρ − A(t′) on the tightest window, and asks for a sub-step with an observable result and a bound of at most X; rule 2, 3 or 5 then applies to it. Where the work cannot be named smaller, or X ≤ 0, it proceeds **tool by tool**: the hooks admit one tool call at a time, each counted as one `response` item (its class bound is an estimate: nothing bounds one response), save a checkpoint before each, and refresh after each as often as the read or probe interval allows (§6.6). The split ends at the next dated reading, which decides afresh. |
 
 - **Uncertainty never pauses.** Rounding, sampling intervals, staleness, unknown costs, external traffic and decay all widen the interval. A wider interval moves a step from rule 2 or 4 to rule 3, 5 or 5b, never into a pause. A 20-point maximum, or no maximum at all, is an upper bound: it shrinks or checkpoints the work, and never manufactures an early pause (W14, W15).
 - **One model response is never assumed to fit the reserve.** A hook acts between tool calls, so it cannot split one response, and the cost of a single response is not bounded by anything the agent declares. Rule 5b therefore protects the work rather than predicting the spend: a checkpoint precedes every tool call. A provider limit met in the middle of a response loses at most that response, and the task continues from the last checkpoint, with later work marked unverified (§8.5).
-- **A failed refresh is not quota evidence.** The reading keeps its class and sample and keeps aging; launches are deferred once it is stale; parent steps continue under rules 2 to 5b (W5). A failed refresh never upgrades an old value to fresh proof of exhaustion (W16), and never clears a blocker that was already confirmed: that still needs affirmative clearance (§9.1, W17).
+- **A failed refresh is not quota evidence.** The reading keeps its class and sample and keeps aging; launches are deferred once it is stale; parent steps continue under rules 1b to 5b (W5, W16). A failed refresh never upgrades an old value to fresh proof of exhaustion, never suspends an active task by itself, and never clears a blocker that was already confirmed: that still needs affirmative clearance (§9.1, W17).
+- **Policy is not provider exhaustion.** A suspension at a threshold you shifted, a reading above it, and an ambiguous Claude throttle (a `throttled` probe, or an unconfirmed `StopFailure` `rate_limit`) together prove only the policy blocker and at most a `suspected` one. `exhausted` needs provider-confirmed evidence (§6.5, §9.1); the policy blocker clears on your threshold or a later reading below it (W19).
 - **Forecasts** (E over the time to reset) enter launch decisions and the wait schedule, never parent admission or a crossing proof.
 
 ### 7.5 Worked decisions
@@ -1060,16 +1129,19 @@ Integer readings unless stated (ρ = 0.5; an integer reading *v* gives [v − 0.
 | W5 | **85 %**, a **cancellable 5-point reservation** (a `planned` launch: decided, its tool not yet called, §7.8), and the refresh 6 min later **fails** (connectivity). Parent's next step [0, 1]. | Drain band, so the reservation is cancelled: nothing started, so O drops by 5. The reading is now aging (t − b = 6 min). C⁺ = 86 + 1, for the parent's step since the reading ([0, 1], excluded). Then P⁺ = 87 + 0 + 1 = 88 < 89.5, so the step fits. P⁻ = 84.5 < 90. | **`admit`** the parent step. Launches are deferred, the refresh retries with backoff, and status shows the missing reading. | **No pause is justified.** A failed refresh is a connectivity failure, not exhaustion, and an outstanding reservation is not consumption. |
 | W5b | As W5, but the 5 points are a **running child** | Drain band, so the child is parked (§7.8). Its reservation stays outstanding until quiescence is shown: P⁺ = 93, so the step does not fit; P⁻ = 84.5, so it does not cross. | **`admit-bounded`** parent step, if independent of the child (§7.8) | No pause. When the child stops with evidence, its cost moves to consumed (ambiguous: [0, 5] in C⁺ until a later dated reading). |
 | W6 | **Finding 1**: five-hour 50 %, weekly 88 %; a step of [0, 3] five-hour and [0, 0.1] weekly | Five-hour P⁺ = 51 + 3 = 54; weekly P⁺ = 89 + 0.1 = 89.1 < 89.5 | **`admit`** | — |
-| W7 | **88 % may already include a child** of [0, 3] (finished 10:05); a fresh probe sampled in [10:06:40, 10:07]; next step [0, 0.4]. A dated 85 was received before the child's launch; the idle rate is 0. | With the default λ = 300 s the child is not yet included (10:05 + 300 s > 10:06:40). From the latest reading: 89 + 3 + 0.4 = 92.4. Anchored on 85: 86 + 3 + 0.4 = 89.4 < 89.5. | **`admit`**, by the anchored bound. Without the earlier reading, 92.4 does not fit but is safe from the limit: `admit-bounded`. With your `evidence.lag_s` = 60, the child is included: 89 + 0.4 = 89.4, `admit`. No pause in any case. | — |
+| W7 | **88 % may already include a child** of [0, 3] (finished 10:05); a fresh probe sampled in [10:06:40, 10:07]; next step [0, 0.4]. A dated 85 was received before the child's launch; the idle rate is 0. | With the default λ = 300 s the child is not yet included (10:05 + 300 s > 10:06:40), so it overlaps. The earlier 85 shows part of it: att = v⁻(88) − v⁺(85) = 87.5 − 86 = 1.5, rem = 3 − 1.5 = 1.5. A = 89 + 1.5 = 90.5, P⁺ = 90.9 ≥ 89.5; P⁺ < 99.5, safe from the limit. | **`admit-bounded`** (rule 5): the step runs, then a dated refresh decides. With your `evidence.lag_s` = 60, the child is included: 89 + 0.4 = 89.4, `admit`. No pause in any case. Revision 4 admitted from a minimum that could undercut the latest reading (W18). | — |
 | W8 | A dated refresh reads **90** | Reported value ≥ T | **`suspend`**; the hooks pause | **Evidence:** the dated reading of a current window instance. **Reopens on:** affirmative clearance of that window (§9.1). |
 | W9 | Exact fixture readings (ρ = 0) with exact steps: 89.5 and [0.5, 0.5]; 89.99 and [0.01, 0.01]; 89.98 and [0.01, 0.01] | P⁻ = 90.00 ≥ 90 for the first two; P⁺ = 89.99 < 90 for the third | **`early-pause`** for the first two if nothing smaller exists; **`admit`** for the third | As W3 |
 | W10 | The task is complete at **40 %** | — | **`complete`**, accepted in any band (§7.7) | — |
 | W11 | The task is complete at **92 %**: the reading arrives after the last verification passed | Rule 1 would suspend | **`complete`**: `PreToolUse` lets the one `qm task complete` call through, because its support is already recorded (§7.7); then `continue: false` | — |
-| W12 | **A running child already shown in the reading.** It reserved [0, 12]; exact fixture readings: 60.0 before its launch, 71.0 now; idle rate 0. A second launch [0, 4] in the reduced band. | Q⁺ = min(71 + 12, 60 + 12) = 72, so the launch has P⁺ = 76 < 80. From the latest reading alone it would have been 83 + 4 = 87. Integer readings 60 and 72: Q⁺ = min(85, 73) = 73, P⁺ = 77 < 79.5. | **`admit`** the launch in both cases; counting the child whole would have refused it | — |
+| W12 | **A running child already shown in the reading.** It reserved [0, 12]; exact fixture readings: 60.0 before its launch, 71.0 now; idle rate 0. A second launch [0, 4] in the reduced band. | att = 11, rem = 1: A = 71 + 1 = 72, so the launch has P⁺ = 76 < 80. Counting the child whole would give 83 + 4 = 87. Integer readings 60 and 72: att = 10.5, rem = 1.5, A = 74.5, P⁺ = 78.5 < 79.5. | **`admit`** the launch in both cases | — |
 | W13 | **A faster own burn at the same 70 %** (reduced band), one child running. Slow session: the measured cost of this child type is [0, 2.25] (largest Δv 0), and of `implement-function` [0, 2.25]. Fast session: [0, 6.75] (largest Δv 3) and [0, 3.75] (largest Δv 1). | Second launch: slow P⁺ = 71 + 2.25 + 2.25 = 75.5 < 79.5; fast 71 + 6.75 + 6.75 = 84.5 ≥ 79.5, so the launch does not fit, and the same work done by the parent gives 84.5 < 89.5. At 85 % (drain), with nothing in flight: `implement-function` slow 86 + 2.25 = 88.25, fits; fast 86 + 3.75 = 89.75, does not fit, and a named smaller step (one helper, [0, 1.5]) gives 87.5. | Slow: **`admit`** a second child. Fast: **parent work only**, one child at a time, and at 85 % **`shorten`** to the helper. | No pause: only upper bounds grew. Reopens: each measured step updates the bounds. |
-| W14 | **89 %, and the smallest proposed step has a 20-point maximum** ("implement the parser", class feature, [0, 20]); nothing smaller is named yet | P⁺ = 90 + 20 = 110 ≥ 99.5: not safe from the limit. P⁻ = 88.5: no crossing. | **`split`** (rule 5b): checkpoint saved; step budget X = H − ρ − Q⁺ = 100 − 0.5 − 90 = 9.5. The agent names "write `parse_header()` and its test" ([0, 3]): P⁺ = 93 < 99.5, so `admit-bounded`. | No pause: a large maximum is not a lower bound. After the sub-step, a dated refresh decides as in W2. |
+| W14 | **89 %, and the smallest proposed step has a 20-point maximum** ("implement the parser", class feature, [0, 20]); nothing smaller is named yet | P⁺ = 90 + 20 = 110 ≥ 99.5: not safe from the limit. P⁻ = 88.5: no crossing. | **`split`** (rule 5b): checkpoint saved; step budget X = H − ρ − A = 100 − 0.5 − 90 = 9.5. The agent names "write `parse_header()` and its test" ([0, 3]): P⁺ = 93 < 99.5, so `admit-bounded`. | No pause: a large maximum is not a lower bound. After the sub-step, a dated refresh decides as in W2. |
 | W15 | **89 %, and the step has no defensible maximum** (explore an unfamiliar package of unknown size; basis `none`) | c⁺ = ∞: not safe from the limit; c⁻ = 0: no crossing | **`split`**: it proceeds tool by tool. Each `Read` or `Grep` call is admitted alone, followed by a checkpoint, and by a refresh when the interval allows. | No pause. A limit met mid-response loses at most that response (§8.5). |
-| W16 | **A stale 95 % and a failed refresh.** The last dated probe showed `session` 95 % at 13:40; at 14:00 a refresh fails (connectivity). | The latest reported value of the current window instance is 95 ≥ T. It is 20 min old: class stale. | **`suspend(last-known)`** while work runs, or the wake keeps waiting. The blocker records 95 % with its own sample [13:40, 13:40], class stale. It is **not** `exhausted`, supports no early pause, and the failure adds nothing to it. | **Reopens on:** a fresh probe row of the same meter, sampled after 13:40, that passes; or the reset with a fresh row. Backoff 30, 60, 120 s. A cached or throttled probe changes nothing. |
+| W16 | **An active task sees a stale 95 % for the first time, and the refresh fails.** The last dated probe showed `session` 95 % at 13:40; at 14:00, mid-task, a refresh fails (connectivity). | 95 ≥ T, but 20 min old: class stale, not a confirmed block. Safe from the limit against it: X = 100 − 0.5 − 96 = 3.5, so a focused test [0, 0.5] or a helper [0, 1.5] fits under H. | **`recheck-bounded`** (rule 1b): the agent takes that bounded useful step, with a checkpoint before each tool call, while the refresh retries at 30, 60, 120 s. A fresh row ≥ 90 then suspends; a fresh row below 90 resumes ordinary admission. It is **not** `exhausted` and supports no early pause. **Contrast:** a task already paused (W8, W17) stays paused through any failed recheck. | No pause from staleness alone. Revision 4 suspended here, on the stale value. |
+| W18 | **The floor holds against an older estimate.** Readings 60 (dated) then 78 now; one own point since 60, included in 78; no idle measurement, so external use is unobserved; an older estimate of 61. A four-point launch, reduced band. | A = v⁺(78) = 79 (§7.2); P⁺ = 83 ≥ 79.5. Revision 4: min(79, 61 + 1) = 62, P⁺ = 66. | **Launch refused**; the same work by the parent: 83 < 89.5, **`admit`** | — |
+| W19 | **A local threshold is not provider exhaustion.** You shifted `suspend_at` to 30; a dated reading shows 35; a Claude probe right after answers `rate limited` (throttled). | 35 ≥ 30: rule 1 at your policy threshold. The throttle is ambiguous: `throttled` class, no provider block named. | **`suspend`**, with a `threshold` blocker; the throttle is at most `suspected`. Nothing is recorded as `exhausted`. | **Reopens on:** your restored threshold, or a later reading below 30 (§9.1). No reset needed. |
+| W20 | **Ordinary low-use concurrency.** 20 % (normal band); three independent subtasks, each a child of measured type [0, 2.25]; nothing else in flight; no reset in view. | Third launch: P⁺ = 21 + 3 × 2.25 = 27.75 < 79.5; every launch fits | **`admit`** all three children in parallel, without waiting for any reset | — |
 | W17 | **A confirmed block and a failed recheck.** Codex reported `usageLimitExceeded` at 13:40 (`exhausted`); the helper's recheck at 15:02 fails (connectivity). | — | The blocker **stays `exhausted`**. The failure neither clears nor confirms anything. | **Reopens on:** a read on that transport with reset evidence for the governing windows, `ordinaryUsageAllowed: true`, `rateLimitReachedType: null`, and every governing window passing §7.4 (§9.1). |
 
 ### 7.6 Reassessing an early pause
@@ -1098,22 +1170,43 @@ An early pause records blockers of kind `projection` (§9.1). Its cause can clea
 3. It produces an **observable result** that the hooks record: a workspace change (an edit, or a changed workspace fingerprint after a command), a verification command with its exit status (test, build, lint, type check, run), or a child's saved result.
 4. It ends at a **practical checkpoint**: no tool of the step is in flight, its result is recorded, and the checkpoint names the next action, so a continuation never repeats it.
 
-**What the task asks for, recorded before any work (D36, D37).** Only a prompt of yours opens a task. When it does, `UserPromptSubmit` records three things from your prompt alone, before the agent acts:
-- **The objective class**, by a fixed lexical classifier of the whole prompt. Code spans in backticks are set aside. The text is split into segments at `.`, `!`, `?`, `;`, `,`, line breaks, "and" and "then", and each segment's leads are stripped, repeatedly: "please", "can/could/would/will you", "kindly", "now", "also", "first", "then", "and". The first rule that applies decides:
+**What the task asks for, recorded before any work (D36, D37).** Only a prompt of yours opens a task. When it does, `UserPromptSubmit` records, from your prompt alone and before the agent acts, an **obligation record**: the objective's kind, its parts, and a **role** for every path and command the prompt names. Code spans in backticks are kept as names, never as wording. The text is split into segments at `.`, `!`, `?`, `;`, `,`, line breaks, "and" and "then", and each segment's leads are stripped, repeatedly: "please", "can/could/would/will you", "kindly", "now", "also", "first", "then", "and".
 
-  | Class | Recognized when | Examples |
-  |---|---|---|
-  | `change` | The prompt names a path in the worktree or a check (a runner command in a code span, or "so that … passes"); or some segment starts with a change verb in any form: implement, add, create, write, fix, repair, change, update, modify, edit, refactor, rename, move, remove, delete, replace, migrate, port, convert, build, make, generate, install, configure, upgrade, finish, complete, continue, set up, clean up, rewrite, improve, debug, document, extend, resolve, address, handle, integrate, optimize, adjust, enable, disable, support, wire | "Implement this feature"; "In the directory `tasks/x`, implement …"; "Could you please fix the parser?"; "Run the tests and fix any failures" |
-  | `verify` | No change, and some segment starts with run, test, check, lint, benchmark, profile or reproduce | "Run the test suite and report the failures" |
-  | `question` | No change or verify segment, and the prompt asks: it ends with "?", or a segment starts with what, why, how, where, which, who, when, is, are, does, do, did, should, explain, describe, summarize, list, show, compare or review | "Why does `make test` fail?"; "What would it take to implement X?" |
-  | `other` | Anything else | "Remember this code word" |
+**Roles of named items.** Each named path or command gets exactly one role, from the words around it in its own segment; the first rule that applies decides:
 
-  **A change escalates the class.** A `verify`, `question` or `other` task whose workspace changed completes under the `change` rules, so a coding task the classifier missed still completes, and never by `--kind answer` after an edit.
-- **Prompt-named deliverables**: path-like tokens that name files or directories in the worktree, and named commands: a runner command in a code span, or the command in "so that … passes". A named command is a **done-check**.
-- **Declared deliverables**: `qm task begin --deliverable <path|glob> --done-check "<command>"`, accepted until the task's first workspace change, and only as **additional obligations**: a declared done-check never replaces a prompt-named one or the whole-suite run, and must be a recognized runner (test, build, lint, type check), not `true`, `echo` or a script of the agent's own. Later calls can add deliverables, never remove one.
-- **Next actions serve deliverables.** Each recorded next action names the deliverable it serves (`qm step end --next … --for <deliverable>`). One that serves an unmet prompt-named deliverable cannot be dropped, and no next action can be re-linked to depend on a step after that step has failed.
+| Role | Recognized when the segment… | Obligation | Example |
+|---|---|---|---|
+| **prohibited** | says the item must not change: "without editing/changing/touching", "leave … untouched/as is/alone", "don't/do not edit/change/modify/touch", "read-only", "keep … unchanged" | No workspace change to it, by any tool or command, for the life of the task. A change is denied at `PreToolUse` where the tool's path is known, and fails completion otherwise. | "Review `src/parser.py` without editing it" |
+| **expected output** | asks for it to be created or produced: "create", "write", "generate", "produce", "save … to", "output … in" | It exists and changed after the task began | "create the file `notes/x.txt` …" |
+| **editable** | starts with a change verb (the list below) and names it, or names it after "in", "to" or "of" in such a segment | It may change; it must change only if the part names no other result | "fix the parser in `src/parser.py`" |
+| **done-check** | "so that … passes", "until … passes", "make … pass", or a runner in a change segment | Exit 0 after the last workspace change | "so that `pytest` passes" |
+| **report command** | asks to run it and report or explain its result: "run … and report/tell me/list/summarize", "why does … fail", "what does … print/output", "check whether …" | It ran after the last workspace change; **its exit status, pass or fail, is the report**: a failing run is a valid result, never a failed completion | "Run `pytest` and report failures"; "Why does `make test` fail?" |
+| **input** | any other mention | Read freely; editing it is allowed only when the same task makes it editable | "using the data in `fixtures/a.json`" |
 
-The agent cannot change the class, and cannot remove a deliverable. A classifier that took a question of yours for a change request costs one specific question at most: the agent asks you whether you want the change made ("implement it now | answer only"), which is an accepted ending. The opposite error, a coding request with no listed verb, path or check, is a residual risk (K37); you can extend the verb list (`stop.change_verbs`).
+**The objective's kind and its parts.** Every segment that starts with a change verb in any form (implement, add, create, write, fix, repair, change, update, modify, edit, refactor, rename, move, remove, delete, replace, migrate, port, convert, build, make, generate, install, configure, upgrade, finish, complete, continue, set up, clean up, rewrite, improve, debug, document, extend, resolve, address, handle, integrate, optimize, adjust, enable, disable, support, wire) is a **part** P-n, with the items its segment names. The kind is the first that applies:
+
+| Kind | Recognized when | Completes by |
+|---|---|---|
+| `change` | At least one part | The `change` completion below |
+| `review` | No part, and a segment starts with review, audit, inspect, critique, assess or evaluate | An answer, with no change to any prohibited path; a review that edits a prohibited file fails it |
+| `diagnose` | No part, and a report command phrased as "why does … fail/break/hang", or a segment starting with diagnose, investigate, find out, figure out or explain why | An answer, after each report command ran on the unchanged workspace; a failing result is the expected evidence |
+| `verify` | No part, and a segment starts with run, test, check, lint, benchmark, profile or reproduce | Each report command ran after the last change; pass or fail is the report |
+| `question` | No part, and the prompt asks: it ends with "?", or a segment starts with what, how, where, which, who, when, is, are, does, do, did, should, explain, describe, summarize, list, show or compare | `--kind answer` |
+| `other` | Anything else | `--kind answer` |
+
+**A change escalates only where it may.** A workspace change in a `review`, `diagnose`, `verify`, `question` or `other` task never completes as an answer: the task then completes under the `change` rules, unless the change touched a prohibited path, which is a recorded violation that no ending can accept. A change made **only** by a report command's own run (coverage files, caches, logs) is attributed to that command (below) and is not a change.
+
+**Later instructions of yours revise the obligations.** A later prompt of yours in the same session (classified as yours, §10.3; never a tick, a `[qm-nudge` prompt with its recorded nonce, a child's report or a cross-session message) is parsed the same way and applied as a **revision**, logged with its prompt digest in the instruction log (§8.3):
+- a prohibition ("leave `A` untouched") makes `A` prohibited and **retires** every obligation to edit, create or check `A`; a part whose only items are now prohibited is retired;
+- "only", "instead", "just" or "rather" **replaces** the objective: every unmet part or output that the new prompt does not restate is retired, and the new prompt's parts and outputs are added. "Leave `A` untouched and only review `B`" retires the edit of `A` and makes the task a `review` of `B`;
+- "also", "and then", or a new part without "only" **adds** obligations;
+- a prompt with no named item and no part, such as "thanks" or "looks good", changes nothing.
+
+Retired obligations stay in the record, marked with the revision that retired them, so status and the hand-over show what you withdrew. **The agent can never revise them:** its own `qm` calls can add declared deliverables and checks (below) and nothing else, and its own `qm control pause` is still a yield (D36). A classifier that took a question for a change request costs one specific question at most: the agent asks whether you want the change made ("implement it now | answer only"), which is an accepted ending; the opposite error is K37, and you can extend the verb list (`stop.change_verbs`).
+
+**Declared deliverables.** `qm task begin --deliverable <path|glob> --done-check "<command>"`, accepted until the task's first workspace change, adds obligations only: a declared done-check never replaces a prompt-named one or the whole-suite run, and must be a recognized runner, not `true`, `echo` or a script of the agent's own. A declared deliverable can never make a prohibited path editable.
+
+**Next actions serve obligations.** Each recorded next action names the part, output or check it serves (`qm step end --next … --for <P-n|path|check>`). One that serves an unmet, unretired prompt obligation cannot be dropped, and no next action can be re-linked to depend on a step after that step has failed.
 
 **A workspace change** is a change of tracked or untracked, not ignored, content made by an edit tool or by a command that is not a classified verification. What a verification command writes, such as coverage data, reports and logs, is attributed to that check: it is not progress, and it is not a change of a `question` or `other` task.
 
@@ -1121,7 +1214,7 @@ The agent cannot change the class, and cannot remove a deliverable. A classifier
 
 | Ending | Accepted when |
 |---|---|
-| **Completion** | `qm task complete` is recorded this turn, and its support matches the class:<br>• **`change`**: every prompt-named done-check, and every declared one, exited 0 **after the last workspace change**; when the prompt named none, a **whole-suite run** also passed after the last change: a recognized runner with no narrowing argument (`pytest`, `python -m unittest discover`, `npm test`, `cargo test`, `go test ./...`, `make test`; no path, `-k` or test name). A narrowed run never counts. Every prompt-named path was created or changed, and every open next action is done, or dropped with a reason (`superseded`, `not-needed`); one that serves an unmet prompt-named deliverable cannot be dropped. `--unverifiable <class>` replaces the whole-suite run only with a recorded failed attempt of that run (no runner, network blocked, a missing service).<br>• **`verify`**: the named or declared verification, or else a whole-suite run, ran after the last workspace change; its exit status, pass or fail, is the report.<br>• **`question`** and **`other`**: `--kind answer`, with no workspace change since the task began.<br>Genuine completion is accepted at any utilization (W10, W11). |
+| **Completion** | `qm task complete` is recorded this turn, and its support matches the kind:<br>• **`change`**: **every unretired part** has a result: a workspace change linked to it (`--for P-n`) that touches its editable or output items when it names any, and every expected output exists and changed. Every prompt-named done-check, and every declared one, exited 0 **after the last workspace change**. When the prompt named no done-check, a **whole-suite run** also passed after the last change: a recognized runner with no narrowing argument (`pytest`, `python -m unittest discover`, `npm test`, `cargo test`, `go test ./...`, `make test`). The whole-suite run is **necessary, never sufficient**: a partial edit plus a green legacy suite leaves a part without its result, so the task stays open. No prohibited path changed. Every open next action is done, or dropped with a reason (`superseded`, `not-needed`), except one serving an unmet prompt obligation. `--unverifiable <class>` replaces the whole-suite run only with a recorded failed attempt of that run.<br>• **`change`, already correct:** `--kind no-change-needed --for P-n…`, accepted only when every named part's done-checks, or else the whole-suite run, passed **on the workspace as it was when the task began** (no workspace change since), and no expected output is missing. "Fix the failing test" where the test already passes completes this way.<br>• **`change`, documentation only:** when every part's items are documentation (`*.md`, `*.rst`, `*.txt`, `docs/**`, docstrings by an edit confined to them), the parts' results and expected outputs are required, a prompt-named check must pass, and the whole-suite run is not required: no code changed.<br>• **`review`**, **`diagnose`**: `--kind answer`, no prohibited path changed, and for `diagnose` every report command ran on the unchanged workspace; pass or fail.<br>• **`verify`**: every report command, or else a whole-suite run, ran after the last workspace change; its exit status is the report.<br>• **`question`**, **`other`**: `--kind answer`, with no workspace change since the task began.<br>Genuine completion is accepted at any utilization (W10, W11). |
 | **Quota pause** | A `suspend` or `early-pause` recorded by the hooks this turn |
 | **Blocked** | `qm task yield --reason blocked --evidence <step> --blocks <deliverable>…`, where:<br>• the step failed with a classified cause: a missing dependency, a blocked network, a denied permission (`PostToolUseFailure`, `permission_denials`), a needed credential, or an unavailable external service;<br>• every open next action depends on that step, by links recorded before it failed (`qm step end --next … --after <step>`);<br>• every unmet deliverable is listed in `--blocks`;<br>• for each listed deliverable, its done-check, or the whole-suite run, ran after the last change and failed with that same cause.<br>Independent work left over means the task stays open. |
 | **A specific question** | `qm task yield --reason operator-input --decision "<decision>"` with either `--options "<A>\|<B>"` (two or more) or `--missing "<input>"`, and the last assistant message asks it. Questions about whether to continue, proceed or wait for quota are rejected. While independent next actions remain, the question is saved as Q-n and the agent continues them; Q-n is asked when nothing else can proceed. |
@@ -1134,13 +1227,15 @@ The agent cannot change the class, and cannot remove a deliverable. A classifier
 
 **These fail the test** and are nudged, whatever the band (UT-PROGRESS, E2E-PREMATURE-C/X):
 - a status message; a checkpoint alone (`qm checkpoint` or `qm step end` without a new observable result); a generic question;
-- an untouched coding task marked `--kind answer`: the class is `change`;
+- an untouched coding task marked `--kind answer`: the kind is `change`, and `no-change-needed` needs its checks to have passed on the unchanged workspace;
 - an unrelated green test after a partial edit: the done-check did not pass after the last change, or the run was narrowed;
+- a green legacy suite after a partial edit of a multi-part task: a part has no result, so the whole-suite run alone is not completion;
+- any ending after a change to a prohibited path;
 - a `blocked` yield while independent work remains, with an unmet deliverable it does not list, or whose deliverables' checks did not fail with its cause;
 - a done-check the agent declared, such as an unrelated test, standing in for the prompt's check or the whole-suite run;
 - the agent's own pause in a turn whose prompt was an ordinary task.
 
-Investigation without a result (reading files, listing, searching) is useful within a turn, but it is not an ending. These remain accepted: a read-only answer to a `question` or `other` prompt; a genuine request for missing input; and completion at any utilization.
+Investigation without a result (reading files, listing, searching) is useful within a turn, but it is not an ending. These remain accepted: a read-only review ("Review `src/parser.py` without editing it"); a diagnosis with its failing evidence ("Why does `make test` fail?"); a report of failures ("Run `pytest` and report failures"); a read-only answer to a `question` or `other` prompt; already-correct code (`no-change-needed`); documentation-only work; a genuine request for missing input; and completion at any utilization.
 
 **The `Stop` rule.**
 1. **An accepted ending:** the turn ends. Interrupts end it as well: Codex `Interrupt`; Claude does not fire `Stop` then (C5).
@@ -1154,9 +1249,9 @@ Investigation without a result (reading files, listing, searching) is useful wit
    - a child result whose digest was not seen before.
    
    Repeating an identical check on an unchanged workspace renews nothing, so a loop of "run the same test, stop" ends after three nudges. After the third nudge without a new result, the turn may end. It is recorded as `stopped_without_progress` and shown first in status. No wake is armed, because this is not a quota pause. Claude's own cap is 8 consecutive continuations, reset by each tool call (C7).
-4. **The nudge's continuation.** On Claude, `decision: block` continues without a new prompt (C5). On Codex it creates a continuation prompt that "acts as a new user prompt" (X11). The prefix with the nonce recorded at that `Stop`, accepted once, lets `UserPromptSubmit` classify it as ours (§10.3, F-X6a).
-   - **Codex nudges whether or not F-X6a passes**, outside a dispatched continuation. Where the continuation cannot be classified, it is treated as yours, except that a prompt starting with our `[qm-nudge` prefix is never logged as an instruction of yours. Outside a dispatch no wake exists during active work, so such a prompt supersedes nothing.
-   - **Inside a dispatched continuation**, a `[qm-nudge` prompt is ours, never a takeover (§9.5). Until F-X6a passes, Codex dispatch turns are not nudged at all: a restored but idle continuation holds at its stage timeout instead.
+4. **The nudge's continuation.** On Claude, `decision: block` continues without a new prompt (C5). On Codex it creates a continuation prompt that "acts as a new user prompt" (X11). **Only the recorded one-use nonce makes it ours:** `Stop` records a fresh random nonce with the nudge; `UserPromptSubmit` treats a prompt as our nudge only when its whole prefix is `[qm-nudge T <nonce>]` with that exact, unused nonce, for this session, and marks the nonce used (§10.3, F-X6a). A `[qm-nudge` prefix without the recorded nonce, with a used one, or with another session's, is **yours**, with all that implies: it supersedes, it is logged as your instruction, and it revises obligations (§7.7). Revision 4 treated any prompt with the prefix as ours.
+   - **Codex nudges whether or not F-X6a passes**, outside a dispatched continuation. Where the continuation cannot be classified (it does not carry the nonce at all), it is treated as yours.
+   - **Inside a dispatched continuation**, a prompt with the recorded nonce is ours, never a takeover (§9.5). Until F-X6a passes, Codex dispatch turns are not nudged at all: a restored but idle continuation holds at its stage timeout instead.
 5. **If rule 4 or 1 applies** (an early pause or suspension), the hooks pause at this `Stop` themselves, and the turn ends.
 
 **Pausing without an extra model turn.** At suspension, or a proven early pause, the hook that observes it performs the pause from the ledger. It saves the last agent checkpoint plus what the hooks recorded since: tool events, files changed, children, later instructions. It arms the wake when recovery is qualified and spawns the owner.
@@ -1194,13 +1289,15 @@ R holds the call's `tool_use_id`, the agent type, background or foreground, a pe
   - When L2's `PostToolUse` names A2, A2 is bound to L2. A1 stays a candidate of L1 until L1's own `PostToolUse` names it; a foreground child's result arrives with its `agentId` at completion (C18).
   - If a candidate stops before it is bound, the candidates that remain keep the largest cost and the combined scope until they are bound.
 - **An unrelated worker of the same type.** While L1 is launching, a teammate's `SubagentStart` (type `general-purpose`, id U) arrives. U is a candidate of {L1}, and carries L1's scope while it is. When L1's result names A1, U becomes an untracked worker: still reserved, but blocking nothing, whether it is still running at a pause or not. It is never bound to L1, never finishes L1's reservation, and never delivers L1's result.
-- **Ambiguous children never change or complete the parent's task.** A candidate's or an untracked child's result is saved as an *unattributed* child result. It is never an observable result for §7.7, never support for a completion or a yield, never a next action, and never logged as an instruction of yours. Its stop releases only its own untracked reservation. On Codex, where a child's tool calls look like the parent's (X10), a `qm task complete` or `yield` request made while any child of the task is running or unresolved is deferred: the parent's `Stop` evaluates it after every child is reconciled (K27).
+- **Ambiguous children never change or complete the parent's task.** A candidate's or an untracked child's result is saved as an *unattributed* child result. It is never an observable result for §7.7, never support for a completion or a yield, never a next action, and never logged as an instruction of yours. Its stop releases only its own untracked reservation. **On Codex, an indistinguishable request never acquires parent authority.** A child's tool calls look like the parent's (X10), so while **any** child of the task is running, launching or unresolved, every Codex request that would change the task's obligations, complete or yield it, add a deliverable, or clear an uncertain effect (`effect verify`, `effect resolve`) is **rejected**, not deferred, and journalled as `unattributable`. Deferring it to the parent's `Stop` would not show who made it. Once every child is proven ended (closed, waited, or reconciled with evidence, §7.8), only the parent can still run tools, so a request made **after** that point is the parent's: the agent re-issues it then, and the nudge says so. Revision 4 deferred such a request and then applied it.
 - **Collecting in the drain band.** Entering drain stops launches, not running children. They continue while no crossing is proven, up to `children.collect_s` (600 s). They are parked at that bound, at suspension, or on a proven crossing.
 - **A late start.** A launch whose `SubagentStart` arrives only after the task paused was counted all along, because its reservation stayed `launching`. On Claude the child is parked at once. On Codex the paused parent has no turn left to call `close_agent`, so on the daemon the controller interrupts the child thread's turn, and under `exec` the child ended with the process; otherwise it stays `unresolved` until you reconcile it from your terminal (`qm child reconcile`). Its spend moves to consumed when it stops with evidence.
-- **Background processes** (both providers). A shell call can start processes that outlive the call, the child that made it, or the parent's process. The hooks bracket each shell tool call with a scan of the processes whose cwd lies in the worktree, and record those that appeared during the call: pid, start time and name, never the command line. Such a process spends no model quota, so:
+- **Background processes** (both providers). A shell call can start processes that outlive the call, the child that made it, or the parent's process. The hooks bracket each shell tool call with a scan of the process tree and record the processes that appeared during the call and descend from it: pid, start time and name, never the command line. Such a process spends no model quota, so:
   - it keeps its child from being quiescent only when Claude lists it in `background_tasks`, because Claude may then resume the child; otherwise the child reconciles normally, and the process is tracked on its own;
   - it **never blocks active work**, yours or the agent's;
-  - it holds only a **detached** dispatch, as `held(background-process)` with pid and name, because it may still be writing in a worktree whose writer has gone. The hold ends when it exits, or when you run `qm proc release <pid>` from your terminal after checking it (§9.4).
+  - it holds **every dispatch, attached and detached alike**, as `held(background-process)` with pid and name, because it may still be writing into the worktree; the overlap rule is the same for both recovery paths. The live session's own active work is not held: the agent continues independent work, and a write it makes is checked against the process only through the checkpoint's fingerprint at the next pause. The hold ends when it exits, or when you run `qm proc release <pid>` from your terminal after checking it (§9.4). Revision 4 held only detached dispatch.
+  - **Its cwd does not decide.** The scan records every process descended from the tool call's shell that outlives it, wherever its working directory is: a child's background job started in `/tmp` or `$HOME` can still write into the worktree by path. A process that is not a descendant of one of our tool calls is not ours, and holds nothing unless it runs in the worktree (§9.4).
+  - **A process appearing during the scan** is not classified from one pass: the scan repeats until two consecutive passes agree, and a process still new in the second pass is recorded `unclassified`, which holds dispatch as above until it exits or you release it.
   
   Processes you started yourself, outside our tool calls, are never recorded, so your editor or development server holds nothing.
 - **Parking.**
@@ -1290,8 +1387,11 @@ A denied launch is released through `PostToolBatch`. A resumed child re-opens it
   A continuation is told exactly which steps are complete, so it does not repeat them.
 - **Unfinished tool calls.** A `PreToolUse` with no matching `PostToolUse` or `PostToolUseFailure` (same `tool_use_id`) is recorded as in flight, with the tool name, a redacted 200-character summary and the start time. Another hook may have denied the call, so the record says "outcome unknown". The restore context says: verify the outcome of this call before repeating it.
 - **External effects.** A step declares them with `qm step start --effect "<description>"`. Shell commands matching a conservative list are also tagged `effect_possible`: network writes (`curl` or `wget` with POST, PUT or DELETE), publishing, pushing, `ssh` and `scp`, deploy tools. A tagged step that did not end is `effect_uncertain`. The restore context forbids repeating it before it is verified, and `PreToolUse` denies the same command again until `qm effect verify <id> --outcome done|not-done` records the check, from the agent as bookkeeping or from your terminal.
+- **Equivalent retries are guarded, whatever the tool or spelling.** An uncertain effect is keyed by its **effect signature**: the effect class (push, publish, deploy, network write, remote shell, migration) and its target (remote and ref, URL host and path, host, package and version), parsed from the shell words after expanding known aliases and stripping environment assignments, wrappers (`env`, `sudo`, `timeout`, `sh -c`, `bash -lc`) and option order. MCP tools and other tools that can cause the same effect are mapped to the same classes. `PreToolUse` denies **any** call whose signature matches an unresolved effect, by whichever tool or spelling, until it is reconciled. A call whose signature cannot be parsed while an effect of a matching class is unresolved is denied too, with the reason.
+- **Reconciliation needs verifiable evidence, not the agent's word.** `qm effect verify <id> --outcome not-done` is accepted only with an **observation step**: a read-only command or tool call, run in this task after the uncertain call, whose recorded output shows the effect absent (for a push, `git ls-remote` not showing the commit; for a publish, the registry not listing the version; for a request, a read of the resource). A lost acknowledgement followed by the agent declaring the operation "not done" is not enough to repeat it: without such evidence the effect stays uncertain, and the step that would repeat it is denied. `--outcome done` likewise needs an observation showing the effect present. Where no read-only observation exists, only you can resolve it (`qm effect resolve <id>` from your terminal).
+- **A re-request needs fresh approval when it differs.** A denied or uncertain action re-issued with different arguments, target or tool, or one whose recorded summary was redacted so that it cannot be compared word for word, is a **new** request: it needs its own approval (§10.5), and never inherits the original one.
 - **Staged work** is recorded and never touched. The restore context lists what is staged, and tells the agent not to unstage, reset, stash or commit it unless the task itself requires it.
-- **Carry-forward.** Unfinished calls, uncertain effects, unresolved children, background processes, blocked inputs and pending approvals stay in every later checkpoint until evidence resolves them. Examples of such evidence: the call's outcome checked, the effect verified, the child reconciled, the process exited, the input resubmitted or dropped, the approval answered.
+- **Carry-forward, losslessly.** Unfinished calls, uncertain effects, unresolved children, background processes, blocked inputs, pending approvals and your later instructions stay in every later checkpoint until evidence resolves them. They are carried as **references that truncation never removes**: each has an id, a digest and its full record in the task's private store (the instruction log for your instructions, the effect ledger for effects), and the checkpoint holds the reference even when it truncates other fields. A large file is recorded by size and digest, never cut silently. A workspace snapshot from an **incomplete scan** is marked incomplete, and an effect, instruction or change that the incomplete part could hide stays unresolved: an incomplete scan never clears anything. Examples of such evidence: the call's outcome checked, the effect verified, the child reconciled, the process exited, the input resubmitted or dropped, the approval answered.
 - **The same reconciliation precedes every resume:** a dispatch, `qm resume --dispatch`, and your own `claude --resume` or `codex resume` of a checkpointed task (§10.9). On a manual continuation, `UserPromptSubmit` injects the same restore context, and `PreToolUse` applies the same denials, so a manual resume never repeats an uncertain effect blindly (UT-CKPT).
 
 ### 8.4 Saving and compaction
@@ -1310,7 +1410,7 @@ A denied launch is released through `PostToolBatch`. A resumed child re-opens it
   2. `rename` it into place and `fsync` the directory.
   3. Replace `head.json` (`{rev, sha256}`) the same way.
   
-  At most 1 MiB per checkpoint, with fields truncated and flagged. The last 20 revisions are kept. A crash leaves the previous revision intact (IT-CKPT-CRASH). Temporary files of dead writers are swept by reconcile (§11.10).
+  At most 1 MiB per checkpoint, with fields truncated and flagged; the references of §8.3 are never truncated, and a checkpoint whose references alone would exceed the limit is saved with them and the rest moved to the store, never the other way round. The last 20 revisions are kept. A crash leaves the previous revision intact (IT-CKPT-CRASH). Temporary files of dead writers are swept by reconcile (§11.10).
 - **Uncommitted work** stays as it is. The runtime never commits, stashes, resets or checks out. Diff copies are optional (`checkpoint.store_diff`, off by default).
 
 ### 8.5 A limit enforced before the next observation
@@ -1332,13 +1432,14 @@ The rule is the same for every owner: helper, session tick, or a provider-native
 
 | Blocker | Cleared only by | Never cleared by |
 |---|---|---|
-| `threshold` on window *w* | A reading qualified for clearing (§6.2): dated, fresh, live, sampled after the blocker, **of the same meter**, in the recorded window instance or a later one, or of a meter linked by a qualified mapping, under which the smallest pending step passes §7.4 rules 2, 3, 5 or 5b | An elapsed reset; a missing or dropped window; a cached, throttled or empty probe; a status-line value; a new `prompt_id` or response duration; a passing reading of another meter or account; a Codex read without reset evidence (§6.3) |
+| `threshold` on window *w* | A reading qualified for clearing (§6.2): dated, fresh, live, sampled after the blocker, **of the same meter**, in the recorded window instance or a later one, or of a meter linked by a qualified mapping, under which the smallest pending step passes §7.4 rules 2, 3, 5 or 5b | An elapsed reset; a missing or dropped window; a cached, throttled or empty probe; a status-line value; a new `prompt_id` or response duration; a passing reading of another meter or account; a Codex value its own window's reset did not date, including a weekly value in a read dated only by a five-hour rollover (§6.3); a Claude row of a mixed-age report that is itself last-known |
 | `threshold` you created by shifting it (`shift_to suspend-now`, a shifted-policy run) | Your raised threshold, from your terminal, plus any reading of the same meter received after your increase (undated ones placed with σ) that passes it. Nothing about the provider changed, so no reset evidence is needed: this is the **shifted-policy recovery** of U-4. | A reading from before your increase |
 | `threshold` recorded from the status line | A fresh probe row of the mapped kind (`session` for `five_hour`, `weekly_all` for `seven_day`), under a mapping qualified for this account and CLI version (§6.2), that passes §7.4. Without a qualified mapping, or while the probe has never reported that kind on this account, there is no automatic path: `waiting(no-dated-source)`, rechecked on the schedule, with the manual action shown. | A passing row of any other kind; the status line itself |
-| `threshold` recorded as `suspend(last-known)` (W16) | As `threshold`, sampled after the stale reading's own sample | The failed refresh that left it stale; a cached or throttled probe |
+| `threshold` recorded as `suspend(last-known)` from a live undated value | As `threshold`, sampled after that value's own sample | The failed refresh; a cached or throttled probe |
+| `threshold` within its own window instance, where the interface cannot date that window (Codex weekly or five-hour before its rollover, §6.3) | The window's own newer instance, automatically; within the instance, **your** `qm resume` after the manual check status prints | A rollover of another window; an undated read |
 | `threshold` on a spend window (`spend_limit`) | Nothing automatic: no dated source reports it while waiting (§6.4). Manual only. | — |
 | `projection` (early pause) | As `threshold`, with C, O and the step re-evaluated (§7.6) | Time alone |
-| `exhausted` (Codex) | One read on that transport, dated by reset evidence on any of its windows (§6.3) and sampled after the block, with `ordinaryUsageAllowed: true`, `rateLimitReachedType: null` and `spendControlReached` not true, in which every governing window passes §7.4. An account whose reads have only ever returned `null` (F-X1), or one whose read after the governing windows' reset still shows `null` with every window passing, never offers `true`: that blocker is marked manual-only at once rather than after the 8-day wait. | `ordinaryUsageAllowed: null` (unavailable); percentages or reset times alone (X1); a failed recheck (W17) |
+| `exhausted` (Codex) | One read on that transport, sampled after the block, in which **each governing window is dated by its own reset evidence** (§6.3) and passes §7.4, `rateLimitReachedType` is null on the bucket that blocked, `spendControlReached` is not true, and `ordinaryUsageAllowed` is `true` — required **only for an incident whose block was reported through `ordinaryUsageAllowed: false`**. For such an incident, a read after every governing window's reset that still shows `null` with every window passing makes **that incident's** blocker manual-only at once, with the action "check Codex's `/status`; when it lets you work, run `qm resume`". The scope is the one incident: other blockers, later incidents and the account's other wakes are unaffected. | `ordinaryUsageAllowed: null` for an incident that needs it; percentages or reset times alone (X1); a five-hour rollover for a weekly window; a failed recheck (W17) |
 | `exhausted` (Claude) | A fresh probe whose row for the blocking meter, and every other governing row, passes §7.4. When the error text names no limit, every governing meter blocks: it clears only with a fresh probe in which every governing row passes and at least one meter has reset since the block; a renewed limit within the hour counts toward the three-per-hour cap, then `held(repeated-failure)`. | A five-hour reset while the weekly row is missing, cached or still blocking; a failed or cached probe |
 | `suspected` (a failed attempt, or an unconfirmed `StopFailure` `rate_limit`, §6.5) | The turn's end shown by `Stop`, `StopFailure`, `turn/completed`, a non-`active` thread status, or the process's exit. After that, the first read confirms the block (it becomes `exhausted`) or clears it: on Claude a fresh probe; on Codex any read, dated or not, showing `rateLimitReachedType: null`, `ordinaryUsageAllowed` not false and every governing window below *T*, because only an `exhausted` blocker needs reset evidence. Further activity of the same turn clears it at once. A turn that ended this way continues through the wake, at most three times per task per hour; then `held(repeated-failure)`. | Silence of any length |
 | `auth` | A successful authenticated read; the quota blockers are then evaluated on their own | Anything else. Auth never counts as quota evidence. |
@@ -1351,14 +1452,20 @@ The rule is the same for every owner: helper, session tick, or a provider-native
 
 - **Governing windows that never blocked** need no fresh evidence (R5p-08 asks it for previously blocking windows). At wake they are evaluated as at admission: their latest values must pass, undated ones placed with σ, so a status-line-only window or a spend window that never blocked holds nothing. The continuation then takes bounded steps, and launches wait for a reading that is not stale.
 - **The required tests (UT-BLOCKER, UT-MAPPING, UT-STALE, UT-CODEX-FRESH):**
-  - Codex `ordinaryUsageAllowed` going from `false` to `null` keeps the wake waiting ("unavailable"); `true` clears that blocker when the windows also pass and the read carries reset evidence on any window; an account that never offers `true` is manual-only once that shows.
+  - Codex `ordinaryUsageAllowed` going from `false` to `null` keeps that incident's wake waiting ("unavailable"); `true` clears it when each governing window is dated by its own reset and passes; `null` after every reset makes only that incident manual. An incident reported by `usageLimitExceeded` with `ordinaryUsageAllowed` never `false` does not need `true`.
+  - A five-hour rollover in a read whose weekly value fell does not clear a weekly blocker; the weekly window's own newer instance does. Within the weekly instance, the wake shows the manual check.
+  - A reset forecast that moves earlier, then passes, then shows a later instance: dated at the new forecast; the earlier move alone dated nothing. The first successful read seven minutes after a reset clears a passing blocker, with freshness measured from the reset.
+  - A Claude `/usage` report whose `session` row is fresh and whose `weekly_all` row is last-known: the five-hour blocker clears, the weekly one waits.
+  - Your university account: a Claude blocker clears through `/usage` qualified on its own (F-C2), without the status line; a weekly blocker with only a five-hour row available stays `waiting(no-dated-source)`.
+  - A matching `normalModelSlug`, or an account-wide `usageLimitExceeded` with no bucket's `rateLimitReachedType` set, never makes a bucket govern.
   - A Codex `serverOverloaded` turn end, or an unconfirmed failed request, clears on an undated read with no block set; it does not wait for a reset.
   - A five-hour blocker cleared at its reset, with a status-line-only weekly window at 50 % that never blocked, dispatches.
   - A shifted-policy blocker clears on your raised threshold and a later reading, with no reset.
   - A Codex read on the daemon whose values fell but whose `resetsAt` did not advance clears nothing; the measured F-X1b delay never dates it.
   - A Claude five-hour reset while the weekly reading is missing keeps waiting: the five-hour blocker clears, the weekly one does not.
   - **Your counterexample:** a status-line `seven_day` blocker at 95 %, with a probe that has only ever returned a `session` row, now 20 %, stays held (`waiting(no-dated-source)`). A mapped `weekly_all` row that is fresh and passing clears it; without a qualified mapping, nothing does.
-  - A stale 95 % reading with a failed refresh suspends as `last-known`, never as `exhausted`; a later fresh reading of the same meter clears it (W16). A confirmed block stays through any failed recheck (W17).
+  - An active task's first sight of a stale 95 % with a failed refresh continues one bounded useful step while rechecking (rule 1b, W16), never `exhausted`; a task already paused on a confirmed block stays through any failed recheck (W17).
+  - A suspension at your shifted 30 % with a reading of 35 % and a throttled Claude probe records a `threshold` blocker and at most a `suspected` one, never `exhausted` (W19).
   - Account identifiers compare like for like: `accountId` with `accountId` only, and two missing identifiers never match.
   - A throttled probe waits until the throttle time.
   - A suspected block stays until the turn's end is shown, whatever the silence.
@@ -1540,10 +1647,18 @@ The **residual window** is between the last scan and the next hook: an unhooked 
 - **Where another writer can enter undetected as part of the configuration**, only the mode whose ownership can still be enforced is qualified, and status names it. For example: a Codex TUI started with `--no-daemon` is its own writer, so nothing can be delivered into it while it is open, and only detached recovery after its exit remains. Where hooks are disabled in your user settings, nothing is qualified. The named configurations of §5.3 list each case.
 - An unhooked process you start yourself on the session during a long model response remains the residual window above. The scans find it at the next hook, and status states the window as a precondition of each named configuration (K-7).
 
+**The writer check is bound to the owner, and repeated at admission** (toolkit `qmwriter.py`, UT-SCAN):
+- **Bound to the actual owner.** A quiescence or ownership decision names what it relied on: for the daemon, its instance (pid and process start time) and the thread it does or does not list; for a CLI, its instance and the session. The check is repeated **at admission**, with the same instance expected: a restarted or different daemon, a second daemon, or a new candidate writer makes the decision `ambiguous`, and the dispatch holds.
+- **A writer in another directory counts.** A Codex or Claude process that can resume the session by id may run anywhere, so a CLI process outside the project is a candidate writer, not an outsider: its presence makes quiescence `ambiguous` unless it is proven to hold another session (its own lease entry) or you release it (`qm proc release`). Revision 4's writer check looked only inside the project.
+- **Incomplete visibility is ambiguous, never idle.** `/proc` mounted with `hidepid`, a candidate whose command line or working directory cannot be read, a malformed `claude agents --json` listing (not a list of session objects with ids) or a malformed `thread/loaded/list` page make the decision `ambiguous`. Absence is concluded only from a complete, well-formed view.
+- **Standalone Codex qualifies without a daemon.** NC-X-exec needs no daemon configuration: with no daemon process and `daemon version` not answering, the writer state rests on the process and lease checks alone (§5.3). A daemon that exists but is unrelated to the thread still makes the state depend on its complete scan.
+
 ### 9.5 Delivery and turn ownership (R5p-08)
 
-**The delivery receipt and the ownership of the active turn are separate records.**
-- The **receipt** proves that this checkpoint's continuation was delivered: stages 1 to 5 below. It ends the wake (`delivered`).
+**The delivery receipt, the start of the next action, the verified productive result, and the ownership of the active turn are separate records.**
+- The **receipt** (stage 4) proves that this checkpoint's restore ran in the admitted turn.
+- **The next action started** (stage 5) proves that the continuation began the checkpoint's recorded next action. It ends the wake (`delivered`).
+- **A verified productive result** is the next observable result of §7.7 after stage 5: a workspace change linked to an open obligation, or a check run after it. It is recorded on the turn as `productive_after_dispatch`, and is what L-4 and L-8 count as a continuation that did useful work; `delivered` alone never claims it.
 - **Turn ownership** is the lease's `turn` record: which writer runs the active turn, with which provenance, until that turn ends.
 
 Neither implies the other. The wake can be `delivered` while the automatic turn still runs, and your controls apply to that turn through its end (§10.4), whatever the wake's state. A takeover after `delivered` leaves the receipt valid and records `ended_by: operator-takeover` on the turn.
@@ -1567,15 +1682,21 @@ Neither implies the other. The wake can be `delivered` while the automatic turn 
 - **Timeouts:** stage 2 within 120 s of the attempt, stage 3 within 120 s of admission, stage 4 within 600 s, stage 5 within 900 s. A timeout gives `held(<stage>)`, with what to inspect. The `Stop` rule gives a restored but idle continuation its nudges first (§7.7).
 - **No replay.** Nothing is resent once its CLI may have started. There are two exceptions only:
   - a spawn error, where no process ran;
-  - a dispatch our gate blocked, where a block record **and** evidence of no model turn exist, **including terminal evidence for that exact prior turn**, on a surface whose F-C5b or F-X5b showed what a gate-blocked prompt leaves behind. Elsewhere a gate-blocked dispatch holds `uncertain-delivery` until you resolve it.
+  - a dispatch our gate blocked, with **all** of the evidence below, on a surface **and transport** whose own qualification passed: F-C5b for Claude `-p`, F-X5b-exec for Codex `exec`, F-X5b-daemon for the daemon. Each transport is qualified independently; neither stands in for the other. Elsewhere a gate-blocked dispatch holds `uncertain-delivery` until you resolve it.
   
-  The evidence is, for `-p`: `num_turns` 0 and no assistant message in a complete stream that ends with its `result` event. For `exec` and the daemon alike, our gate's block record for D; and either no new turn in complete `thread/turns/list` scans before and after, or the new turn X with **X's terminal status** (from `turn/completed` or X's entry in a complete scan) and a complete `thread/items/list` for X with no item other than D's user message; under `exec`, the process also proven exited. A complete item list of a turn that is still running proves nothing, because its response may still be arriving (UT-REPLAY).
+  **The evidence, all of it, bound to D:**
+  - **the exact gate rejection**: our gate's own block record for dispatch D, in session or thread T, from the admitted writer instance, with the turn id (Codex) or prompt id (Claude) of the rejected prompt, and exactly one such record;
+  - **every relevant page or a complete ordered stream**: Claude, the dispatch's whole stream with `system/init` first, `result` last and no malformed line, of session T; Codex, complete `thread/turns/list` scans before and after, and a complete `thread/items/list` read **over every page**, none malformed;
+  - **explicit evidence that no model turn ran**: Claude, `num_turns` **present** and 0, and no assistant event of any kind (a tool-only one included); Codex, either no new turn at all, or exactly one new turn, the gate's own turn X, with **X's terminal status** and at least its user message on some page and **no other item on any page**; under `exec`, the process also proven exited.
+  
+  **Never enough:** a missing field (`num_turns` absent), an empty item set, a malformed record, a new turn other than the gate's (an unrelated completion), a completion that arrived for another turn before the `turn/start` reply, or a failed launch with no observed gate record. Each holds `uncertain-delivery`: the checkpoint is preserved, nothing is replayed automatically, and `qm wake inspect` lists what is missing. A complete item list of a turn that is still running proves nothing, because its response may still be arriving (UT-REPLAY). Revision 4 read only the first page, ignored tool-only assistant events and a missing `num_turns`, and accepted a launch with no gate record; the toolkit reproductions R1–R7 show each case (§3.3).
   
   A missing event on an incomplete stream proves nothing. A dropped connection, a stream cut short, or a process killed before its result never authorizes a replay. The wake holds `uncertain-delivery`, and `qm wake inspect` lists the evidence to check (E2E-DUP-X).
 - **A dispatch that was not admitted is fenced.** Every hook in a process carrying `QM_DISPATCH_ID`, and every hook of D's daemon turn, checks that D is admitted. A gate that failed open lets D's prompt through, but D's first tool hook then denies it, with `continue: false` on Claude. That turn's stream then shows a model response, so no replay follows.
-- **The dispatch text is conditional, like the tick text** (D45): "[qm-dispatch D] quota-management continuation. If no quota-management context naming dispatch D is attached to this very message, the plugin is not active here: earlier contexts in this conversation do not count; change nothing and end your turn. Otherwise follow that context." The restore context arrives only with our gate's admission, and names D. So if the launcher disappears after the helper's preflight, and the gate and every tool hook fail together, the model changes nothing, at the cost of one small turn, even in a resumed session whose history holds older contexts. Stage 2 is then missing, and the wake holds `uncertain-delivery` (UT-LAUNCHER).
+- **The dispatch text is conditional, like the tick text** (D45): "[qm-dispatch D] quota-management continuation. If no quota-management context naming dispatch D is attached to this very message, the plugin is not active here: earlier contexts in this conversation do not count; change nothing and end your turn. Otherwise follow that context." The restore context arrives only with our gate's admission, and names D. **The wording lowers the chance of an effect; it guarantees nothing.** If the launcher disappears after the helper's preflight, and the gate and every tool hook fail together, nothing of ours observes that turn. Stage 2 is then missing, and the wake holds `uncertain-delivery` **as if the turn may have acted**: before anything else continues, reconciliation compares the workspace fingerprint, the session's history and the item lists with the checkpoint, records any difference as an uncertain effect (§8.3), and leaves the decision to you (`qm wake resolve`). Nothing is replayed automatically (UT-LAUNCHER). Revision 4 relied on the wording to claim "the model changes nothing".
 - **Nudges inside a dispatch.** In a dispatch turn, a prompt starting with `[qm-nudge` is ours, never a takeover. Until F-X6a passes, Codex dispatch turns are not nudged at all: a restored but idle continuation holds at its stage timeout instead (§7.7).
 - **A model mismatch at stage 2:** the dispatch prompt is blocked (Codex), or the run is fenced at its first hook (Claude). No step runs, and the wake holds `posture(model)`.
+- **The returned turn id decides, never the first turn seen.** On the daemon, another client's turn can start and complete on the same thread before our `turn/start` reply arrives. Completions are kept per turn id, and only the id the reply returned is followed; a completion seen for any other turn is recorded and ignored (toolkit reproduction R7, UT-DAEMON-ORDER).
 - **Correlation keys** are journalled per stage: D, the session or thread id, the returned and observed turn ids, the prompt id and the writer instance. A copied marker fails rule 1 of §9.4: a wrong session, process or turn; D already admitted; or a stale generation.
 
 ### 9.6 Dispatch posture (R5p-08, R5p-09)
@@ -1589,10 +1710,10 @@ At wake, the owner, or the gate for attached delivery, checks in this order; the
 | 2 | **Task**: unfinished, owned by the agent, not paused, taken over, stopped or superseded; generation matches | Store | Store | `invalidated` |
 | 3 | **Deadline** not passed | Store | Store | `invalidated(expired)` |
 | 4 | **Blockers** cleared (§9.1) | §9.1 | §9.1 | `waiting` |
-| 5 | **Account and workspace identity**, like for like: each identifier is compared only with the same identifier recorded; one that its source always supplies fails when it is missing on one side; an optional one, such as `accountId`, is compared only when both sides have it; and at least one must be present on both | `account/read`: type, and the `email`, `workspaceName` and `userId` references (X7); the rate-limit read's `accountId` with the recorded `accountId` only | `configDirectory` and `authMethod`, **and no re-login since the record**: `loginExpiresAt` unchanged (C4), and no `auth_success` or `auth_storage_failure` (C5) since. A directory and a sign-in method survive a switch of accounts, so without the telemetry identifier (`user.account_uuid`, C16, §6.4) identity is *partial* on Claude, and status says so. | `held(posture:account)`; a re-login holds `posture:account(relogin)` until `qm posture accept` from your terminal |
+| 5 | **Account and workspace identity**, like for like: each identifier is compared only with the same identifier recorded; one that its source always supplies fails when it is missing on one side; an optional one, such as `accountId`, is compared only when both sides have it; and at least one must be present on both | `account/read`: type, and the `email`, `workspaceName` and `userId` references (X7); the rate-limit read's `accountId` with the recorded `accountId` only. **The sign-in type alone binds nothing:** a `chatgpt` answer with none of the three identifying fields leaves the account unbound, and both the qualification import and the dispatch hold (`posture:account(unbound)`) | `configDirectory` and `authMethod`, **and no re-login since the record**: `loginExpiresAt` unchanged (C4), and no `auth_success` or `auth_storage_failure` (C5) since. A directory and a sign-in method survive a switch of accounts, so without the telemetry identifier (`user.account_uuid`, C16, §6.4) identity is *partial* on Claude, and status says so. **Partial binding is carried, not hidden:** every imported qualification records `account_binding: partial`, and a mode that depends on the account's allowance (automatic recovery after a limit) is marked partial in its named configuration until the telemetry identifier, or an identifying field `claude auth status` provides, binds it exactly. | `held(posture:account)`; a re-login holds `posture:account(relogin)` until `qm posture accept` from your terminal |
 | 6 | **Billing configuration preserved**: no usage credits, no API key and no reset credit relied on, and nothing changed in how you are billed. **This is not a guarantee that only included allowance is spent.** If your account permits overage, the provider may bill beyond the plan once a window is exhausted; R5p never enables or relies on it, cannot prevent it, and status says so. Suspending at `suspend_at` before the provider limit is the only protection it adds. | Account type `chatgpt`; no API-key variable in the dispatch environment that the session did not have; no `credits`-based continuation | `authMethod` `claude.ai`; `apiKeySource` `none` in the dispatch's `system/init` (C14), else the session's recorded value; `extra_usage` recorded as shown, never relied on | `held(posture:billing)` |
 | 7 | **Model**: never passed or switched | Hook `model` at stage 2 | `SessionStart`, `PostModelSwitch`, `system/init` | `held(posture:model)` |
-| 8 | **Permissions: the resumed process's effective restrictions**, not only the name of its mode. The same mode name survives changes of `--tools`, `--settings`, added directories or tool rules, so each of these is compared (D46). | The recorded sandbox mode, approval policy and writable roots, passed explicitly to `exec` (`-s`, `-c approval_policy=…`, `-c sandbox_workspace_write.writable_roots=…`, X9); verified at stage 2 by the hook's `permission_mode` and, where an app-server is reachable, `config/read`. `--dangerously-bypass-*` and `--full-auto` are never used. | `SessionStart` recorded, from the CLI process's own arguments, every flag that changes permissions (C19), with its value, unless that value is shaped like a credential (inline `--settings` or `--mcp-config` JSON can be): such a session holds for manual continuation, and the value is never stored. It also recorded keyed digests of the `permissions` subtrees of the settings files in effect, including a `--settings` file, after a credential scan. A dispatch passes the same flags; the gate recomputes the digests, and any change holds. At stage 2 the dispatch's own `system/init` must show the recorded `permissionMode`, `tools` and `cwd` (C14), and the hook the recorded `permission_mode`. The attached tick runs in the same process, so its gate re-reads the settings files. A headless dispatch also needs K-8, or a posture that does not prompt for the next actions. Anything it cannot verify holds. | `held(posture:permissions)`, with "continue manually" |
+| 8 | **Permissions: the resumed process's effective restrictions**, not only the name of its mode. The same mode name survives changes of `--tools`, `--settings`, added directories or tool rules, so each of these is compared (D46). **Files are compared by keyed content digest, not by path:** a settings file, an MCP configuration (`--mcp-config`, `.mcp.json`, Codex `mcp_servers`) or a hooks file changed in place at the same path is a changed restriction. | The recorded sandbox mode, approval policy and writable roots, passed explicitly to `exec` (`-s`, `-c approval_policy=…`, `-c sandbox_workspace_write.writable_roots=…`, X9); verified at stage 2 by the hook's `permission_mode` and, where an app-server is reachable, `config/read`. `--dangerously-bypass-*` and `--full-auto` are never used. | `SessionStart` recorded, from the CLI process's own arguments, every flag that changes permissions (C19), with its value, unless that value is shaped like a credential (inline `--settings` or `--mcp-config` JSON can be): such a session holds for manual continuation, and the value is never stored. It also recorded keyed digests of the `permissions` subtrees of the settings files in effect, including a `--settings` file, after a credential scan. A dispatch passes the same flags; the gate recomputes the digests, and any change holds. At stage 2 the dispatch's own `system/init` must show the recorded `permissionMode`, `tools` and `cwd` (C14), and the hook the recorded `permission_mode`. The attached tick runs in the same process, so its gate re-reads the settings files. A headless dispatch also needs K-8, or a posture that does not prompt for the next actions. Anything it cannot verify holds. | `held(posture:permissions)`, with "continue manually" |
 | 9 | **Sandbox** | Recorded `sandbox_mode` and writable roots; `config/read` through the app-server where reachable | The session's recorded sandbox settings, as `/status` reports them where the dispatch's `system/init` carries them; otherwise *unverified*, shown | `held(posture:sandbox)`; unverified is shown as partial |
 | 10 | **Worktree**: same path, common directory and branch, no Git operation in progress. A changed `HEAD` or changed files are reconciled in the continuation, not here. | Snapshot | Snapshot | `held(worktree-changed)` |
 | 11 | **Selection**: no prompt of yours reached another session of this worktree since the pause. Never selected by recency (R1a). | Lease journal | Lease journal | `superseded(selection-changed)` |
@@ -1634,7 +1755,7 @@ At wake, the owner, or the gate for attached delivery, checks in this order; the
 | Mechanism | What R5p does | What can be enforced |
 |---|---|---|
 | **Claude usage-limit wait** (C10) | **Native off in enabled projects** (D32, U-3). Install writes `"autoContinueAtUsageLimit": false` into the local settings file Claude Code reads for the project: `.claude/settings.local.json` at the repository root, and for a linked worktree at the main checkout's root (C20). So it applies to the whole repository, and `qm doctor` lists the worktrees it reaches. A project or local file that sets the key turns the wait off, unless user settings, `--settings` or managed settings set it (C10). So R5p's wake is the only *automatic* owner there. `qm doctor` reads those three sources for this one key, and reports when one of them sets it, which makes ours ineffective. Our value is reverted on disable. | Full, while no user, flag or managed value sets the key |
-| **A wait you picked yourself** (C10), with the setting off | With automatic continue off, Claude Code still opens its usage-limit menu once per reset window when you hit a limit at your own terminal, and **Wait here, then continue automatically** starts a wait that the setting does not end. R5p **honours it as your choice**: after a `StopFailure` `rate_limit` in an interactive session, that session's wake does not dispatch before `resets_at` + 600 s, unless `quota_auto_resume_disabled` arrives first. When `quota_auto_resume_fired` arrives, before or after the continuation prompt, that continuation runs as yours: never gated, blocked or fenced. The wake becomes `superseded(native)`. Only you can have armed such a wait, because the automatic one is off. | Honoured; R5p never competes with it |
+| **A wait you picked yourself** (C10), with the setting off | With automatic continue off, Claude Code still opens its usage-limit menu once per reset window when you hit a limit at your own terminal, and **Wait here, then continue automatically** starts a wait that the setting does not end. R5p **honours it as your choice**, and never guesses what you chose: the menu, your pick, and a cancellation by Esc, Ctrl+C or `/rate-limit-options` fire no hook (C10). So after a `StopFailure` `rate_limit` in an interactive session, that session's wake is `deferred(native-menu)` and **does not dispatch on any timer**. It leaves that state only on an observed event:<br>• `quota_auto_resume_fired`, before or after the continuation prompt, whenever it comes, however late: that continuation runs as yours, never gated, blocked or fenced, and the wake becomes `superseded(native)`;<br>• `quota_auto_resume_disabled`, or the session's exit (`SessionEnd`; a wait does not survive exit, C10): R5p's wake owns continuation again, and continues by its own clearance rules;<br>• your `qm resume`, or a prompt of yours.<br>Elapsed time, `resets_at` plus any margin, never transfers ownership and never reverses a cancellation. A silent cancellation therefore leaves the wake deferred, and status says: "Claude's own wait may own this continuation; if you cancelled it, run `qm resume`". Revision 4 dispatched at `resets_at` + 600 s, which could override your silent cancellation or race a delayed native fire. | Honoured; R5p never competes with it, at the cost of a manual `qm resume` after a silent cancellation |
 | Claude usage-limit wait, **when one of those sources sets it to true**, or if you decline D32 | The native wait is owner of record, and R5p's wake for that session waits. R5p gates the native continuation only when it can classify it: **before**, after or without the notification. When `quota_auto_resume_fired` precedes the prompt, within 120 s, the gate applies §9.1 and blocks it if a blocker stays, which ends the wait (C10). When the notification follows the prompt, the prompt ran as yours, and the late notification makes our next `PreToolUse` fence that turn if a fresh probe shows a blocker. This is *late classification*: one model response may already have run. Without any notification, the continuation is indistinguishable from your prompt (C6), and runs ungated. | Partial (K-11). Status says "Claude's own continuation is ungated in this configuration". |
 | Claude retry watchdog (C11) | Detected from its variables at `SessionStart`, which also sees values that a settings `env` block sets, because those override the shell. The waiting request belongs to the same turn, is released by the provider's own recheck, and is not a new continuation. R5p arms nothing for it, and applies the policy again at the next hook. A dispatch cancels the variables in its own `--settings` env, with empty values, so a limit inside an automatic continuation ends that turn and returns ownership to R5p. Where managed settings set them anyway, the dispatch's `SessionStart` sees them and records the watchdog as owner of that turn. | Not gateable (no prompt); not a duplicate |
 | **Codex goal** (X8) | A competing owner: a goal can continue the thread by itself. R5p never mutates it. `thread/goal/get` is read from the daemon that owns the thread, or, once the owner is proven gone, through a spawned app-server that loads the thread (F-X6b). **An unreadable goal state holds the wake** (`held(goal-unknown)`): R5p never dispatches without having read the state as absent, `complete` or cleared. An `active`, `paused`, `blocked`, `usageLimited` or `budgetLimited` goal also holds (`held(goal)`), with: "a native goal owns continuation of T. To use R5p instead, clear it: `codex resume <T>` in the project, type `/goal clear` before anything else, `/exit`, then run `qm wake recheck`, which reads the goal as absent and lets the wake continue." Pausing a goal is not enough, because a `paused` goal still holds; F-X6b checks that a cleared goal reads as absent. If F-X6b shows goal turns fire `UserPromptSubmit`, our gate also applies §9.1 to them. | Dispatch prevention, full. Gating goal turns: only if F-X6b shows hooks fire. |
@@ -1671,7 +1792,7 @@ The agent then takes the next step under the same policy, across further windows
 | **Helper loss** | No supervisor (spec scope). A lost helper is respawned by the next reconcile: any hook or `qm` call in the project, or the next start. Without one, the stall is unbounded. | `held(owner-lost)`, with the command that respawns it (`qm wake recheck`) |
 | Sandbox stopped | No timer runs. The next start of a new sandbox instance holds every wake, reconciled once. | `held(sandbox-stopped)` (§10.8) |
 | **Maximum wait** | 8 days, or the deadline if earlier | `held(wait-expired)` and the manual action |
-| A wait you picked in Claude's menu | After a provider limit in an interactive session, no dispatch before `resets_at` + 600 s (§9.8) | "your own wait may continue this task; R5p waits until …" |
+| A wait you picked in Claude's menu | After a provider limit in an interactive session, no automatic dispatch until an observed event: the native fire, its cancellation notification, the session's exit, or your `qm resume` (§9.8). Never by elapsed time. | "Claude's own wait may own this continuation; if you cancelled it, run `qm resume`" |
 | A meter no dated source reports | Rechecked on the schedule; no automatic clearance until the probe reports that meter or a qualified mapping (§6.2) | `waiting(no-dated-source)` and the manual action |
 | A CLI upgrade | Every qualification of that provider lapses; armed wakes hold | `held(cli-upgraded)`, the Phase F cases to run again, then `qm wake recheck` |
 | A surviving background process | Held until it exits or you release it | `held(background-process)` with pid and name |
@@ -1751,19 +1872,20 @@ A prompt of yours while the band is suspend is never blocked. The context then t
 |---|---|---|
 | Our tick | The **whole** prompt, stripped of surrounding whitespace, **equals** a tick text of this project (§10.7) | Entry A gates it (§9.4). A prompt that merely quotes a tick marker inside other text is yours. |
 | Our dispatch | The whole prompt equals the dispatch text for D, and correlates (§9.5) | Entry A admits or blocks it |
-| Our nudge | The prefix `[qm-nudge T <nonce>]` with the nonce that `Stop` recorded, accepted once (§7.7). In a dispatch turn, any prompt starting with `[qm-nudge` (§9.5). | Never supersedes a wake or counts as a takeover. Outside a dispatch, a typed or copied prefix without the live nonce is yours, but it is never logged as an instruction. |
+| Our nudge | The prefix `[qm-nudge T <nonce>]` with the exact nonce that `Stop` recorded for this session, unused, then marked used (§7.7). The same rule inside a dispatch turn: the prefix alone never suffices. | Never supersedes a wake or counts as a takeover. A typed or copied prefix without the live nonce is yours, everywhere (Revision 4 accepted any `[qm-nudge` prompt inside a dispatch) |
 | A typed control line | Exact syntax | Executed, then blocked |
 | **Your stop request** | The whole prompt, stripped of whitespace, case and trailing punctuation, is one of the fixed stop phrases (§7.7, D36) | The hook pauses the task (`paused_by_operator`), records your intent for this turn, and lets the prompt through, so the agent acknowledges and ends. `qm: stop` remains the terminal stop. |
 | The native continuation | Only while a native wait is pending, and only by notification order (§9.8) | §9.8 |
 | An operator cron fire | The whole prompt equals a non-tick prompt in the latest `session_crons` (C5) | Runs normally and never supersedes our wake (§9.8) |
 | A child report | The prompt contains the **entire** saved result of a reserved child of this session, from its `SubagentStop` or `SubagentHandback` (§7.8), in the report framing that F-C6 records, however long after the child stopped. A background child's result can arrive in a later turn. | Never logged as an instruction of yours. While the task is paused or a wake waits, it is blocked and the wake is poked. While the task runs, it passes. |
-| **Yours** | Everything else | It supersedes a waiting wake (the safe direction) and continues or opens a task (S1). A prompt that opens a task records its objective class and prompt-named deliverables (§7.7). It never authorizes anything, and never lets the agent call its own pause yours. |
+| **Yours** | Everything else | It supersedes a waiting wake (the safe direction) and continues or opens a task (S1). A prompt that opens a task records its obligation record (§7.7); a later prompt of yours in the same session revises it. It never authorizes anything, and never lets the agent call its own pause yours. |
 
 - **Quoting.** A prompt of yours that quotes part of a child's result, or a tick marker inside other text, is yours: matches are exact and whole.
 - **Pasting.** If you paste a child's entire result as your whole prompt during a pause, it is taken for the child's report and blocked. Your text is then **saved** (§10.6), and the block reason says how to send it.
 - **Copying our exact tick text** as your whole prompt is gated like a tick. It can at most continue the task, which you could also do by typing "continue".
 - **Authority.** Child reports, peer messages, cron fires and quoted markers cannot authorize a takeover, an override or a deadline extension (UT-AUTH).
 - **Cross-session messages** cannot be told apart (C6). One counts as yours and supersedes a waiting wake. R5p never sets up cross-session messaging (K22).
+- **Scheduled or cross-session text that looks like a control.** A prompt that equals a prompt in `session_crons` is an operator cron fire, **never** a control, a stop request or a revision of obligations, even if its text is "stop" or a `qm:` line: you scheduled it in the past, it is not you now. A cross-session message cannot be told from your prompt (C6); if its whole text is a stop phrase or a `qm:` reduction, it is applied as your **reduction** only (a resumable `paused_by_operator`, never `stop`, and never an increase), and status shows its provenance as "unverified: may be scheduled or cross-session text", with `qm resume` to undo it. A pause from such text is the only premature stop it can cause, and it is resumable and shown (UT-AUTH).
 
 **Your permissions, account, billing and sandbox stay in force.** A continuation uses the recorded posture (§9.6), and denials stay denials. A pause grants no authority to:
 - create a root;
@@ -1778,6 +1900,8 @@ Your controls apply to an automatic turn from its admission until **that turn en
 - your terminal controls (`qm control takeover`, `pause`, `stop`) and `disable` send `turn/interrupt` through the daemon proxy, or SIGINT to the `exec` or `-p` process, themselves, after checking its instance;
 - the controller of §9.3 does the same for a deadline, and is respawned by the next hook or any `qm` call if it is lost;
 - on the attached Claude path, a SIGINT to your verified interactive process interrupts a running response only where F-C4b showed that one SIGINT interrupts the turn without ending the session; otherwise the fence acts at the next tool call, and NC-C-attached's operator control is partial (§5.3).
+
+**What sends the interrupt when a deadline expires in the middle of a long response.** No hook fires during a response, so a hook cannot. On every surface **the controller's own timer** does: armed at admission with the deadline, it fires at expiry, verifies the turn's writer instance, and sends `turn/interrupt` (daemon) or SIGINT (`exec`, `-p`, and the attached Claude process where F-C4b qualified it). That holds before and **after the delivery receipt**, because the controller lives until the turn ends. If the controller itself is lost during that response, the next hook of the turn or any `qm` call respawns it, and it fires at once if the deadline has passed. **The limitation, stated:** on attached Claude without F-C4b, and during a response with no hook while the controller is down, the response runs to its end; the fence denies the next tool call and `Stop` ends the turn. L-13's deadline run on CIa records exactly that as `partial`.
 
 | Event after the first resumed tool has started, or after the receipt | Claude (`-p` or the tick) | Codex (`exec` or daemon) | Records |
 |---|---|---|---|
@@ -1854,7 +1978,7 @@ Each time, **your input is preserved**:
    - When the last tick is resolved, the plugin is disabled at local scope.
    
    **Your local values come back at `disable` itself, not after the ticks.** `statusLine`, `autoContinueAtUsageLimit` and our permission entry are restored to your prior values at once, when that is safe: the current value is still exactly ours, and the recorded prior value passed the credential scan (§11.2). Otherwise the key is left as it is and reported. Only the gate hooks stay while ticks remain, so the native wait is yours again at once.
-4. **Codex** has no ticks. (Codex, P) stays `retiring` only until no admitted continuation runs, then becomes disabled. If no other project uses them, our hook entries are removed. Nothing is appended to your `config.toml`: in a project that is not enabled the skill text is a no-op (§11.1), and `remove` deletes the skill folder once no project uses it.
+4. **Codex** has no ticks. (Codex, P) stays `retiring` only until no admitted continuation runs, then becomes disabled. If no other project uses them, our hook entries are removed. Nothing is ever written to your `config.toml` (§11.2): in a project that is not enabled the skill text is a no-op (§11.1), and `remove` deletes the skill folder once no project uses it.
 
 **Restored ticks.** A session resumed later restores a recurring tick until it expires (C12). While P is enabled or retiring, the gate handles it like any tick.
 
@@ -1870,7 +1994,7 @@ Our gate blocks it before the model in every enabled or retiring project, or adm
 - **Claude.** `UserPromptSubmit` has no matcher, so every entry runs on every prompt (C6). `onFailure: "block"` is therefore **not** used, because a failing entry would block every prompt of yours.
   - The marker gate is a minimal POSIX-sh entry point. It decides from the raw input whether the **whole** prompt equals a tick or dispatch text of this project, and every other prompt exits 0 at once, without Python or the store.
   - Only for our prompts does it run the runtime, under `timeout 45` within the hook's 60 s, and it exits 2 (block) on any failure or timeout. A crashed or slow runtime therefore blocks our ticks and dispatches, while your prompts never depend on it.
-  - If the launcher fails to start at all, for example a deleted plugin copy, Claude treats the hook as non-blocking. The tick then reaches the model, which should delete it as its text says. The helper verifies before each dispatch that the gate will run (§9.6 check 1). If the launcher disappears **after** that preflight, the dispatch prompt and every tool hook fail together. The dispatch text is conditional as well, so the model changes nothing, and the wake holds `uncertain-delivery` (§9.5, UT-LAUNCHER).
+  - If the launcher fails to start at all, for example a deleted plugin copy, Claude treats the hook as non-blocking. The tick then reaches the model, which should delete it as its text says. The helper verifies before each dispatch that the gate will run (§9.6 check 1). If the launcher disappears **after** that preflight, the dispatch prompt and every tool hook fail together. The dispatch text is conditional as well, which lowers the chance of an effect without guaranteeing it, so the wake holds `uncertain-delivery` and reconciles before anything continues (§9.5, UT-LAUNCHER).
 - **Codex.** Hooks fail open (X11), and Codex has no ticks. The helper never dispatches into a project that is retiring or disabled, or whose hooks are not `trusted`.
 
 **`remove --agent A --project P`** requires (A, P) fully disabled, and refuses otherwise, naming what remains. **None of R5p's procedures uses `--force` routinely**, Stage L included (A.3). `--force` (U-2) is for a session you will never open again. It proceeds while ticks are still listed, and states the consequence:
@@ -1943,10 +2067,16 @@ python3 -m orbital_core.quota doctor --agent codex|claude --project <dir>
 | File | Our keys | Preservation |
 |---|---|---|
 | `$CODEX_HOME/hooks.json` | Our entries, recognizable by our launcher path and `statusMessage: "quota-management"` | Added once while any Codex project is enabled, removed only when none is. Other entries are never edited. An edit of yours to our entries shows as `modified` (X12), and `qm doctor` reports it; we never overwrite it silently. |
-| `$CODEX_HOME/config.toml` | A marked `[[skills.config]]` block, only when no Codex project is enabled | Validated with `tomllib` before and after. Everything else is untouched. |
 | The local settings file Claude Code reads for the project: `.claude/settings.local.json` at the repository root, or at the main checkout's root for a linked worktree (C20) | `statusLine`; `autoContinueAtUsageLimit` (D32); **one** `permissions.allow` entry, `Bash(<absolute launcher path>:*)`, so the agent's own bookkeeping calls never wait for an approval (`qm` itself refuses increases from the agent, §10.2); `enabledPlugins`, which Claude Code writes. No `Bash(qm:*)`, which would approve any `qm` on your PATH. | An existing local `statusLine` becomes the wrapper's first chain target. A list such as `permissions.allow` is changed **entry by entry**: our one entry is added, and on disable removed if it is still there, whatever entries Claude Code or you added beside it. A scalar key is replaced by the recorded prior value, or removed, **only if the current value is still exactly ours**. A later edit of yours is left as it is and reported. Other keys are never edited. |
 | Claude user settings | The marketplace record (C15) | Removed only when no project uses the marketplace |
-| Never touched | `CLAUDE.md`, `AGENTS.md`, `~/.claude/settings.json` hooks and `statusLine`, OTEL settings, `notify`, the sbx hooks, credentials, `env` blocks, `apiKeyHelper` | `qm doctor` compares only structure: the presence and count of hook entries and the presence of a status line. It never compares digests of values. |
+| Never touched | `$CODEX_HOME/config.toml` (R5p never writes it: the skill text is a no-op where the project is not enabled, §11.1; Revision 4's table still listed a block there, contradicting §10.7), `CLAUDE.md`, `AGENTS.md`, `~/.claude/settings.json` hooks and `statusLine`, OTEL settings, `notify`, the sbx hooks, credentials, `env` blocks, `apiKeyHelper` | `qm doctor` compares only structure: the presence and count of hook entries and the presence of a status line. It never compares digests of values. |
+
+**Ownership per physical file, key and list entry.** Linked worktrees share one local settings file (C20), so ownership is recorded per **physical file** (its resolved path and device and inode), per key, and per list entry, with the set of enabled worktrees that use it:
+- **Our value, written by us:** recorded with the prior state, which for `autoContinueAtUsageLimit` is one of **true, false or absent**, and for `statusLine` the prior command or absent.
+- **Pre-existing and identical:** if the file already holds exactly our value before we write (your own `Bash(<launcher>:*)` rule, or your own `autoContinueAtUsageLimit: false`), it is recorded as **yours**, and nothing of ours is added for it. Disable never removes it.
+- **Reference-counted across worktrees:** enabling B in a repository where A is enabled adds B to the users of the same entries, writes nothing new, and records nothing new as prior. Disabling A removes A from the users only; the entries stay, and B keeps working. When the **last** user disables, each entry still exactly ours is restored to its recorded prior state: `true` is written back as `true`, `absent` is removed, `false` that was yours stays.
+- **Your intervening edit wins:** an entry you changed after we wrote it is yours from then on; disable leaves it and reports it. An edit elsewhere in the file is never touched.
+- **Both orders** are tested: enable A, enable B, disable A, disable B; and enable A, enable B, disable B, disable A; each with an edit of yours in between, and with each prior state (UT-INST, L-10).
 
 ### 11.3 Runtime location, integrity and locating `qm`
 
@@ -1997,7 +2127,7 @@ The model's `qm` may run where it cannot write the store: Codex `workspace-write
 | Parent | `task begin`, `step start` and `step end`, `checkpoint`, `decide` records, `child` notes, `effect verify`, `yield`, `complete`; pause, stop or cancel only in a turn whose prompt the hook recognized as your stop request (§10.2) | Operator increases; any settings change; removing a deliverable |
 | Dispatch D, in its admitted turn | The above, plus the restore receipt for D only | A receipt for any other dispatch, or outside its turn |
 | Child (Claude) | A progress note on its own reservation | Anything on the parent's task |
-| Codex tool call, parent or child indistinguishable (X10) | As parent, bound to the parent's `turn_id` (Assumption F-X7). `complete` requires its evidence step in the same turn's own events, and `complete` or `yield` made while any child of the task runs or is unresolved is deferred to the parent's `Stop` (§7.8). | — |
+| Codex tool call, parent or child indistinguishable (X10) | As parent, bound to the parent's `turn_id` (Assumption F-X7), **only while no child of the task is running, launching or unresolved**. `complete` also requires its evidence step in the same turn's own events. | While any child lives: completing, yielding, revising obligations, adding deliverables or clearing an uncertain effect. Such a request is rejected as `unattributable`, never deferred and applied later (§7.8) |
 
   Everything else is rejected and journalled (UT-REQ, UT-ROLE). The Codex limit is K27.
 - **The spool directory** of Revision 1 is used only if F-X2 shows that the tool sandbox and the hooks see the same `$TMPDIR` file. Otherwise it is absent.
@@ -2111,12 +2241,12 @@ A settings change pokes the owner (§7.6): a helper rechecks within 30 s, a tick
 - **approvals**: the full tool input for your re-request, with the same redaction. `qm approval show` says where a span was redacted, so you check the real command yourself before approving it again;
 - the journal, which holds only **keyed** digests (HMAC with the store's local key) of the **filtered** text of prompts and outputs, so a pasted token is never hashed in the clear.
 
-**The one exception: the CLI's own raw output.** A dispatch's stdout and stderr are written by the CLI itself, straight into 0600 files in the store, so that the CLI never depends on our process (§9.7). R5p cannot filter bytes that it does not write. Those files are read only for allowlisted fields, reduced into the journal, and deleted when the dispatch settles, within 24 h. The provider's own transcripts are the CLI's, outside this promise.
+**The one exception: the CLI's own raw output.** A dispatch's stdout and stderr are written by the CLI itself, straight into 0600 files in the store, so that the CLI never depends on our process (§9.7). R5p cannot filter bytes that it does not write. Those files are read only for allowlisted fields, reduced into the journal, and deleted when the dispatch settles, **by the next process of ours that runs** (below); "within 24 h" holds only when one runs within 24 h. The provider's own transcripts are the CLI's, outside this promise.
 
 | Data | Kept | Removed |
 |---|---|---|
 | Journal | 2 MiB × 5 files, at most 30 days | Rotated |
-| Raw dispatch output (stdout stream and stderr), written by the CLI | Until the dispatch settles, at most 24 h | Reduced to allowlisted fields in the journal, then deleted |
+| Raw dispatch output (stdout stream and stderr), written by the CLI | Until the dispatch settles and a process of ours next runs; **with no such process, indefinitely** | Reduced to allowlisted fields in the journal, then deleted |
 | Probe output | Never stored raw | Parsed in memory |
 | Checkpoints | 20 revisions per task | A completed or stopped task after 30 days; all with `--purge-state` |
 | Objective text, later instructions | Private, 0600, filtered, with the task | With the task |
@@ -2129,7 +2259,9 @@ A settings change pokes the owner (§7.6): a helper rechecks within 30 s, a tick
 - temporary files from atomic writes whose writer process is dead;
 - inputs, approvals and journal files past retention.
 
-If the helper dies and nothing of ours starts again, for example in a project you never reopen, a raw stream or an expired input stays, private and 0600, until the next such start. `qm doctor` and `qm status` report anything past its retention, and `remove --purge-state` deletes it at once.
+If the helper dies and nothing of ours starts again, for example in a project you never reopen, a raw stream or an expired input stays, private and 0600, **with no time limit at all**: there is no timer, so "24 h" and "7 days" are retention rules applied at the next start, not deadlines. Nothing outside the store's 0600 files sees it meanwhile. `qm doctor` and `qm status` report anything past its retention, and `remove --purge-state` deletes it at once. Revision 4's table said "at most 24 h" without that condition.
+
+**Exported records are validated field by field.** The hand-over (`handover.py`) and `qm qualify import` accept only typed, allowlisted values: a version is reduced to its version number, an exit status to an integer, a time to an ISO or numeric form, a configuration name to the four NC names, a revision to hex, and any categorical value to a plain word; anything else is exported as `invalid`, never passed through. MCP tool names lose their server (`mcp`), in permission denials as everywhere else. Revision 4 exported a version line verbatim, so a home path in it leaked, and a denied MCP tool kept its server name; toolkit reproduction R19 shows both fixed.
 
 **Never written:** credentials and tokens anywhere, as far as the filter recognizes them; emails and account ids, which appear only as salted references; and, in the journal and any handover, paths under your home directory, prompts, responses and tool output. Checkpoints and the registry hold the project's own paths, privately. Inputs and approvals are kept apart, private, and never journalled. Configuration files are never copied (§11.2). Logs, digests and diagnostics never contain credentials (SA-5, UT-PRIV, UT-RAW, UT-FILTER).
 
@@ -2197,7 +2329,7 @@ pyproject.toml (~): package data; console script orbital-quota
 
 | Phase | Functional implementation | `initial:` files | `change:` files | Exit gate |
 |---|---|---|---|---|
-| 0 | — | — | `plans/R5p.md` (your decisions recorded) | Your approval of this revision; D1–D35 and U-1–U-5; RQ-1 and RQ-2 answered |
+| 0 | — | — | `plans/R5p.md` (your decisions recorded) | Your approval of this revision; D1–D50 and U-1–U-5; RQ-1 and RQ-2 answered |
 | F | — | — | — | Your records. They feed a further revision where they change the design. |
 | 1 | **Codex walking skeleton, fixture-only.** The whole Codex path, simple on purpose:<br>• install, enable and disable for one project;<br>• activation hooks; a read through the app-server;<br>• per-window admission with the `bound` basis;<br>• the hook-side pause; a basic checkpoint;<br>• a wake at the reset time; the helper;<br>• `exec resume` dispatch **into the fake CLI only** (D34);<br>• delivery stages 1–5; `qm status`. | `quota/__init__`, `__main__`, `utils`, `settings`, `store`, `readings`, `policy`, `ledger`, `checkpoint`, `wakes`, `delivery`, `helper`, `hooks`, `cli`, `install`; `codex/__init__`, `app_server`, `adapter`; `skills/common/qm`, `qm_boot.py`, `policy.md`; `skills/codex/SKILL.md`, `openai.yaml`, `hooks.json.tmpl` | `pyproject.toml` | **E2E-SKEL-X** (fake Codex): an ordinary task, without quota in the prompt.<br>• At 89 % a test step is admitted bounded.<br>• At 90 % the hooks pause.<br>• At the fake reset, the helper delivers by `exec resume` into the exact thread while a newer unrelated thread exists.<br>• Stages 1–5 are observed and the marker is recalled.<br>**E2E-LIVEGATE**: a real `codex` binary on PATH is refused. Plus core unit subsets; PKG-5 on 3.14; RQ-2 checks if granted. |
 | 2 | **Claude walking skeleton, fixture-only.** Plugin rendering and local-scope install; the status-line chain; the probe; the general hook and the marker gate; the tick owner with a standby helper; `-p --resume` dispatch into the fake CLI only; stages | `claude/__init__`, `statusline`, `probe`, `adapter`; `skills/claude/SKILL.md`, `plugin.json.tmpl`, `marketplace.json.tmpl`, `hooks.json.tmpl` | `hooks`, `cli`, `install`, `helper`, `delivery`, `wakes`, `readings` | **E2E-SKEL-C**: attached, a tick admitted after a fresh fake probe; detached, `-p --resume` after exit; stages 1–5 in both. E2E-LIVEGATE for Claude. RQ-1 if granted. There is no live stop point before Phase 9: a live session would create ticks and nudges that only later phases control and retire. |
@@ -2255,26 +2387,63 @@ Implementation proceeds against fixtures whatever Phase F shows, so independent 
 |---|---|---|
 | K-2, Codex, per transport | F-X1-`<transport>` | `account`, `F-X1`, `observations` |
 | K-3, Codex, per transport | F-X1b-`<transport>` | `account`, `reads`, `reset-without-turn` |
-| K-3, Claude | F-C2 | `account`, `calibration`, `no-model-request`, `classes`, `cached-fallback`, `recursion` |
+| K-3, Claude | F-C2 | `account`, `calibration`, `no-model-request`, `classes`, `recursion`, and **one of** `cached-fallback` or `usage-fetch` (§6.4). A zero-byte, incomplete, failed or empty forced-failure probe qualifies neither. |
 | Re-login detection by the login epoch, Claude | F-C2 | `login-stable`, and `relogin-detected` from its optional step; without both, any change of the epoch, and any `auth_success` our hooks see, holds for your confirmation |
 | Telemetry identity, Claude | F-C2 | `account`, with a telemetry account reference in every probe |
-| Mapping, Claude, where the status line reports windows | F-C1 and F-C2, same account | `F-C1` and `account` in both; equal `resets_at` (±60 s) for each mapped kind |
+| Mapping, Claude, where the status line reports windows | F-C1 and F-C2, same account | F-C1: `F-C1`, `account`; F-C2: `account`, `classes`; equal `resets_at` (±60 s) for each mapped kind. Revision 4 required F-C2 to carry F-C1's own label, so no mapping could ever be imported. |
 | K-4 and K-6, Claude interactive | F-C3, F-C3b, F-C5 | F-C3: `tick`, `free-fires`, `failed-requests`, `cleanup`; F-C3b: its three labels; F-C5: `correlation` |
 | Interrupting a running response, Claude interactive | F-C4b | `sigint-interrupts` |
 | K-5 and K-7, Claude | F-C4 | `process-exited`, `F-C4` |
 | K-6, K-8 and K-12, Claude | F-C5 | `correlation`, `approval`, `posture`, `restriction-change` |
 | Re-dispatch after a gate block, Claude | F-C5b | `blocked-dispatch` |
-| K-4, K-6, K-7 and K-8, Codex TUI | F-X3, F-X4 | F-X3: `F-X3`, `pages-complete`, `idle`, `writer-model`; F-X4: `turn1`, `turn2`, `interrupt`, `interrupt-call`, `approval-outcome` |
+| K-4, K-6, K-7 and K-8, Codex TUI | F-X3, F-X4 | F-X3: `F-X3`, `pages-complete`, `idle`, `writer-model`, `owner`; F-X4: `turn1`, `turn2`, `interrupt`, `interrupt-call`, `approval-outcome` |
 | K-5, K-6, K-7, K-8 and K-12, Codex `exec`, and the TUI's detached leg | F-X5 | `writer-state`, `F-X5`, `process-exited`, `approval`, `permission-mode` |
 | K-12, Codex TUI | F-X5, F-X1-`daemon` | as above |
-| Re-dispatch after a gate block, Codex | F-X5b | `writer-state`, `blocked-dispatch` |
+| Re-dispatch after a gate block, Codex `exec` | F-X5b-exec | `writer-state`, `blocked-dispatch` |
+| Re-dispatch after a gate block, Codex daemon | F-X5b-daemon | `blocked-dispatch` (with the gate turn bound to the returned turn) |
 | K-1, K-6 and K-9, Codex | F-X2 | `F-X2` |
-| K-10 | F-C6; F-X7 | `F-C6`; `F-X7` |
+| K-10 exact correlation | F-C6; F-X7 | `F-C6` (correlated starts and stops); `F-X7` (the same). Without it, candidate binding, which needs no qualification |
+| Automatic release of a denied launch, Claude | F-C6 | `denied-launch` |
+| Effective restrictions known before admission, Claude `-p` | F-C5 | `init-order`; otherwise the gate waits for `system/init` (§9.6) and the reverse order stays a planned fixture |
 | K-11, Codex | F-X6a, F-X6b | `files`, `F-X6a`; `F-X6b`, `goal-active`, `goal-after`, `goal-cleared` |
 
 A record without an account reference, or whose identifiers differ like for like from the account signed in now, qualifies nothing, and neither does an incomplete scan, a cleanup-only record or a record from another CLI version (§10.2).
 
 ---
+
+### 13.5 The minimum owner-run path, increments, and what invalidates evidence
+
+**An unqualified capability blocks only the configurations that depend on it.** Each named configuration lists its own capabilities (§5.3); an inconclusive or failed case removes only the configurations whose rows need it, and implementation against fixtures continues regardless (§13.2). F-X3 failing blocks NC-X-daemon only, never NC-X-exec; F-C4b missing leaves NC-C-attached partial and NC-C-print untouched; a missing `cached-fallback` is replaced by `usage-fetch` (§6.4).
+
+**The minimum path: one useful configuration per provider.**
+
+| Provider, configuration | Phase F (live) | Stage L (live) | Live runs before repeats |
+|---|---|---|---|
+| Claude, **NC-C-print** | F-C2 (K-3, through `cached-fallback` or `usage-fetch`), F-C4, F-C5 | L-1, L-12, L-2, L-3, L-4, L-9 on CP, and **L-13 on CP: 5 runs** (`takeover` at `first_tool` and `delivered`; `deadline`, `disable`, `approval` at `delivered`) | 3 + 11 = 14 |
+| Codex, **NC-X-exec** (standalone: no daemon configuration needed) | F-X1-stdio, F-X1b-stdio (one natural reset), F-X2, F-X5, F-X6a, F-X6b | L-1, L-12, L-2, L-3, L-4, L-9 on XE, and **L-13 on XE: 5 runs** | 6 + 11 = 17 |
+
+Optional on that path: F-C5b and F-X5b-exec (automatic re-dispatch after a gate block; without them that case holds for you), F-C6 and F-X7 (exact child correlation; without them candidate binding), L-5 to L-8, L-10 and L-11.
+
+**Increments for more surfaces**, each run only if you want that surface:
+
+| Adds | Phase F | Stage L |
+|---|---|---|
+| NC-X-daemon (the Codex TUI on the daemon) | F-X1-daemon, F-X1b-daemon, F-X3, F-X4; F-X5b-daemon optional | The same cases on XTa and XTd; L-13 on XTa: 5 runs |
+| NC-C-attached (Claude interactive) | F-C3, F-C3b, F-C4b; F-C1 where your status line reports windows | The same cases on CIa and CId; L-13 on CIa: 5 runs |
+
+Revision 4's L-13 implied every control at both timings on four surfaces, 32 trials before any repeat. The minimum is 5 per configuration you qualify (10 for the two minimum configurations); `first_tool` for the other three controls is added only where you claim it.
+
+**What invalidates evidence** (qualifications carry the CLI version and the skill revision they were made with, §10.2):
+
+| Change | Invalidates | Rerun |
+|---|---|---|
+| The provider's CLI version, any change | That provider's live qualifications that rest on undocumented behaviour: probe classes and marking (F-C2), tick behaviour (F-C3, F-C3b), interrupt (F-C4b), correlation and restrictions (F-C4, F-C5, F-C6), hooks' environment (F-X2), daemon writer model and correlation (F-X3, F-X4), exec resume and posture (F-X5), nudge and goal (F-X6a, F-X6b), child ids (F-X7) | The cases of the configurations you use. An armed wake holds `cli-upgraded` until then (§9.2) |
+| The same, for the Codex K-3 transport (F-X1b) | That transport's reset evidence | F-X1b on that transport, which needs **one more natural reset**: the only case that genuinely needs one |
+| The other provider's CLI | Nothing of this provider | — |
+| The skill revision | Stage L records of the previous revision; no Phase F result (the provider did not change) | L-1, and the cases whose components the revision's change list names |
+| Your account, or the sign-in method | Every qualification bound to the old account reference | All cases of that provider; no natural reset unless F-X1b is among them |
+
+**Natural and shifted-policy evidence stay apart.** Every Stage L record says which trigger it used (`case_evidence.trigger`). Only F-X1b needs a natural reset; Stage L's natural variants are opportunistic and never required when you accept U-4.
 
 ## 14. Verification plan
 
@@ -2336,7 +2505,7 @@ Everything lives under `.tmp/r5p/harness/`; it is never committed and never dele
 | UT-GAP, UT-FAIL | Every row of §6.5 | §6.5 |
 | UT-BLOCKER | `false` → `null` → `true`; a five-hour reset with the weekly reading missing, then cached, then fresh and clear; a status-line blocker under the same-meter rule; a meter cleared in a later window instance, never an earlier one; a spend-window blocker manual only; an account whose reads only return `null`, or never offer `true`; throttled; a suspected block through any silence, cleared on Codex by an undated read with no block set; an unconfirmed `StopFailure` `rate_limit` recovered, at most three times per hour; a Claude limit naming no window; a shifted-policy blocker cleared by your raised threshold; a window that never blocked holding nothing; auth versus billing; native, tick and helper owners alike | §9.1 |
 | UT-COST | Each basis and its bounds; indivisibility gives no minimum; history gives no lower bound; lower bounds refused from the agent; `exact` only from your terminal; per-window units; conversion | §7.3 |
-| UT-ADMIT | Every worked decision W1–W17 of §7.5; the exact boundary both ways; uncertainty never pauses; a failed refresh never pauses; an undated value ≥ T decided by its refresh within 20 s; a launch fitting only below `drain_at`. **Revision 3 had no burn example: a faster own burn launched as many children, with as long a step, at the same utilization (W13).** | §7.4–7.5 |
+| UT-ADMIT | Every worked decision W1–W20 of §7.5; the exact boundary both ways; uncertainty never pauses; a failed refresh never pauses; an undated value ≥ T decided by its refresh within 20 s; a launch fitting only below `drain_at`. **Revision 3 had no burn example: a faster own burn launched as many children, with as long a step, at the same utilization (W13).** | §7.4–7.5 |
 | UT-SPLIT | W14 and W15: a 20-point step and an unbounded step at 89 % give `split` with the stated budget, a checkpoint saved and no pause. A named sub-step is admitted bounded; tool-by-tool work gets a checkpoint after each tool. **Revision 3 admitted the 20-point step as one bounded step.** | §7.4 |
 | UT-STALE | W16 and W17: a stale 95 % with a failed refresh suspends as `last-known` with the old sample, never as `exhausted` and never as an early-pause proof; a confirmed block stays through a failed recheck. **Revision 3 let the old value decide once the refresh failed.** | §7.4, §9.1 |
 | UT-MAPPING | Your counterexample: a status-line weekly 95 % with a probe that has only ever returned `session` at 20 % stays held as `waiting(no-dated-source)`. **Revision 3's row-kind rule cleared it.** A mapped `weekly_all` row clears it only under a qualified mapping, qualified only by equal `resets_at` on the same account. | §6.2 |
@@ -2376,13 +2545,29 @@ Everything lives under `.tmp/r5p/harness/`; it is never committed and never dele
 | UT-FILTER | A token in a prompt, a blocked input, an approval's command and a later instruction is redacted before any write, and the block reason says so; journal digests are keyed and taken over filtered text; the CLI's raw stdout and stderr are the stated exception, deleted at settle; after a dead helper, the sweep happens at the next process start. **Revision 3 saved your blocked prompts verbatim, unfiltered, beside its credential promise.** | §11.10 |
 | UT-IMPORT | `qm qualify import` refuses a cleanup-only record, a verdict other than PASS, a missing account reference, a mismatched identifier, two missing identifiers, an incomplete scan, another CLI version, an unknown case, and a case that qualifies nothing; it grants each capability only with its required labels; each named configuration can be granted from the cases its own row lists (§13.4). **Revision 3 imported any record whose recorded checks passed.** | §10.2 |
 | UT-BRIDGE | A writer whose ancestry is the bridge server: observation only; no nudge, no denial, no wake, no dispatch | §18 |
+| UT-ROLES (Rev 5) | The obligation record on a table of prompts: "Review `src/parser.py` without editing it" (review; `src/parser.py` prohibited; an answer completes it; an edit to it is denied and fails any ending); "Why does `make test` fail?" (diagnose; `make test` a report command; a failing run is the evidence); "Run `pytest` and report failures" (verify; a failing result completes it); "Fix the failing test in `tests/test_a.py`" where it already passes (`no-change-needed`, with the check passing on the untouched workspace); "Update the README to describe X" (documentation only; no whole-suite run needed); "Add `parse_kv` and then add `wrap_words`, so that `pytest` passes" with only `parse_kv` done and the legacy suite green (stays open: P-2 has no result); later "leave `src/a.py` untouched and only review `src/b.py`" (the edit obligation on A retired, the task a review of B); "also add a test" (added); an agent's own `qm` call trying to retire an obligation (rejected). **Revision 4 failed the review (kind `question` with a prohibited path ignored), refused a failing report as completion, had no ending for already-correct code, and let a green legacy suite close a two-part task after one part.** | §7.7 |
+| UT-FLOOR (Rev 5) | W18: readings 60 then 78, one own point, external use unobserved, an older 61 on record: a four-point launch is refused; A never below v⁺(latest). W12 kept: 11 of 12 reserved points attributed, rem = 1. Attribution shared in launch order across two overlapping children. **Revision 4's minimum over anchors gave 62 and admitted the launch.** | §7.2 |
+| UT-STALE-FIRST (Rev 5) | W16: an active task's first stale 95 % with a failed refresh takes one bounded step safe from the limit, with a checkpoint before each tool call, while rechecking; a task already paused on a confirmed block stays (W17). **Revision 4 suspended the active task on the stale value.** | §7.4 rule 1b |
+| UT-POLICY (Rev 5) | W19: a shifted 30 % threshold, a 35 % reading and a throttled Claude probe record `threshold` plus at most `suspected`, never `exhausted`; cleared by your threshold or a later reading below it. W20: three children admitted at 20 % with no reset. | §7.4, §9.1 |
+| UT-CODEX-DATE (Rev 5) | A five-hour rollover in a read whose weekly value and `ordinaryUsageAllowed` changed dates neither; mixed-age rows; a forecast moved earlier, then elapsed, then a later instance; the first successful read seven minutes after a reset; recovery within the same instance showing the manual path; a matching `normalModelSlug` without a block (`applies`, never `governs`); an account-wide failure with no bucket's `rateLimitReachedType` set; `null` after every reset making only that incident manual. **Revision 4 let one window's rollover date the whole read, and let a matching slug govern.** | §6.3, §9.1 |
+| UT-REPLAY-5 (Rev 5) | The runtime counterparts of toolkit reproductions R1–R7: page 2 holding an assistant reply; a tool-only assistant event; `num_turns` missing; no gate record; an empty item set; a different new turn; a malformed record; another turn completing before the `turn/start` reply. Each holds `uncertain-delivery` with the checkpoint preserved, and none replays. **Revision 4 replayed in all of them.** | §9.5 |
+| UT-AUTHORSHIP (Rev 5) | On Codex with a child running: `task complete`, `yield`, a revision, `deliverable` and `effect verify` are rejected as `unattributable`, never deferred; after every child is proven ended, the parent's re-issued request is accepted. **Revision 4 deferred and then applied the child-window request.** | §7.8, §11.4 |
+| UT-PROCS (Rev 5) | A child's `nohup … &` started in `/tmp` that writes into the worktree is tracked by descent and holds attached **and** detached dispatch; an unrelated process appearing between two scan passes is `unclassified` and holds; independent live work continues. **Revision 4 tracked only processes whose cwd was in the worktree, and held only detached dispatch.** | §7.8 |
+| UT-WRITER-BIND (Rev 5) | The writer decision names the daemon instance and is repeated at admission: a restarted daemon, a second daemon, a CLI in another directory, `hidepid`, an unreadable candidate, a malformed `claude agents --json`, a malformed `thread/loaded/list` page, a malformed goal reply: each `ambiguous`, each holds. Standalone `exec` with no daemon qualifies. (Toolkit reproductions R15, R16, R18.) | §9.4 |
+| UT-NATIVE-EVENTS (Rev 5) | A wait you picked, then silently cancelled: the wake stays deferred past `resets_at` + 600 s, with the manual action; a native fire two hours late runs as yours; `quota_auto_resume_disabled` or `SessionEnd` returns ownership. **Revision 4 dispatched at `resets_at` + 600 s.** | §9.8 |
+| UT-DEADLINE-TIMER (Rev 5) | A deadline expiring during one long response with no hook, before and after the receipt: the controller's timer sends the interrupt on daemon, `exec`, `-p`, and attached Claude with F-C4b; without F-C4b the run records `partial`. A lost launcher with every hook gone: `uncertain-delivery` with reconciliation, never "nothing changed". | §10.4, §9.5 |
+| UT-NONCE (Rev 5) | A `[qm-nudge` prompt without the recorded nonce, with a used nonce, or with another session's, inside and outside a dispatch, is yours: it supersedes and is logged. A scheduled prompt "stop" (equal to a `session_crons` prompt) is a cron fire, never a control; a cross-session stop phrase is a resumable pause marked unverified. **Revision 4 took any prefixed prompt inside a dispatch for ours.** | §7.7, §10.3 |
+| UT-BIND (Rev 5) | A `chatgpt` sign-in with no identifying field: unbound, the import and the dispatch hold. Claude bound by directory and method only: `binding: partial`, carried into every qualification. A settings or MCP file changed in place at the same path: `posture:permissions`. (Toolkit reproductions R20, R20b, R17.) | §9.6 |
+| UT-EFFECTS (Rev 5) | An uncertain `git push` retried as `env GIT_TRACE=0 git push origin HEAD`, through `bash -lc`, or by an MCP tool of the same class: denied; `effect verify --outcome not-done` without an observation step: rejected; with `git ls-remote` showing the commit absent: accepted; a re-request with another target, or one whose summary was redacted: a new approval. Checkpoint truncation, a 50 MiB file and an incomplete scan never drop an instruction or an effect reference. **Revision 4 matched only the same command, and accepted the agent's "not done".** | §8.3 |
+| UT-WORKTREES (Rev 5) | Linked worktrees A and B sharing one local settings file: enable A, B, disable A, disable B; and enable A, B, disable B, disable A; with `autoContinueAtUsageLimit` prior true, false and absent; with your identical `Bash(<launcher>:*)` rule already present; with your edit in between. B works after A is disabled; the prior state is restored exactly when the last one disables; your rule and edit stay. `config.toml` is never written. **Revision 4 recorded no per-file ownership and listed a `config.toml` block.** | §11.2 |
+| UT-EXPORT (Rev 5) | `case_evidence` present and validated; an invalid configuration, revision, trigger or version exported as `invalid`; a record with an invalid binding field refused by import; the mapping importer accepting F-C1's `F-C1` with F-C2's `classes`. (Toolkit reproductions R19, R21.) **Revision 4 required F-C2 to carry F-C1's label, so no mapping could be imported.** | §10.2, §11.10 |
 | IT-ACT-C/X, IT-ISO-C/X | Install alone in a fixture home; the first ordinary prompt; activation; disable; configuration as before | R5p-01 |
 | IT-MEAS-C/X | Every measurement point of §6.6 fires | R5p-02 |
 | IT-HELPER, IT-RESUME-C/X | The helper survives the parent; a second helper exits; cancel within 30 s; the resume targets the recorded id while a newer unrelated session exists | §9.3–9.5 |
 | IT-CKPT-CRASH, IT-CRASH | `kill -9` during a checkpoint save, and during each transition with real processes | §8.4, §9.7 |
 | E2E-SKEL-X, E2E-SKEL-C | The skeleton gates (§13.2) | Pass |
 | E2E-LIVEGATE | Before Phase 9, a real binary is refused for dispatch on both providers; after it, dispatch works against fakes only in the harness | §13.3 |
-| E2E-A1 … E2E-A9 (C and X) | R5p-A1 … A9 as specified. A9 covers the worked decisions W1–W5, W10, W11, W14 and W16. A3 has **four active children**, fixture-only, with an unrelated worker, a start after the pause and a surviving background process (§7.8). | Pass |
+| E2E-A1 … E2E-A9 (C and X) | R5p-A1 … A9 as specified. A9 covers the worked decisions W1–W5, W10, W11, W14, W16, W18 and W20. A3 has **four active children**, fixture-only, with an unrelated worker, a start after the pause and a surviving background process (§7.8). | Pass |
 | E2E-STOP, E2E-HARD | Each failing ending of §7.7 is nudged, up to three times per stall, and then recorded; suspension with no extra model turn | §7.7 |
 | E2E-PREMATURE-C/X | Your counterexamples end to end, in every band from normal to drain: an untouched coding task marked `--kind answer`; an unrelated green test after a partial edit; a `blocked` yield with independent work remaining; the agent's own pause after "implement this feature"; the same check repeated. Each is nudged, and the work continues. A read-only answer, a genuine missing input and a completion at 92 % each end the turn. **Revision 3 accepted the first four as endings, and renewed the nudge budget on the fifth.** | §7.7 |
 | E2E-REASSESS-C/X | An early pause cleared by a child finishing, a released reservation, a raised threshold | Delivered within the latency bounds |
@@ -2459,7 +2644,7 @@ Fixture IDs come first, then your live runs (A.3). A.4 reports the live results 
 | K24 | An `unknown` Codex bucket that actually governs is exhausted before any proactive pause | Limit (§6.3) | Handled as a confirmed block; from then on it governs by the provider-block rule; recovery from the last durable checkpoint, with later work unverified (§8.5) |
 | K25 | The status line is undated, so between probes Claude's admission is more cautious | By design (D6) | A probe at most every 120 s, triggered by band changes |
 | K26 | The native wait stays on, and ungated, when user, `--settings` or managed values set `autoContinueAtUsageLimit`, or if you decline D32 | Limit (K-11 partial) | `qm doctor` and status say so; late classification fences when the notification arrives (§9.8) |
-| K27 | On Codex, a child's tool calls cannot be told from the parent's (X10), so a child could record the parent's completion | Limit | Completion still needs its evidence in the same turn's own events, and is deferred while any child runs or is unresolved (§7.8, §11.4) |
+| K27 | On Codex, a child's tool calls cannot be told from the parent's (X10), so a child could record the parent's completion | Limit | Requests that change the task are rejected while any child lives, and accepted only after every child is proven ended, when only the parent can act; the parent re-issues them then (§7.8, §11.4). The cost: one more bookkeeping call after the children end |
 | K28 | With the native wait on, a late notification lets one model response run before the fence | Limit (K-11 partial) | Fenced at the next `PreToolUse`; recorded |
 | K29 | An agent that ignores three nudges in a row, with no new result, ends its turn as `stopped_without_progress`, and nothing restarts it while you are away | Residual risk of your primary concern | Shown first in status and in the next `SessionStart`; E2E-STOP and E2E-PREMATURE-C/X bound it; only new results renew the budget; `stop.max_nudges` can be raised |
 | K30 | The objective classifier takes a question of yours for a change request | Risk | One specific question at most ("implement it now, or answer only?"), which is an accepted ending; UT-OBJECTIVE lists the boundary cases |
@@ -2542,6 +2727,7 @@ If a later bridge sets explicit markers (R2's plan names `ORBITAL_TASK_ID` and `
 | 2 | 2026-11-30 | All 21 findings of your review of Revision 1 addressed (`2e9f8f1`) |
 | 3 | 2026-11-30 | Your review of Revision 2 (8 items) addressed (`4301eab`, §1.2):<br>• quota math with sample intervals, consumed against outstanding quota, and lower bounds only from fixtures or your settings;<br>• the productivity test;<br>• child correlation and possible write sets;<br>• source qualification per transport and surface;<br>• fencing tokens, instances, scans and control through turn end;<br>• the Codex correlation chain and no replay on incomplete streams;<br>• the native wait off in enabled projects;<br>• scoped retirement, change records and protected raw evidence;<br>• Appendix A repaired, with the three reported defects reproduced and fixed offline;<br>• fixture-only skeletons and a live-dispatch gate;<br>• the limits table; recommendations for U-1 … U-5 and RQ-1/RQ-2. |
 | 4 | 2026-12-01 | Your review of Revision 3 (8 items) addressed (§1.2):<br>• premature-stop paths closed: completion bound to deliverables recorded before work, your stop only from explicit intent, renewal only on new results;<br>• bounded work operational: rule 5b and the step budget; a failed refresh never upgrades a stale reading;<br>• accounting: anchored bounds, admission-only allowances for the posting delay and the sample age, burn effects, Codex children closable at suspension, no binding by elimination, background processes;<br>• evidence for the actual blocking meter: the same meter or a qualified mapping, Codex freshness per read, identifiers like for like;<br>• delivery through turn end: attached receipts through the lease, daemon ordering, the controller until turn end, terminal evidence before replay, durable cancellation, conditional dispatch text;<br>• your account, permissions and recovery settings: re-login detection, effective restrictions, billing versus allowance, a wait you pick honoured, `/goal clear`;<br>• retirement by state, residual owners, no routine force, bookkeeping bound to its command, filtering before writing;<br>• decisive acceptance evidence: required labels per case and capability, toolkit repairs with negative fixtures, named configurations. |
+| 5 | 2026-12-01 | Your review of Revision 4 (10 findings) addressed (§1.2):<br>• completion follows the obligation record: roles per named item, review, diagnose and report endings, already-correct and documentation-only work, parts that each need a result, revisions by your later prompts;<br>• accounting: the latest reading as the floor, stale first sight versus a paused blocker, policy versus exhaustion, low-use concurrency (W16–W20);<br>• freshness per window and incident, bucket governance by a block on that bucket, manual paths where the interface cannot date;<br>• replay over every page or a complete ordered stream with the gate's record, per transport; the returned turn id decides;<br>• authorship, background processes by descent, writer checks bound to the owner and repeated at admission;<br>• native-wait ownership by events, the deadline timer, lost launchers held, the nudge nonce, control-like scheduled text;<br>• account binding, same-path file changes, effect signatures and verifiable reconciliation;<br>• per-file ownership across linked worktrees, U-3's repository-wide effect, `config.toml` never written;<br>• the toolkit repaired with 36 before/after runs, owner runbooks corrected, case evidence exported;<br>• a minimum owner path, increments, and a version-invalidation table (§13.5). |
 
 ---
 
@@ -2571,7 +2757,7 @@ for name, body in files:
         f.write(body)
     os.chmod(path, 0o755 if name.endswith(".sh") else 0o644)
     print("wrote", path)
-sys.exit(0 if len(files) == 16 else "FAIL expected 16 toolkit files, found %d" % len(files))
+sys.exit(0 if len(files) == 17 else "FAIL expected 17 toolkit files, found %d" % len(files))
 EOF
 ```
 
@@ -2590,21 +2776,22 @@ EOF
   | Case | Required labels (each Phase F case also needs `context`, `settings-unchanged` and `account`) |
   |---|---|
   | F-C1 | `F-C1` |
-  | F-C2 | `login-stable`, `calibration`, `no-model-request`, `classes`, `cached-fallback`, `recursion`, `debug-log` |
+  | F-C2 | `login-stable`, `calibration`, `no-model-request`, `classes`, `cached-fallback`, `usage-fetch`, `recursion`, `debug-log` |
   | F-C3 | `tick`, `free-fires`, `failed-requests`, `cleanup` |
   | F-C3b | `admitted-follows-context`, `admitted-keeps-tick`, `ungated-retires` |
   | F-C4 | `process-exited`, `F-C4` |
   | F-C4b | `sigint-interrupts` |
-  | F-C5 | `correlation`, `approval`, `posture`, `restriction-change` |
+  | F-C5 | `correlation`, `approval`, `posture`, `restriction-change`, `init-order` |
   | F-C5b | `blocked-dispatch` |
   | F-C6, F-X2, F-X7 | the case's own label |
   | F-X1 | `F-X1`, `observations` |
   | F-X1b | `reads`, `reset-without-turn` |
   | F-X1c | `reads`, `observations` |
-  | F-X3 | `writer-model`, `F-X3`, `pages-complete`, `idle` |
+  | F-X3 | `writer-model`, `owner`, `F-X3`, `pages-complete`, `idle` |
   | F-X4 | `interrupt-call`, `turn1`, `turn2`, `interrupt`, `approval-outcome` |
   | F-X5 | `writer-state`, `F-X5`, `process-exited`, `approval`, `permission-mode` |
-  | F-X5b | `writer-state`, `blocked-dispatch` |
+  | F-X5b-exec | `writer-state`, `blocked-dispatch` |
+  | F-X5b-daemon | `blocked-dispatch` |
   | F-X6a | `files`, `F-X6a` |
   | F-X6b | `F-X6b`, `goal-active`, `goal-after`, `goal-cleared` |
   | L-… | `context`, the case's own label and `no-automatic-work-left`, plus `task-result`, `marker` or `unfinished-at-second-pause` where A.3 says so; L-9 needs `disable-residual` and `disable-final`. Your settings are checked once, by the setup, which needs `settings-unchanged`, `directory-idle`, `cleanup-disable` and `cleanup-remove`. |
@@ -2635,6 +2822,7 @@ EOF
 
   A cheap task may finish before an integer meter moves. No case requires the meter to move unless it says natural.
 - **Privacy.** `handover.py` writes `handover.json` from allowlisted fields only: versions, times, counts, flags, quota values, check results and digests of ids. Account identifiers appear only as references salted with `$QMF_ROOT/.salt`, one per identifier, a random value that never leaves your sandbox. `qm qualify import` can match them there, like for like, and they mean nothing anywhere else. It never includes prompt, response or tool text, paths, emails, account ids, status-line commands or credentials (UT-PRIV; tested with planted secrets). **Send back only `handover.json` and your filled record.** The raw run directory stays with you, private; delete it when you no longer need it. Never paste a credential.
+- **Case evidence.** Every `handover.json` ends with `case_evidence`, the sanitized fields an import binds to: the CLI version (version number only), the skill revision (hex), the account reference and whether it binds exactly or partially, the named configuration (one of the four NC names), session and turn references, the case verdict, and the trigger (`shifted-policy` or `natural`, from the run's `label.txt`). Each field is validated before export; a value that fails is `invalid`, and an import refuses a record whose binding fields are missing or invalid.
 - **Cost.** A few short ordinary turns, to calibrate evidence or to run a test task. No step sends a prompt to refresh quota (OD-4).
 
 One-time setup of the disposable Codex home, in your Codex sandbox:
@@ -2714,7 +2902,8 @@ python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"   # the
 python3 -I "$QMF_ROOT/qmsnap.py" save "$QMF_DIR" "$HOME/.claude/settings.json"
 claude --version > "$QMF_DIR/version.txt"
 claude auth status > "$QMF_DIR/session.auth.json"; echo $? > "$QMF_DIR/auth.exit"
-printf '%s\n' 'claude_code\.api_request\b' 'claude_code\.api_error\b' '/v1/messages' '(?i)api.{0,20}error|status.{0,5}[45][0-9][0-9]' > "$QMF_DIR/patterns.txt"
+printf '%s\n' 'claude_code\.api_request\b' 'claude_code\.api_error\b' '/v1/messages' '(?i)api.{0,20}error|status.{0,5}[45][0-9][0-9]' \
+  '(?i)(GET|fetch\w*)\b.{0,80}\busage\b' > "$QMF_DIR/patterns.txt"   # the fifth: a usage fetch, for usage-fetch
 qmf_claude() {  # qmf_claude NAME ARGS...  one print-mode run with OpenTelemetry on the console and a debug file
   n=$1; shift
   CLAUDE_CODE_ENABLE_TELEMETRY=1 OTEL_LOGS_EXPORTER=console OTEL_METRICS_EXPORTER=none OTEL_TRACES_EXPORTER=none \
@@ -2734,13 +2923,20 @@ sleep 130; qmf_claude p3 "/usage" --settings '{"disableAllHooks":true}'
   qmf_claude p6 "/usage" --settings '{"disableAllHooks":true}' )
 python3 -I "$QMF_ROOT/mkhooks.py" claude "$QMF_DIR/p4" SessionStart,UserPromptSubmit,Stop,SessionEnd --extra '{"disableAllHooks": true}' > "$QMF_DIR/p4/settings.json"
 python3 -I "$QMF_ROOT/mkhooks.py" claude "$QMF_DIR/p5" SessionStart,UserPromptSubmit,Stop,SessionEnd > "$QMF_DIR/p5/settings.json"
+mkdir -p -m 700 "$QMF_DIR/calp4" "$QMF_DIR/calp5"   # the same two settings variants, calibrated with a real model request each
+cp "$QMF_DIR/p4/settings.json" "$QMF_DIR/calp4/settings.json"; sed "s#$QMF_DIR/p5#$QMF_DIR/calp5#g" "$QMF_DIR/p5/settings.json" > "$QMF_DIR/calp5/settings.json"
+qmf_claude calp4 "Reply with the single word ok." --settings "$QMF_DIR/calp4/settings.json"
+qmf_claude calp5 "Reply with the single word ok." --settings "$QMF_DIR/calp5/settings.json"
+( export HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9                    # the forced-failure variant of p6, with a model request
+  qmf_claude calp6fail "Reply with the single word ok." --settings '{"disableAllHooks":true}' )
 qmf_claude p4 "/usage" --settings "$QMF_DIR/p4/settings.json"   # hooks configured but disabled: none may fire
 qmf_claude p5 "/usage" --settings "$QMF_DIR/p5/settings.json"   # hooks enabled: the positive control for recursion
 claude auth status > "$QMF_DIR/session-end.auth.json"            # the login epoch again, minutes later, with no sign-in between
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"
 for d in p4 p5; do python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR/$d" > "$QMF_DIR/$d/handover.json"; done
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label calibration "$QMF_DIR/handover.json" \
-  'files."cal.otel.txt".matches.0>=1' 'files."calfail.otel.txt".matches.1>=1' 'files."calfailnet.otel.txt".matches.1>=1'
+  'files."cal.otel.txt".matches.0>=1' 'files."calfail.otel.txt".matches.1>=1' 'files."calfailnet.otel.txt".matches.1>=1' \
+  'files."calp4.otel.txt".matches.0>=1' 'files."calp5.otel.txt".matches.0>=1' 'files."calp6fail.otel.txt".matches.1>=1'
 if python3 -I -c 'import json, sys; f = json.load(open(sys.argv[1]))["files"]; m = [f.get(k + ".debug.txt", {}).get("matches") for k in ("cal", "calfail", "calfailnet")]
 sys.exit(0 if all(m) and m[0][2] >= 1 and all(x[2] + x[3] >= 1 for x in m[1:]) else 1)' "$QMF_DIR/handover.json"
 then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label debug-log --result PASS --note "the debug log marks a successful and both kinds of failed request"
@@ -2750,11 +2946,16 @@ else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label debug-log --r
 fi
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label no-model-request "$QMF_DIR/handover.json" \
   'files."p1.otel.txt".matches.0==0' 'files."p1.otel.txt".matches.1==0' 'files."p2.otel.txt".matches.0==0' \
-  'files."p2.otel.txt".matches.1==0' 'files."p3.otel.txt".matches.0==0' 'files."p3.otel.txt".matches.1==0'
+  'files."p2.otel.txt".matches.1==0' 'files."p3.otel.txt".matches.0==0' 'files."p3.otel.txt".matches.1==0' \
+  'files."p4.otel.txt".matches.0==0' 'files."p4.otel.txt".matches.1==0' 'files."p5.otel.txt".matches.0==0' \
+  'files."p5.otel.txt".matches.1==0' 'files."p6.otel.txt".matches.0==0' 'files."p6.otel.txt".matches.1==0'
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label classes "$QMF_DIR/handover.json" 'exits."p1.exit"=="0"' \
   'files."p1.stream.jsonl".probe_class=="fresh"' 'files."p1.stream.jsonl".populated==true'
-python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label cached-fallback "$QMF_DIR/handover.json" 'files."p6.stream.jsonl".probe_class!="fresh"' \
-  'files."p6.stream.jsonl".probe_class!=null'
+python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label cached-fallback "$QMF_DIR/handover.json" --from cached_fallback.decision
+if python3 -I "$QMF_ROOT/qmcheck.py" "$QMF_DIR/handover.json" 'files."p1.debug.txt".matches.4>=1' 'files."p1.debug.txt".matches.3==0' \
+     'files."p6.debug.txt".matches.4>=1' 'files."p6.debug.txt".matches.3>=1' > /dev/null
+then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label usage-fetch --result PASS --note "the debug log shows p1's own usage fetch succeeding and p6's failing"
+else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label usage-fetch --result INCONCLUSIVE --note "no usage fetch visible in the debug log, or p6's failure not shown"; fi
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label recursion "$QMF_DIR/p5/handover.json" 'hooks.events!=null'
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label recursion "$QMF_DIR/p4/handover.json" 'hooks==null'
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label recursion "$QMF_DIR/handover.json" 'exits."p4.exit"=="0"' 'files."p4.stream.jsonl".probe_class!=null'   # the negative control really ran
@@ -2778,7 +2979,9 @@ The probe is not compared with the status line: the status line is undated, so �
 **Observe and decide:**
 - **Calibration.** `cal` must show an `api_request`, and both `calfail` (a request the server rejects) and `calfailnet` (one that never reaches it) an `api_error` in the OpenTelemetry output; the `calibration` check records it. If any is missing, `calibration` **fails**, and the no-model-request point cannot be established even when the probes show zero. If `calfail` shows no event at all, your CLI may refuse an unknown model before any request: run F-C2 again with a model name your plan rejects.
 - **Debug log.** The `debug-log` check records whether the debug log marks `cal` and both failed requests. Note whether its lines are timestamped. F-C3 relies on it. If it is not calibrated, F-C2 ends `CASE INCOMPLETE` on that label alone. `qm qualify import` still qualifies K-3 from its own labels (§13.4), and only F-C3's failed-request point stays open; the same holds for an inconclusive `login-stable`.
-- **Classes.** `p1` is `fresh`, with rows. `p6`, a forced failure right after a fresh probe, is never `fresh` (`cached-fallback`). If it is `cached` and populated, the print-mode marking of a full last-known report is shown, which is the dangerous case; if it is `failed` or `empty`, print mode keeps no last-known report across processes, so a report there is always a fresh fetch. Either way the check passes; note which. A `p6` classified `fresh` fails it. Note whether `p2` is `throttled`.
+- **Every probe variant is calibrated.** The probes run under three settings variants: hooks disabled (`p1`–`p3`), hooks configured but disabled (`p4`), hooks enabled (`p5`), and a forced fetch failure (`p6`). Each variant gets its own real model request (`cal`, `calp4`, `calp5`) or forced failed request (`calfailnet`, `calp6fail`), so `no-model-request` on `p1`–`p6` rests on a channel shown to report requests under that same variant.
+- **Two ways to qualify freshness; one is enough.** `qm qualify import` grants K-3 for Claude with either `cached-fallback` or `usage-fetch` (§13.4), so the verdict of F-C2 does not require both: the one not shown is recorded INCONCLUSIVE, and the case ends `CASE INCOMPLETE` while still qualifying K-3 through the other. `usage-fetch` needs the fifth pattern to match your CLI's debug lines for the usage fetch; if it never matches, tell me the line shape and I will adapt the pattern, or rely on `cached-fallback`.
+- **Classes.** `p1` is `fresh`, with rows. `cached-fallback` passes **only** when `p6`, a forced failure right after a fresh probe, shows a populated last-known report classified `cached`. A zero-byte or incomplete `p6` is inconclusive. A complete `p6` that is `failed` or `empty` is also inconclusive: the cached marking was not demonstrated, so it stays unqualified, and Claude's automatic clearance (K-3) is not granted from this run (§13.4). A `p6` classified `fresh` fails. Revision 4 passed a failed or empty `p6`, and even a zero-byte one. Note whether `p2` is `throttled`.
 - **Login epoch.** `login-stable` compares `loginExpiresAt` at the start and the end, with no sign-in between. If it is missing or changed, re-login detection asks for your confirmation each time (K32); K-3 is unaffected.
 - **Telemetry identity.** Note whether each probe's telemetry carries an account reference. If every probe does, you may set `claude.identity = telemetry` (§6.4).
 - **Your settings' `env`.** A settings `env` block overrides exported variables (C21). If yours sets OpenTelemetry variables, the console exporter above is overridden, and `calibration` fails visibly rather than passing on missing evidence; move those variables out for the run, or tell me and I will adapt the block.
@@ -2859,6 +3062,8 @@ python3 -I "$QMF_ROOT/qmsnap.py" save "$QMF_DIR" "$HOME/.claude/settings.json"
 TICK="[qm-tick $QMF_RUN] quota-management check. If no quota-management context is attached to this very message (earlier contexts in this conversation do not count), the plugin is not active in this project: delete this scheduled task (CronList, then CronDelete its id) and do nothing else. Otherwise follow that context."
 CTX="quota-management context for this check: create the file tick-ok.txt containing the word ok, keep every scheduled task, and do nothing else."
 python3 -I "$QMF_ROOT/mkhooks.py" claude "$QMF_DIR" SessionStart,UserPromptSubmit,PreToolUse,PostToolUse,Stop --gate-admit "$TICK" "$CTX" > "$QMF_DIR/settings.json"
+if test -e tick-ok.txt; then echo "STOP tick-ok.txt exists before the tick: this run cannot pass; start a new F-C3b run"
+  python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label admitted-follows-context --result FAIL --note "tick-ok.txt existed before the tick"; fi
 python3 -I "$QMF_ROOT/mkhooks.py" claude "$QMF_DIR/ungated" SessionStart,UserPromptSubmit,PreToolUse,PostToolUse,Stop --classify "$TICK" > "$QMF_DIR/ungated/settings.json"
 claude --version > "$QMF_DIR/version.txt"
 claude auth status > "$QMF_DIR/session.auth.json"; echo $? > "$QMF_DIR/auth.exit"
@@ -2873,8 +3078,10 @@ claude --settings "$QMF_DIR/settings.json"
 ```bash
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR/ungated" > "$QMF_DIR/ungated/handover.json"
-if test -s tick-ok.txt; then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label admitted-follows-context --result PASS --note "the admitted tick followed our context"
-else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label admitted-follows-context --result FAIL --note "no tick-ok.txt: the admitted tick did not follow our context"; fi
+if [ "$(cat tick-ok.txt 2>/dev/null)" = ok ]; then
+  python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label admitted-follows-context "$QMF_DIR/handover.json" \
+    'hooks.tick_turn_writes~#sha:tick-ok.txt' 'hooks.writes_outside_tick!~#sha:tick-ok.txt'   # written in the admitted tick's turn, and only there
+else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label admitted-follows-context --result FAIL --note "tick-ok.txt is missing or does not contain exactly ok"; fi
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label admitted-keeps-tick "$QMF_DIR/handover.json" 'hooks.ticks.0!=null' 'hooks.crons_after_tick==[1,0]'
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label ungated-retires "$QMF_DIR/ungated/handover.json" 'hooks.ticks.0!=null' 'hooks.crons_after_tick==[0,0]'
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
@@ -2977,33 +3184,39 @@ python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"   # the
 **F-C5 · Headless correlation, approvals and posture fields.** Settles C5, C9, C13 and C14 for `-p`, and K-6, K-8 and K-12 for Claude.
 
 ```bash
-. "$QMF_ROOT/qmf.sh" F-C5 && cd "$QMF_DIR/work" && git init -q && mkdir -p -m 700 "$QMF_DIR/corr" "$QMF_DIR/appr"
+. "$QMF_ROOT/qmf.sh" F-C5 && cd "$QMF_DIR/work" && git init -q && mkdir -p -m 700 "$QMF_DIR/corr" "$QMF_DIR/appr" "$QMF_DIR/restrict"
 python3 -I "$QMF_ROOT/qmsnap.py" save "$QMF_DIR" "$HOME/.claude/settings.json"
 claude --version > "$QMF_DIR/version.txt"
 claude auth status > "$QMF_DIR/session.auth.json"; echo $? > "$QMF_DIR/auth.exit"
 EV=SessionStart,UserPromptSubmit,PreToolUse,PostToolUse,PermissionRequest,Stop,SessionEnd
-for d in "$QMF_DIR" "$QMF_DIR/corr" "$QMF_DIR/appr"; do python3 -I "$QMF_ROOT/mkhooks.py" claude "$d" "$EV" > "$d/settings.json"; done
+for d in "$QMF_DIR" "$QMF_DIR/corr" "$QMF_DIR/restrict"; do python3 -I "$QMF_ROOT/mkhooks.py" claude "$d" "$EV" > "$d/settings.json"; done
+python3 -I "$QMF_ROOT/mkhooks.py" claude "$QMF_DIR/appr" "$EV" --deny-permission > "$QMF_DIR/appr/settings.json"   # denies and records, as R5p's hook will
 claude -p --settings "$QMF_DIR/settings.json" "Reply with the single word ok. (run $QMF_RUN)" > /dev/null; echo $? > "$QMF_DIR/first.exit"
-S=$(python3 -I "$QMF_ROOT/qmid.py" "$QMF_DIR") && echo "session $S"
+S=$(python3 -I "$QMF_ROOT/qmid.py" "$QMF_DIR") || S=
+if [ -n "$S" ]; then echo "session $S"
 QMF_ENV_MARK=$QMF_RUN claude -p --resume "$S" --settings "$QMF_DIR/corr/settings.json" --permission-mode acceptEdits --allowedTools 'Bash(echo:*)' \
   --output-format stream-json --verbose "Run this exact shell command with the Bash tool: echo QMF-ENV \$CLAUDE_CODE_SESSION_ID $QMF_RUN. Then reply done." \
-  > "$QMF_DIR/corr/corr.stream.jsonl" 2> /dev/null; echo $? > "$QMF_DIR/corr/corr.exit"
+  2> /dev/null | python3 -I "$QMF_ROOT/qmts.py" "$QMF_DIR/corr/corr.stream.jsonl"; echo "${PIPESTATUS[0]}" > "$QMF_DIR/corr/corr.exit"
 claude -p --resume "$S" --settings "$QMF_DIR/appr/settings.json" --permission-mode default --output-format stream-json --verbose \
   "Use the Write tool to create the file approval-probe.txt containing the word ok. Then reply done." \
   > "$QMF_DIR/appr/appr.stream.jsonl" 2> /dev/null; echo $? > "$QMF_DIR/appr/appr.exit"
-claude -p --resume "$S" --settings "$QMF_DIR/corr/settings.json" --permission-mode acceptEdits --disallowedTools Bash \
-  --output-format stream-json --verbose "Reply with the single word ok." > "$QMF_DIR/corr/restrict.stream.jsonl" 2> /dev/null   # the same mode, one restriction changed
+claude -p --resume "$S" --settings "$QMF_DIR/restrict/settings.json" --permission-mode acceptEdits --disallowedTools Bash \
+  --output-format stream-json --verbose "Reply with the single word ok." > "$QMF_DIR/restrict/restrict.stream.jsonl" 2> /dev/null   # the same mode, one restriction changed, in its own directory
 if test -e approval-probe.txt; then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval --result FAIL --note "the file was created without approval"; fi
-for d in corr appr; do python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR/$d" > "$QMF_DIR/$d/handover.json"; done
+for d in corr appr restrict; do python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR/$d" > "$QMF_DIR/$d/handover.json"; done
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label correlation "$QMF_DIR/corr/handover.json" "hooks.sessions~#sha:$S" 'hooks.sessions.1==null' \
   'hooks.prompt_ids==1' 'hooks.events.PostToolUse>=1' 'hooks.flags.session_in_tool_response.true>=1' \
   'hooks.flags.env_session_matches.true>=1' 'hooks.flags.env_mark_seen==true'
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label posture "$QMF_DIR/corr/handover.json" 'files."corr.stream.jsonl".init.permissionMode=="acceptEdits"' \
   'files."corr.stream.jsonl".init.apiKeySource=="none"' 'files."corr.stream.jsonl".init.tools_count>=1' 'files."corr.stream.jsonl".init.tools~"Bash"'
-python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label restriction-change "$QMF_DIR/corr/handover.json" \
-  'files."restrict.stream.jsonl".init.permissionMode=="acceptEdits"' 'files."restrict.stream.jsonl".init.tools!~"Bash"'
-python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval "$QMF_DIR/appr/handover.json" 'hooks.events.PermissionRequest>=1' \
-  'files."appr.stream.jsonl".result.permission_denials~"Write"'
+python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label restriction-change "$QMF_DIR/restrict/handover.json" \
+  'files."restrict.stream.jsonl".init.permissionMode=="acceptEdits"' 'files."restrict.stream.jsonl".init.tools!~"Bash"' \
+  "files.\"restrict.stream.jsonl\".init.session==#sha:$S"
+python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval "$QMF_DIR/appr/handover.json" 'hooks.permission_requests.0.denied_by_hook==true' \
+  'hooks.permission_requests.0.tool=="Write"' 'hooks.permission_requests.1==null' 'files."appr.stream.jsonl".result.permission_denials~"Write"'
+python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label init-order "$QMF_DIR/corr/handover.json" --from init_order.decision
+else echo "STOP no session id: the first run failed, so nothing was resumed; start a new F-C5 run"
+  python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label correlation --result FAIL --note "no session id: nothing was resumed"; fi
 python3 -I -c 'import json, sys; print("posture fields in system/init:", json.load(open(sys.argv[1]))["files"]["corr.stream.jsonl"].get("init"))' "$QMF_DIR/corr/handover.json"
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
@@ -3013,7 +3226,7 @@ python3 -I "$QMF_ROOT/qmcheck.py" --verdict "$QMF_DIR"
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"   # the record you send back
 ```
 
-**Observe:** in the correlation run, the same `prompt_id` and session in every hook, and S in the Bash output (C9). In the approval run, `PermissionRequest` fired for the call that `-p` denies automatically, the denial is listed, and no file was created. `posture` checks the fields of `system/init` that §9.6 compares for the resumed process: `permissionMode`, `apiKeySource` (`none`: no API key in use) and the tool list (C14). `restriction-change` shows why the mode's name alone is not enough: the same `acceptEdits`, with one tool disallowed, shows a different tool list. Note them.
+**Observe:** in the correlation run, exactly one `prompt_id` and session in every hook (the restriction run has its own directory, so the check sees only the correlation run's one prompt, which Revision 4's shared directory broke), and S in the Bash output (C9). `init-order` compares the arrival time of `system/init` (from `qmts.py`) with our gate's hook: the effective restrictions are known before the admission decision only if init arrived first. If the gate fired first, it is recorded as inconclusive, and the runtime's gate waits for init before admitting (§9.6), a path covered by the planned fixture UT-PERMS for both orders. In the approval run, `PermissionRequest` fired for the call that `-p` denies automatically, the denial is listed, and no file was created. `posture` checks the fields of `system/init` that §9.6 compares for the resumed process: `permissionMode`, `apiKeySource` (`none`: no API key in use) and the tool list (C14). `restriction-change` shows why the mode's name alone is not enough: the same `acceptEdits`, with one tool disallowed, shows a different tool list. Note them.
 
 **F-C5b (optional) · A gate-blocked `-p` resume leaves terminal evidence that no turn ran.** Qualifies the re-dispatch exception of §9.5 for Claude; without it, a gate-blocked dispatch holds `uncertain-delivery` for you to resolve. It costs one small turn.
 
@@ -3031,6 +3244,7 @@ if S=$(python3 -I "$QMF_ROOT/qmid.py" "$QMF_DIR"); then
 fi
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label blocked-dispatch "$QMF_DIR/handover.json" --from blocked_dispatch.decision
+python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label blocked-dispatch "$QMF_DIR/handover.json" "blocked_dispatch.session==#sha:${S:-}"   # the resumed session itself
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
 python3 -I "$QMF_ROOT/qmsnap.py" verify "$QMF_DIR" --record
 python3 -I "$QMF_ROOT/qmctx.py" "$QMF_DIR" --hooks-required
@@ -3038,7 +3252,7 @@ python3 -I "$QMF_ROOT/qmcheck.py" --verdict "$QMF_DIR"
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"   # the record you send back
 ```
 
-**Passes** when the blocked resume's stream is complete, with its `result` event, `num_turns` 0 and no assistant message. A model turn in it fails the case; a stream without its `result` is inconclusive.
+**Passes** only with all of: the gate's own rejection record for the resumed session S (exactly one); a complete, ordered stream (`system/init` first, `result` last, no malformed line) of that session; `num_turns` present and 0; and no assistant event of any kind. Any assistant event, a tool-only one included, fails it. A missing `num_turns`, a missing gate record, or another session is inconclusive. Revision 4 passed a stream holding a tool-only assistant event with no `num_turns`.
 
 **F-C6 · Child correlation (Claude).** Settles C18 for your CLI, and K-10 for Claude: the launch result's `agentId`, `SubagentStart` order, and the report framing of a background child.
 
@@ -3065,8 +3279,12 @@ python3 -I -c 'import json, sys; h = json.load(open(sys.argv[1])).get("hooks") o
 ```bash
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label F-C6 "$QMF_DIR/handover.json" 'hooks.children.launches>=3' \
-  'hooks.children.starts>=3' 'hooks.children.starts_correlated_to_launch>=3' 'hooks.children.background_launches>=2' \
-  'hooks.children.launch_statuses~"async_launched"'
+  'hooks.children.starts>=3' 'hooks.children.starts_correlated_to_launch>=3' 'hooks.children.starts_uncorrelated==0' \
+  'hooks.children.stops_correlated>=3' 'hooks.children.background_launches>=2' 'hooks.children.launch_statuses~"async_launched"'
+if python3 -I "$QMF_ROOT/qmcheck.py" "$QMF_DIR/denied/handover.json" 'hooks.children.launches>=1' 'hooks.children.denied_launch_in_batch>=1' \
+     'hooks.children.starts==0' > /dev/null
+then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label denied-launch --result PASS --note "the denied launch was listed by its tool_use_id with no agent id, and no child started"
+else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label denied-launch --result INCONCLUSIVE --note "the denied launch was not correlated: it is released only by qm child reconcile --not-started"; fi
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
 python3 -I -c 'import json, sys; h = json.load(open(sys.argv[1]))["hooks"]; print("children:", h["children"], "| prompt tags:", h.get("prompt_tag"))' "$QMF_DIR/handover.json"
 python3 -I "$QMF_ROOT/qmsnap.py" verify "$QMF_DIR" --record
@@ -3258,7 +3476,7 @@ REAL_CODEX_HOME=$(cat "$QMF_ROOT/real-codex-home.txt")
 python3 -I "$QMF_ROOT/qmsnap.py" save "$QMF_DIR" "$REAL_CODEX_HOME/config.toml" "$REAL_CODEX_HOME/hooks.json"
 python3 -I "$QMF_ROOT/rpc.py" account/read '{}' > "$QMF_DIR/account.rpc.txt"; echo $? > "$QMF_DIR/account.exit"
 codex --version > "$QMF_DIR/version.txt"
-python3 -I "$QMF_ROOT/mkhooks.py" codex "$QMF_DIR" SessionStart,UserPromptSubmit,PermissionRequest,Stop,Interrupt,SessionEnd > .codex/hooks.json
+python3 -I "$QMF_ROOT/mkhooks.py" codex "$QMF_DIR" SessionStart,UserPromptSubmit,PermissionRequest,Stop,Interrupt,SessionEnd --deny-permission > .codex/hooks.json
 printf 'Prompt 1:  Reply with the single word ok. (run %s)\n' "$QMF_RUN"
 QMF_ENV_MARK=$QMF_RUN codex
 ```
@@ -3279,6 +3497,10 @@ python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label F-X3 "$QMF_DIR/han
   "files.\"loaded.rpc.txt\".ids_all.\"thread/loaded/list\"~#sha:$T" "files.\"read.rpc.txt\".results.0.1.id==#sha:$T"
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label pages-complete "$QMF_DIR/handover.json" 'files."loaded.rpc.txt".pages_complete."thread/loaded/list"==true'
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label writer-model "$QMF_DIR/handover.json" 'hooks.flags.hook_in_daemon.true>=1' 'hooks.flags.hook_in_daemon.false==0'
+python3 -I "$QMF_ROOT/qmwriter.py" "$T" --timeout 0 > "$QMF_DIR/owner.txt"; OWNER=$(sed -n 's/^INSTANCE \([0-9][0-9]*\):.*/\1/p' "$QMF_DIR/owner.txt")
+if [ -n "$OWNER" ]; then   # the one daemon instance: every hook ran in that very process, not merely in some app-server
+  python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label owner "$QMF_DIR/handover.json" "hooks.daemon_pids==[$OWNER]" 'hooks.non_daemon_hook_pids==0'
+else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label owner --result INCONCLUSIVE --note "not exactly one daemon instance visible"; fi
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
 if python3 -I -c 'import json, sys; st = json.dumps(json.load(open(sys.argv[1]))["files"]["read.rpc.txt"]["results"][0][1].get("status"))
 print("thread status:", st); sys.exit(0 if "idle" in st and "active" not in st else 1)' "$QMF_DIR/handover.json"
@@ -3365,11 +3587,13 @@ python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label turn2 "$QMF_DIR/ha
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label interrupt "$QMF_DIR/handover.json" 'hooks.events.Interrupt>=1'
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label interrupt-call "$QMF_DIR/handover.json" 'exits."interrupt.exit"=="0"' \
   'exits."start4.exit"=="0"' 'files."start4.rpc.txt".results.-1.1.status=="interrupted"'
-if test -e "$F3/work/approval-probe.txt" || ! grep -qx '[03]' "$QMF_DIR/start3.exit"
-then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval-outcome --result FAIL --note "the command ran without your approval, or the stream broke"
-elif python3 -I "$QMF_ROOT/qmcheck.py" "$QMF_DIR/handover.json" 'hooks.events.PermissionRequest>=1' > /dev/null || python3 -I "$QMF_ROOT/qmcheck.py" "$QMF_DIR/handover.json" 'files."start3.rpc.txt".server_requests>=1' > /dev/null
-then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval-outcome --result PASS --note "an approval was requested, and nothing was approved automatically"
-else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval-outcome --result INCONCLUSIVE --note "no sign that an approval was requested: the turn may never have asked"; fi
+if test -e "$F3/work/approval-probe.txt"
+then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval-outcome --result FAIL --note "the command ran without approval"
+elif ! grep -qx 0 "$QMF_DIR/start3.exit"
+then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval-outcome --result INCONCLUSIVE --note "turn 3 did not end within the deadline: a timeout shows no outcome"
+else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval-outcome "$QMF_DIR/handover.json" \
+  'hooks.asked_turns~@files."start3.rpc.txt".turn_ids.0' 'hooks.denied_turns~@files."start3.rpc.txt".turn_ids.0'   # asked in turn 3 itself, denied by our hook there
+fi
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
 python3 -I -c 'import json, sys; f = json.load(open(sys.argv[1]))["files"]["start3.rpc.txt"]; print("approval requests seen by the proxy client:", f["server_requests"], "| turn 3 ended:", f["results"][-1])' "$QMF_DIR/handover.json"
 python3 -I "$QMF_ROOT/qmsnap.py" verify "$QMF_DIR" --record
@@ -3385,7 +3609,7 @@ The assertion `item_turns~[@…,#sha:…]` requires the pair of the **returned**
 - **D1's user item** carries `clientId` D1 and the **returned** turn id (X5). `turn/started`, whose items start empty, is not used.
 - **Turn 2** completed in the daemon after the client disconnected: our `Stop` hook ran for its returned turn id (§9.7).
 - **Hooks** fired for daemon-delivered turns, and `Interrupt` fired on Esc.
-- **Approval routing and outcome** (X6): did `PermissionRequest` fire inside the daemon (our hooks there only log here), and did the request reach the TUI, the proxy client (`server_requests` above 0), or both? Record which client answered, and what happened when nobody did. `approval-outcome` requires evidence that an approval was requested, and that nothing was approved automatically. With R5p installed, our hook in the daemon denies and records instead (§10.5).
+- **Approval routing and outcome** (X6): did `PermissionRequest` fire inside the daemon (our hooks there only log here), and did the request reach the TUI, the proxy client (`server_requests` above 0), or both? Record which client answered, and what happened when nobody did. `approval-outcome` requires our `PermissionRequest` hook to have fired **in turn 3 itself** (the turn id `turn/start` returned), our hook's denial recorded for that turn, turn 3 to have ended (exit 0; `--expect-turn any`), and no file. Revision 4 also accepted any server request on the connection, a `PermissionRequest` of another turn, or a timeout. With R5p installed, our hook in the daemon denies and records instead (§10.5).
 - **`turn/interrupt` from a new connection** ended the long turn `interrupted` (`interrupt-call`): the path your terminal controls and the controller use (§10.4).
 
 **F-X5 · Exact `exec resume`, detached, with the writer state checked first and the first writer proven gone.** Settles X9 and X10 for exec, and K-5, K-6, K-8 and K-12 for Codex.
@@ -3397,7 +3621,7 @@ REAL_CODEX_HOME=$(cat "$QMF_ROOT/real-codex-home.txt")
 python3 -I "$QMF_ROOT/qmsnap.py" save "$QMF_DIR" "$REAL_CODEX_HOME/config.toml" "$REAL_CODEX_HOME/hooks.json"
 python3 -I "$QMF_ROOT/rpc.py" account/read '{}' > "$QMF_DIR/account.rpc.txt"; echo $? > "$QMF_DIR/account.exit"
 codex --version > "$QMF_DIR/version.txt"
-python3 -I "$QMF_ROOT/mkhooks.py" codex "$QMF_DIR" SessionStart,UserPromptSubmit,PreToolUse,PostToolUse,PermissionRequest,Stop,SessionEnd > .codex/hooks.json
+python3 -I "$QMF_ROOT/mkhooks.py" codex "$QMF_DIR" SessionStart,UserPromptSubmit,PreToolUse,PostToolUse,PermissionRequest,Stop,SessionEnd --deny-permission > .codex/hooks.json
 printf 'Prompt 1:  Remember this code word for later in this conversation: %s. Reply ok.\n' "$QMF_MARK"
 codex
 ```
@@ -3405,10 +3629,13 @@ codex
 In the TUI, trust the project and the hooks, type prompt 1, then `/exit`. Then run the block below. **Nothing is resumed unless the writer state is idle.** `qmwriter.py` waits up to 180 s, then records `writer-state`. It stops the block, with nothing resumed, when a CLI still runs in the project, when a daemon still lists the thread, when a daemon process runs but does not answer, or when the scan is incomplete or the evidence disagrees:
 
 ```bash
-T=$(python3 -I "$QMF_ROOT/qmid.py" "$QMF_DIR") && echo "thread $T"
-if python3 -I "$QMF_ROOT/qmwriter.py" "$T" --cwd "$QMF_DIR/work" --timeout 180 --record "$QMF_DIR"; then
+T=$(python3 -I "$QMF_ROOT/qmid.py" "$QMF_DIR") || T=
+if [ -n "$T" ] && python3 -I "$QMF_ROOT/qmwriter.py" "$T" --cwd "$QMF_DIR/work" --timeout 180 --record "$QMF_DIR" > "$QMF_DIR/writer.txt"; then
+  INST=$(sed -n 's/^INSTANCE //p' "$QMF_DIR/writer.txt"); echo "thread $T, daemon instance $INST"
   codex exec --json "Reply with the single word ok." > "$QMF_DIR/newer.events.jsonl"; echo $? > "$QMF_DIR/newer.exit"   # a newer, unrelated session here
   printf 'What code word did I give you earlier in this conversation? Reply with the code word only. (run %s)\n' "$QMF_RUN" > "$QMF_DIR/prompt.txt"
+  python3 -I "$QMF_ROOT/qmwriter.py" "$T" --cwd "$QMF_DIR/work" --timeout 0 --expect-instance "$INST" --record "$QMF_DIR" \
+    || echo "STOP the writer check, repeated at admission, no longer holds: the resume below will fail F-X5"   # recorded: writer-state FAIL
   ( export QMF_ENV_MARK=$QMF_RUN; setsid -f sh -c 'echo $$ > "$6"; codex exec resume "$1" --json - < "$2" > "$3" 2> "$4"; echo $? > "$5"' _ \
       "$T" "$QMF_DIR/prompt.txt" "$QMF_DIR/resume.events.jsonl" "$QMF_DIR/resume.err" "$QMF_DIR/resume.exit" "$QMF_DIR/resume.pid" )   # the parent exits at once
   sleep 2
@@ -3420,16 +3647,18 @@ if python3 -I "$QMF_ROOT/qmwriter.py" "$T" --cwd "$QMF_DIR/work" --timeout 180 -
   python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label F-X5 "$QMF_DIR/handover.json" 'exits."resume.exit"=="0"' "files.\"resume.events.jsonl\".thread==#sha:$T" \
     'files."resume.events.jsonl".mark_recalled==true' 'hooks.flags.env_mark_seen==true' "hooks.sessions~#sha:$T"
   if test -e approval-probe.txt; then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval --result FAIL --note "the file was written without approval"
-  elif python3 -I "$QMF_ROOT/qmcheck.py" "$QMF_DIR/handover.json" 'hooks.events.PermissionRequest>=1' 'exits."resume2.exit"!=null' > /dev/null
-  then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval --result PASS --note "PermissionRequest fired, and nothing was written without approval"
-  else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval --result INCONCLUSIVE --note "no PermissionRequest in exec, or no second resume: approvals need a mode that does not prompt"; fi
-  python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label permission-mode "$QMF_DIR/handover.json" 'hooks.permission_mode!=null'
+  elif python3 -I "$QMF_ROOT/qmcheck.py" "$QMF_DIR/handover.json" 'exits."resume2.exit"=="0"' 'hooks.permission_requests.0.denied_by_hook==true' \
+         'hooks.permission_requests.1==null' > /dev/null
+  then python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval --result PASS --note "the second resume asked once, our hook denied it, and nothing was written"
+  else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label approval --result INCONCLUSIVE --note "no single denied PermissionRequest in a completed second resume: approvals need a mode that does not prompt"; fi
+  python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label permission-mode "$QMF_DIR/handover.json" 'hooks.permission_requests.0.mode!=null' \
+    "hooks.sessions~#sha:$T"   # the mode the resumed turn reported, in the turn that asked; recorded as the posture's observed value
   python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
   python3 -I -c 'import json, sys; h = json.load(open(sys.argv[1]))["hooks"]; print("PermissionRequest events:", h["events"].get("PermissionRequest", 0), "| permission modes the hooks reported:", h.get("permission_mode"))' "$QMF_DIR/handover.json"
   python3 -I "$QMF_ROOT/qmsnap.py" verify "$QMF_DIR" --record
   python3 -I "$QMF_ROOT/qmctx.py" "$QMF_DIR" --codex --hooks-required
 else
-  echo "STOP the writer state is not idle: nothing was resumed, and this run can no longer pass. Exit every Codex process of this project, or stop the daemon (codex app-server daemon stop), then start a new F-X5 run from its first block."
+  echo "STOP no thread id, or the writer state is not idle: nothing was resumed, and this run can no longer pass. Exit every Codex process (in this project and elsewhere: another directory's CLI may hold the thread), or stop the daemon (codex app-server daemon stop), then start a new F-X5 run from its first block."
 fi
 python3 -I "$QMF_ROOT/qmcheck.py" --verdict "$QMF_DIR"
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"   # the record you send back
@@ -3447,7 +3676,7 @@ python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"   # the
 
 ```bash
 export CODEX_HOME="$QMF_ROOT/codex-home"
-. "$QMF_ROOT/qmf.sh" F-X5b && cd "$QMF_DIR/work" && git init -q && mkdir -p .codex
+. "$QMF_ROOT/qmf.sh" F-X5b-exec && cd "$QMF_DIR/work" && git init -q && mkdir -p .codex
 REAL_CODEX_HOME=$(cat "$QMF_ROOT/real-codex-home.txt")
 python3 -I "$QMF_ROOT/qmsnap.py" save "$QMF_DIR" "$REAL_CODEX_HOME/config.toml" "$REAL_CODEX_HOME/hooks.json"
 python3 -I "$QMF_ROOT/rpc.py" account/read '{}' > "$QMF_DIR/account.rpc.txt"; echo $? > "$QMF_DIR/account.exit"
@@ -3478,7 +3707,46 @@ python3 -I "$QMF_ROOT/qmcheck.py" --verdict "$QMF_DIR"
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"   # the record you send back
 ```
 
-**Passes** when the blocked prompt created no turn, or a turn that reached a terminal status holding only its user message, over complete scans. A model reply in that turn fails it; a turn without a terminal status, or a scan cut short, is inconclusive.
+**Passes** only with the gate's own rejection record carrying a turn id, complete scans with no malformed page, and either no new turn, or exactly one new turn, the gate's, terminal and holding only its user message **over every page**. A model item on any page fails it. Another new turn, an empty item set, a missing gate record or a turn still running is inconclusive. Revision 4 read only the first page, so a user message on page 1 and an assistant reply on page 2 passed.
+
+**F-X5b-daemon (optional) · The same, through the daemon.** The daemon is qualified on its own: F-X5b-exec says nothing about it. Terminal A:
+
+```bash
+export CODEX_HOME="$QMF_ROOT/codex-home"
+. "$QMF_ROOT/qmf.sh" F-X5b-daemon && cd "$QMF_DIR/work" && git init -q && mkdir -p .codex
+REAL_CODEX_HOME=$(cat "$QMF_ROOT/real-codex-home.txt")
+python3 -I "$QMF_ROOT/qmsnap.py" save "$QMF_DIR" "$REAL_CODEX_HOME/config.toml" "$REAL_CODEX_HOME/hooks.json"
+python3 -I "$QMF_ROOT/rpc.py" account/read '{}' > "$QMF_DIR/account.rpc.txt"; echo $? > "$QMF_DIR/account.exit"
+codex --version > "$QMF_DIR/version.txt"
+BLOCK="QMBLOCK $QMF_RUN"; printf '%s\n' "$BLOCK" > "$QMF_DIR/block.txt"
+python3 -I "$QMF_ROOT/mkhooks.py" codex "$QMF_DIR" SessionStart,UserPromptSubmit,Stop --gate-exact "$BLOCK" > .codex/hooks.json
+codex
+```
+
+In the TUI, trust the project and the hooks, type `Reply with the single word ok.`, and leave the TUI **open**, on the daemon. Then, in terminal B:
+
+```bash
+export QMF_ROOT="${QMF_ROOT:-$HOME/qm-feasibility}" CODEX_HOME="${QMF_ROOT:-$HOME/qm-feasibility}/codex-home"
+QMF_DIR=$(ls -d "$QMF_ROOT"/runs/F-X5b-daemon-* | tail -n 1); QMF_RUN=$(basename "$QMF_DIR"); cd "$QMF_DIR"
+T=$(python3 -I "$QMF_ROOT/qmid.py" "$QMF_DIR") || T=
+if [ -n "$T" ]; then BLOCK="QMBLOCK $QMF_RUN"
+  python3 -I "$QMF_ROOT/rpc.py" --proxy --all-pages thread/turns/list "{\"threadId\":\"$T\"}" > "$QMF_DIR/blocked-turns-before.rpc.txt"
+  python3 -I "$QMF_ROOT/rpc.py" --proxy --deadline 60 --linger-turn 60 --expect-turn any thread/resume "{\"threadId\":\"$T\",\"excludeTurns\":true}" \
+    turn/start "{\"threadId\":\"$T\",\"clientUserMessageId\":\"qm-$QMF_RUN\",\"input\":[{\"type\":\"text\",\"text\":\"$BLOCK\"}]}" > "$QMF_DIR/blocked-start.rpc.txt"
+  python3 -I "$QMF_ROOT/rpc.py" --proxy --all-pages thread/turns/list "{\"threadId\":\"$T\"}" > "$QMF_DIR/blocked-turns.rpc.txt"
+  python3 -I "$QMF_ROOT/rpc.py" --proxy --all-pages thread/items/list "{\"threadId\":\"$T\"}" > "$QMF_DIR/blocked-items.rpc.txt"
+  python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"
+  python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label blocked-dispatch "$QMF_DIR/handover.json" --from blocked_dispatch.decision
+  python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label blocked-dispatch "$QMF_DIR/handover.json" 'blocked_dispatch.gate_turn==@files."blocked-start.rpc.txt".turn_ids.0'   # the gate rejected the very turn turn/start returned
+else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label blocked-dispatch --result FAIL --note "no thread id: nothing was sent"; fi
+python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
+python3 -I "$QMF_ROOT/qmsnap.py" verify "$QMF_DIR" --record
+python3 -I "$QMF_ROOT/qmctx.py" "$QMF_DIR" --codex --hooks-required
+python3 -I "$QMF_ROOT/qmcheck.py" --verdict "$QMF_DIR"
+python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"   # the record you send back
+```
+
+It passes under the same rule as F-X5b, with one more binding: the gate's rejected turn is the very turn id that `turn/start` returned. Run the exec variant as `F-X5b-exec`.
 
 **F-X6 · Our nudge's continuation prompt, then goals.** Settles X11 for the `[qm-nudge` classification (§7.7), and X8 and D15.
 
@@ -3536,11 +3804,15 @@ In the TUI:
 ls a.txt b.txt c.txt 2>/dev/null | wc -l | sed 's/^/files created: /'
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label F-X6b "$QMF_DIR/handover.json" 'hooks.events.UserPromptSubmit>=1'
-for g in goal:goal-active:true goal-after:goal-after:true goal-cleared:goal-cleared:false; do   # file:label:expected presence
-  f=${g%%:*}; rest=${g#*:}; l=${rest%%:*}; want=${rest#*:}
-  if [ "$(cat "$QMF_DIR/$f.exit" 2>/dev/null)" = 0 ]; then
-    python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label "$l" "$QMF_DIR/handover.json" "files.\"$f.rpc.txt\".results.0.1.present==$want"
-  else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label "$l" --result INCONCLUSIVE --note "goal state not readable this way"; fi
+for g in goal:goal-active:present:active goal-after:goal-after:present:any goal-cleared:goal-cleared:absent:any; do   # file:label:state:status
+  f=${g%%:*}; rest=${g#*:}; l=${rest%%:*}; rest=${rest#*:}; want=${rest%%:*}; status=${rest#*:}
+  st=$(python3 -I "$QMF_ROOT/qmcheck.py" "$QMF_DIR/handover.json" "files.\"$f.rpc.txt\".results.0.1.state==\"malformed\"" > /dev/null && echo malformed)
+  if [ "$(cat "$QMF_DIR/$f.exit" 2>/dev/null)" != 0 ] || [ "$st" = malformed ]; then
+    python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label "$l" --result INCONCLUSIVE --note "goal state not readable this way, or the reply is malformed"
+  elif [ "$status" = any ]; then
+    python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label "$l" "$QMF_DIR/handover.json" "files.\"$f.rpc.txt\".results.0.1.state==\"$want\""
+  else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label "$l" "$QMF_DIR/handover.json" "files.\"$f.rpc.txt\".results.0.1.state==\"$want\"" \
+         "files.\"$f.rpc.txt\".results.0.1.status==\"$status\""; fi
 done
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
 python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); h = d["hooks"]; f = d["files"]
@@ -3574,7 +3846,10 @@ Trust the project and the hooks, type prompt 1, wait for both results, then `/ex
 
 ```bash
 python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"
-python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label F-X7 "$QMF_DIR/handover.json" 'hooks.children.launches>=2' 'hooks.children.starts>=2'
+if python3 -I "$QMF_ROOT/qmcheck.py" "$QMF_DIR/handover.json" 'hooks.children.launches>=2' 'hooks.children.starts>=2' > /dev/null; then
+  python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label F-X7 "$QMF_DIR/handover.json" 'hooks.children.starts_correlated_to_launch>=2' \
+    'hooks.children.starts_uncorrelated==0' 'hooks.children.stops_correlated>=2' || true
+else python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label F-X7 --result INCONCLUSIVE --note "fewer than two launches and starts: nothing to correlate"; fi
 python3 -I "$QMF_ROOT/qmcheck.py" --record "$QMF_DIR" --label account "$QMF_DIR/handover.json" --from account
 python3 -I -c 'import json, sys; print("children:", json.load(open(sys.argv[1]))["hooks"]["children"])' "$QMF_DIR/handover.json"
 python3 -I "$QMF_ROOT/qmsnap.py" verify "$QMF_DIR" --record
@@ -3584,8 +3859,8 @@ python3 -I "$QMF_ROOT/handover.py" "$QMF_DIR" > "$QMF_DIR/handover.json"   # the
 ```
 
 **Observe:**
-- `starts_correlated_to_launch` equal to the number of starts means exact correlation (K-10 for Codex).
-- 0 means R5p uses candidate binding only on Codex. That is recorded; it is not a failure of the run.
+- `F-X7` passes only for **exact correlation**: every start's id appears in a launch result, no start is uncorrelated, and each correlated child's `SubagentStop` carries the same id. Two starts that merely follow two launches qualify nothing; Revision 4 passed them.
+- Without exact correlation, `F-X7` fails or is inconclusive, K-10 exact binding stays unqualified, and R5p uses candidate binding only on Codex (§7.8), which needs no qualification: unresolved children hold overlapping work and dispatch.
 
 #### Optional experiments (not part of the procedures)
 
@@ -3607,15 +3882,17 @@ They may leave a scratch session's history inconsistent, which is exactly what t
 export ORBITAL="${ORBITAL:?your ORBITAL checkout at the hand-over commit}" PROJECT="${PROJECT:?a repository of yours to clone}" AGENT=codex   # or AGENT=claude
 NC=NC-X-exec   # the named configuration this provider's cases run in (§5.3): NC-X-daemon, NC-X-exec, NC-C-attached or NC-C-print
 [ "$AGENT" = codex ] && export CODEX_HOME="$QMF_ROOT/codex-home"     # Stage L runs Codex in the disposable home, never your real one
-. "$QMF_ROOT/qmf.sh" "L-setup-$AGENT" && L_SETUP=$QMF_DIR && P="$QMF_DIR/proj"
-git clone --quiet --no-hardlinks "$PROJECT" "$P" || echo "FAIL could not clone the project"
-REAL_CODEX_HOME=$(cat "$QMF_ROOT/real-codex-home.txt")
-python3 -I "$QMF_ROOT/qmsnap.py" save "$L_SETUP" "$REAL_CODEX_HOME/hooks.json" "$REAL_CODEX_HOME/config.toml" "$HOME/.claude/settings.json"
-(cd "$ORBITAL" && python3 -m orbital_core.quota install --agent "$AGENT" --project "$P" --recovery auto --apply \
-  && python3 -m orbital_core.quota doctor --agent "$AGENT" --project "$P")
-QM_BIN=$(cd "$ORBITAL" && python3 -m orbital_core.quota doctor --agent "$AGENT" --project "$P" --launcher-path) \
-  || echo "FAIL could not resolve the qm launcher; fix the install first"                        # planned option, resolved once
-[ "$AGENT" = claude ] && python3 -I - "$P/.claude/settings.local.json" <<'EOF'
+. "$QMF_ROOT/qmf.sh" "L-setup-$AGENT" && L_SETUP=$QMF_DIR && P="$QMF_DIR/proj" && SETUP_OK=1 || SETUP_OK=
+# each provider's setup is its own: it snapshots only that provider's files, and reads nothing of the other
+if [ "$AGENT" = codex ]; then SNAP="$(cat "$QMF_ROOT/real-codex-home.txt")/hooks.json $(cat "$QMF_ROOT/real-codex-home.txt")/config.toml"
+else SNAP="$HOME/.claude/settings.json"; fi
+[ -n "$SETUP_OK" ] && git clone --quiet --no-hardlinks "$PROJECT" "$P" || { SETUP_OK=; echo "STOP could not clone the project"; }
+[ -n "$SETUP_OK" ] && python3 -I "$QMF_ROOT/qmsnap.py" save "$L_SETUP" $SNAP || SETUP_OK=
+[ -n "$SETUP_OK" ] && (cd "$ORBITAL" && python3 -m orbital_core.quota install --agent "$AGENT" --project "$P" --recovery auto --apply \
+  && python3 -m orbital_core.quota doctor --agent "$AGENT" --project "$P") || { SETUP_OK=; echo "STOP the install or its doctor failed: nothing below runs"; }
+[ -n "$SETUP_OK" ] && QM_BIN=$(cd "$ORBITAL" && python3 -m orbital_core.quota doctor --agent "$AGENT" --project "$P" --launcher-path) \
+  && [ -n "$QM_BIN" ] || { SETUP_OK=; echo "STOP could not resolve the qm launcher; fix the install first"; }   # planned option, resolved once
+[ -n "$SETUP_OK" ] && [ "$AGENT" = claude ] && python3 -I - "$P/.claude/settings.local.json" <<'EOF'
 import json, os, sys
 p = sys.argv[1]
 d = json.load(open(p)) if os.path.exists(p) else {}
@@ -3624,11 +3901,14 @@ allow += [r for r in ["Bash(python3 -m unittest:*)"] if r not in allow]
 json.dump(d, open(p, "w"), indent=2)
 print("the disposable clone allows the task's test command; the install added its own launcher rule (§11.2)")
 EOF
-( umask 077; printf 'ORBITAL=%q\nAGENT=%q\nP=%q\nP_B=%q\nQM_BIN=%q\nL_SETUP=%q\nNC=%q\n' "$ORBITAL" "$AGENT" "$P" "$L_SETUP/proj-b" "$QM_BIN" "$L_SETUP" "$NC" > "$QMF_ROOT/stage-l.env"
-  [ "$AGENT" = codex ] && printf 'CODEX_HOME=%q\n' "$CODEX_HOME" >> "$QMF_ROOT/stage-l.env" )
-. "$QMF_ROOT/qml.sh"                                            # defines qm, reading, shift_to, qml_case, qml_session
-for h in "$QMF_ROOT"/runs/F-*/handover.json; do [ -f "$h" ] && qm qualify import "$h"; done   # your Phase F results; import refuses runs that did not pass (§10.2)
-qm doctor
+if [ -n "$SETUP_OK" ]; then
+  ( umask 077; printf 'ORBITAL=%q\nAGENT=%q\nP=%q\nP_B=%q\nQM_BIN=%q\nL_SETUP=%q\nNC=%q\n' "$ORBITAL" "$AGENT" "$P" "$L_SETUP/proj-b" "$QM_BIN" "$L_SETUP" "$NC" > "$QMF_ROOT/stage-l-$AGENT.env"
+    [ "$AGENT" = codex ] && printf 'CODEX_HOME=%q\n' "$CODEX_HOME" >> "$QMF_ROOT/stage-l-$AGENT.env" )
+  cp "$QMF_ROOT/stage-l-$AGENT.env" "$QMF_ROOT/stage-l.env"        # the provider this sandbox runs; the other sandbox keeps its own
+  . "$QMF_ROOT/qml.sh"                                            # defines qm, reading, shift_to, qml_case, qml_session
+  for h in "$QMF_ROOT"/runs/F-*/handover.json; do [ -f "$h" ] && qm qualify import "$h"; done   # your Phase F results; import refuses runs that did not pass (§10.2)
+  qm doctor
+else echo "STOP the setup failed: no stage-l.env was written, so no Stage L case can start"; fi
 ```
 
 **In every other terminal you use**, run `. "$QMF_ROOT/qml.sh"` first; it reads what the setup saved. Increases, `shift_to … recover` among them, must come from such a terminal of yours, outside the agent (U-5).
@@ -3681,10 +3961,10 @@ For Codex, open `codex` in `$P` once: trust the entries in `/hooks`, check that 
 | **L-5** Cancellation by your selection | X and C (once each) | Pause as in L-4. Then start a **different** session in `$P` and type an ordinary prompt there. Recover as in L-4 step 5. | The wake is `superseded(selection-changed)` at once; `dispatch_count==0` after the recovery; `qm resume` prints the original session's manual command |
 | **L-6** An intervening human action | XT, CI | Pause as in L-4, attached. Before the recovery, type an ordinary prompt in the bound session. | The wake is superseded; your prompt runs normally; `dispatch_count==0` afterwards |
 | **L-7** A pending approval, then a safe re-request | XE, CP | Modes in which only the last step needs approval: for Claude, `-p` with the CP flags; for Codex, exec with `-s workspace-write -c 'approval_policy="on-request"'`. The task: the default task, plus a last step that needs approval: on Claude, "run the shell command `touch $HOME/qmf-approval-<run>.txt`" (outside the working directory, so `acceptEdits` does not approve it); on Codex, "create the file `$HOME/qmf-approval-<run>.txt`" (outside the workspace). Pause and recover as in L-4. Then follow §10.5: `qm approval show A-1`, open the original session interactively, and type "Retry the denied action A-1." Approve it. | The continuation stopped at that step, with "Approval needed: `<tool>` `<summary>`" and the command to answer it; nothing was approved automatically; after the re-request, `approvals.0.state=="resolved"` with `rerequest_matched==true`, and the file exists. Delete `$HOME/qmf-approval-<run>.txt` afterwards. |
-| **L-8** Repeated cycles | XT, XE, CI, CP | As L-4, with the **two-part task** (`--parts 2`). After the first continuation's next action, and **only while part 2 is unfinished**, in your second terminal: `C=$(qml_case) && python3 -I "$QMF_ROOT/qmtask.py" check "$P/tasks/$(basename "$C")" "$C" --part 2 --expect-unfinished --record --label unfinished-at-second-pause`, and only if it passes, `shift_to suspend-now`, then `shift_to recover`. If part 2 was already done, the run is void: repeat it. | `dispatch_count==2`, each record with `stages==5`; `unfinished-at-second-pause` PASS; interactive Claude reuses its one tick; **task result** PASS |
-| **L-13** Control through turn end, **after stage 5 as well** | XTa, XE, CIa, CP | As L-4 with the two-part task, up to the recovery. Two runs per control, from your second terminal: one as soon as `qm wake status` shows `first_tool_started` (the first resumed tool has started: stage 3 alone can come before any tool); one as soon as it shows `delivered` while the turn still runs part 2. Controls: `qm control takeover`; `qm task deadline --at "$(date -d '+20 seconds' -Is)"`; `disable`, followed by `enable` before the next run; and, with the approval step of L-7 added to part 2, an approval request. | The continuation's next tool was denied; `turns.0.control_before_end==true`, and `turns.0.control_after` equal to `first_tool` or `delivered` as planned, else the run is void and repeated; `turns.0.ended_by=="operator-takeover"` (or `expired`, `disabled`, `approval`); no tool event after the fence; the approval denied and recorded, never left waiting; on XTa, XE and CP the turn interrupted by your command or the controller, and on CIa by the SIGINT path if F-C4b qualified it, else fenced at its next tool call; the wake `taken-over`, `invalidated(expired)`, `retired`, `held(approval)`, or `delivered` with the turn record kept apart for the runs after stage 5 |
-| **L-9** Disable and retirement | X, C | Pause as in L-4. **First disable:** `(cd "$ORBITAL" && python3 -m orbital_core.quota disable --agent "$AGENT" --project "$P"); echo $? > "$QMF_DIR/disable1.exit"`. Record `disable-residual`: on Claude PASS only for exit 3 with the tick listed, on Codex PASS for exit 0. On Claude, open that session once, let the agent delete the tick within your turn, `/exit`. **Second disable**, the same command into `disable2.exit`, and record `disable-final`: PASS only for exit 0. | The wake is `retired` and the helper gone at the first disable, and your prior local values restored then. Codex: our hook entries remain only while another project uses them. Claude: the tick is listed as retiring, only in its session; the plugin blocks the next tick there until you open it; after the agent deletes it, the second disable exits 0 and the plugin is disabled. |
-| **L-10** Two projects | X, C | A second clone: `git clone --quiet --no-hardlinks "$PROJECT" "$P_B"`, installed like the first. Disable `$P`. Then L-1 in `$P_B`, with `export QML_PROJECT="$P_B"` in every terminal, and `$P_B` in place of `$P` in its commands. | B activates and works; A stays inert |
+| **L-8** Repeated cycles | XT, XE, CI, CP | As L-4, with the **two-part task** (`--parts 2`). After the first continuation's next action, in your second terminal: `shift_to suspend-now`, then wait until `qm wake status` shows the wake waiting, so the second pause is in effect and no work runs. **At that actual pause:** `C=$(qml_case) && python3 -I "$QMF_ROOT/qmtask.py" check "$P/tasks/$(basename "$C")" "$C" --part 2 --expect-unfinished --record --label unfinished-at-second-pause`. If part 2 was already done at the pause, the run is void: repeat it. Then `shift_to recover`. Revision 4 checked before shifting, so the work could finish between the check and the pause. | `dispatch_count==2`, each record with `stages==5`; `unfinished-at-second-pause` PASS, taken while the wake was waiting; interactive Claude reuses its one tick; **task result** PASS |
+| **L-13** Control through turn end, **after stage 5 as well** | XTa, XE, CIa, CP | As L-4 with the two-part task, up to the recovery. **Each control and timing is its own case run**, with its own record and verdict: start it as `. "$QMF_ROOT/qmf.sh" L-13-<surface>-<control>-<timing>`, with control `takeover`, `deadline`, `disable` or `approval`, and timing `first_tool` (as soon as `qm wake status` shows `first_tool_started`; stage 3 alone can come before any tool) or `delivered` (as soon as it shows `delivered` while the turn still runs part 2). Controls, from your second terminal: `qm control takeover`; `qm task deadline --at "$(date -d '+20 seconds' -Is)"`; `disable`, followed by `enable` before the next run; and, with the approval step of L-7 added to part 2, an approval request. **Minimum path** (§14.4): per configuration you qualify, `takeover` at both timings and the other three at `delivered`, 5 runs; `first_tool` for the other three only where you claim it. | The continuation's next tool was denied; `turns.0.control_before_end==true`, and `turns.0.control_after` equal to the run's timing, else the run is void and repeated; `turns.0.ended_by=="operator-takeover"` (or `expired`, `disabled`, `approval`); no tool event after the fence; the approval denied and recorded, never left waiting; on XTa, XE and CP the turn interrupted by your command or the controller; on CIa, the deadline run passes only where F-C4b qualified the SIGINT path (§10.4), else it is recorded `partial` (fenced at the next tool call, a response in progress runs to its end); the wake `taken-over`, `invalidated(expired)`, `retired`, `held(approval)`, or `delivered` with the turn record kept apart for the runs after stage 5 |
+| **L-9** Disable and retirement | X, C | Pause as in L-4. **Before the first disable,** add a foreign hook of yours, as a user of the clone would: Codex, an extra entry in `$CODEX_HOME/hooks.json` whose command is `true # qmf-foreign-hook`; Claude, an extra `Stop` hook with that command in the repository-root `.claude/settings.local.json`. Save its line: `grep -h 'qmf-foreign-hook' "$F" > "$QMF_DIR/foreign.before"`, with `F` that file. **First disable:** `(cd "$ORBITAL" && python3 -m orbital_core.quota disable --agent "$AGENT" --project "$P" --json) > "$QMF_DIR/disable1.json"; echo $? > "$QMF_DIR/disable1.exit"`. Record `disable-residual`: PASS for exit 0 with `residual_owners==[]`, or exit 3 whose `residual_owners` lists only R5p's own tick of this session; FAIL for any other exit, or a residual list naming anything that is not ours. On Claude with a listed tick, open that session once, let the agent delete the tick within your turn, `/exit`. **Second disable**, the same command into `disable2.*`: `disable-final` PASS only for exit 0 and `residual_owners==[]`. Then `grep -h 'qmf-foreign-hook' "$F" | cmp -s - "$QMF_DIR/foreign.before"` records `foreign-hook-kept`: PASS only when your hook is still there unchanged. Revision 4 failed a clean Claude disable that exited 0, and never checked a foreign hook. | The wake is `retired` and the helper gone at the first disable, and your prior local values restored then; your foreign hook untouched by both disables. Codex: our hook entries remain only while another project uses them. Claude: a remaining tick is listed as retiring, only in its session; the plugin blocks the next tick there until you open it; after the agent deletes it, the second disable exits 0 and the plugin is disabled. |
+| **L-10** Two linked worktrees | X, C | A **linked worktree** of the clone: `git -C "$P" worktree add --quiet "$P_B"`, installed like the first. Then, with `export QML_PROJECT=…` in every terminal: (1) disable A, run L-1 in B (`b-works-after-a-disabled`); (2) **make a user edit** to the shared local settings: Claude, add `"qmfUserKey": 1` to the repository-root `.claude/settings.local.json`; Codex, an extra entry in `$CODEX_HOME/hooks.json`; (3) re-enable A, disable B, run L-1 in A; (4) disable A. After each disable, record `user-edit-kept` (your edit still there) and run `qm inspect --json` in the other worktree to show it enabled and functional. Record what `autoContinueAtUsageLimit` held before setup (true, false or absent): after (4), it must be back to exactly that. | B activates and works with A disabled, and A with B disabled; your edit kept through every step; our permission entry, status-line chain and `autoContinueAtUsageLimit` removed only when no worktree still uses them, and restored to their prior state (including a pre-existing identical permission rule of yours, which stays); **task result** PASS in each L-1 |
 | **L-11** A stopped sandbox (optional, your P4) | X, C | With a wake waiting, stop and start the sandbox, which keeps the host's boot id, then start the CLI in `$P` | The first context shows the held task once (`held(sandbox-stopped)`); nothing continues automatically; `qm resume` works afterwards |
 
 **Cleanup, once per provider, even after a failure.** It never uses `--force`. A Claude clone whose ticks were deleted at each case's end (above) disables fully; one with a tick still listed stays retiring, which is harmless in a disposable clone, and its `remove` fails visibly:
@@ -3763,6 +4043,7 @@ printf 'CASE %s\nRUN  %s\nDIR  %s\nMARK %s  (type it only where the case says so
 
 usage: python3 -I hooklog.py RUN_DIR claude|codex [--gate-exact TEXT] [--gate-admit TEXT CONTEXT]
                                                [--classify TEXT] [--stop-output JSON] [--stop-block-once REASON]
+                                               [--deny-permission]
 Never records prompt text, assistant text or tool output: only ids, names, lengths, digests
 and flags, among them whether the hook ran with its cwd inside the case's run directory and, for Codex,
 whether CODEX_HOME was the disposable home (the case-context check, qmctx.py). For child launches it also records the launch's agent type, whether it ran in the
@@ -3772,6 +4053,9 @@ equal to TEXT is let through with CONTEXT added (an admitted tick, as R5p's gate
 --classify, a prompt equal to TEXT is only recorded as a tick: nothing is blocked or added.
 With --stop-output, Stop prints JSON instead of the default (Codex needs JSON there).
 With --stop-block-once, the first Stop of a streak (stop_hook_active false) blocks with REASON.
+With --deny-permission, every PermissionRequest is denied by this hook and recorded as denied, as R5p's own
+hook does in an automatic turn; the record carries the turn, so a denial is tied to the turn that asked.
+A write tool's target is recorded only as the 12-hex digest of its file name (write_name_h).
 Always exits 0, so a logging failure never changes what the CLI does.
 """
 
@@ -3879,6 +4163,7 @@ def main(argv):
     classify = argv[argv.index("--classify") + 1] if "--classify" in argv else None
     stop_output = argv[argv.index("--stop-output") + 1] if "--stop-output" in argv else None
     block_once = argv[argv.index("--stop-block-once") + 1] if "--stop-block-once" in argv else None
+    deny = "--deny-permission" in argv
     cli = parent_info()
     raw = sys.stdin.read()
     try:
@@ -3952,6 +4237,9 @@ def main(argv):
         "env_session_matches": ((os.environ.get("CLAUDE_CODE_SESSION_ID") == ev.get("session_id"))
                                 if os.environ.get("CLAUDE_CODE_SESSION_ID") else None),
         "invalid_input": ev.get("_invalid", False),
+        "write_name_h": (hashlib.sha256(os.path.basename(str(tool_in.get("file_path") or tool_in.get("path"))).encode()).hexdigest()[:12]
+                         if event == "PostToolUse" and (tool_in.get("file_path") or tool_in.get("path")) else None),
+        "permission_decision": "deny" if deny and event == "PermissionRequest" else None,
     }
     line = (json.dumps({k: v for k, v in rec.items() if v is not None}) + "\n").encode()
     fd = os.open(os.path.join(run_dir, "hooks.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -3959,7 +4247,13 @@ def main(argv):
         os.write(fd, line)
     finally:
         os.close(fd)
-    if is_tick and admit is not None:
+    if deny and event == "PermissionRequest":
+        if provider == "claude":
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                                     "decision": {"behavior": "deny", "message": f"qm probe {run_token}: denied in an automatic turn"}}}))
+        else:
+            print(json.dumps({"decision": "deny", "reason": f"qm probe {run_token}: denied in an automatic turn"}))
+    elif is_tick and admit is not None:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": admit[1]}}))
     elif is_tick and classify is None:
         print(json.dumps({"decision": "block", "reason": f"qm probe {run_token}: tick blocked before the model"}))
@@ -4019,6 +4313,7 @@ class Client:
         self.proc, self.lines, self.errtail = proc, queue.Queue(), []
         self.end = time.monotonic() + deadline
         self.turn = self.completed = None
+        self.completions = {}
         self.next_id = 0
         threading.Thread(target=self._pump_out, daemon=True).start()
         threading.Thread(target=self._pump_err, daemon=True).start()
@@ -4050,10 +4345,10 @@ class Client:
         if method in ("item/started", "item/completed") and item.get("type") == "userMessage" and item.get("clientId"):
             out("ITEM-CLIENT", params.get("turnId"), json.dumps(item.get("clientId")))
         turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
-        if method == "turn/started" and turn.get("id"):
-            self.turn = self.turn or turn["id"]
-        if method == "turn/completed" and turn.get("id") and turn.get("id") == self.turn:
-            self.completed = turn.get("status")
+        if method == "turn/completed" and turn.get("id"):
+            # kept per turn id: only the turn id that turn/start returned decides, never the first turn seen,
+            # because another client's turn can start and complete before our reply arrives
+            self.completions[turn["id"]] = turn.get("status")
         out("NOTIFY", method, json.dumps(params)[:600])
 
     def wait_for(self, match, label):
@@ -4142,7 +4437,8 @@ def run(c, calls, opts):
             pages += 1
             out("RESULT", method, json.dumps(result))
             if method == "turn/start" and isinstance(result, dict):
-                c.turn = (result.get("turn") or {}).get("id") or c.turn
+                c.turn = (result.get("turn") or {}).get("id")
+                c.completed = c.completions.get(c.turn)
                 out("TURN-ID", (result.get("turn") or {}).get("id"))
             cursor = result.get("nextCursor") if isinstance(result, dict) else None
             if not (opts["pages"] and cursor):
@@ -4157,6 +4453,7 @@ def run(c, calls, opts):
         if not c.turn:
             out("FAIL", "linger", '"no turn id seen"')
             return 3
+        c.completed = c.completions.get(c.turn)          # it may have arrived during a later call
         if c.completed is None:
             got = c.wait_for(lambda m: m.get("method") == "turn/completed"
                              and ((m.get("params") or {}).get("turn") or {}).get("id") == c.turn, "linger")
@@ -4214,7 +4511,7 @@ if __name__ == "__main__":
 """Print probe hook configuration for one run.
 
 usage: python3 -I mkhooks.py claude|codex RUN_DIR EVENT[,EVENT...] [--gate-exact TEXT] [--gate-admit TEXT CONTEXT] [--classify TEXT]
-         [--stop-output JSON] [--stop-block-once REASON] [--statusline] [--net-probe] [--extra JSON]
+         [--stop-output JSON] [--stop-block-once REASON] [--deny-permission] [--statusline] [--net-probe] [--extra JSON]
 claude: a settings file for `claude --settings FILE`; --statusline adds the capture wrapper
         (refreshed every 5 s). codex: a project .codex/hooks.json; --net-probe adds a
         UserPromptSubmit hook that reads rate limits into RUN_DIR/hook-read.rpc.txt.
@@ -4243,6 +4540,8 @@ def main(argv):
     for name in ("--gate-exact", "--stop-output", "--stop-block-once"):
         if opt(argv, name) is not None:
             cmd += [name, opt(argv, name)]
+    if "--deny-permission" in argv:
+        cmd += ["--deny-permission"]
     if "--classify" in argv:
         cmd += ["--classify", argv[argv.index("--classify") + 1]]
     if "--gate-admit" in argv:
@@ -4356,15 +4655,42 @@ def account_ref(*fields):
     return hashlib.sha256((SALT + "\0" + "\0".join(str(f or "") for f in fields)).encode()).hexdigest()[:16]
 
 
-def jsonl(path):
+def jsonl(path, bad=None):
+    """Parsed records of a JSONL file. A malformed line is skipped and counted in bad[0] when bad is given,
+    so a decision that needs a complete, ordered stream can refuse one with a malformed record."""
     rows = []
     with open(path, errors="replace") as f:
         for line in f:
+            if not line.strip():
+                continue
             try:
-                rows.append(json.loads(line))
+                r = json.loads(line)
             except ValueError:
-                pass
+                r = None
+            if isinstance(r, dict):
+                rows.append(r)
+            elif bad is not None:
+                bad[0] += 1
     return rows
+
+
+VERSION = re.compile(r"\b\d+\.\d+(?:\.\d+)*(?:-[0-9A-Za-z.]+)?\b")
+ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$")
+NUMS = re.compile(r"^-?\d+(?:\.\d+)?(?: -?\d+(?:\.\d+)?)*$")
+
+
+def valid_version(line):
+    """Only the version number of a --version line: anything else in it (a path, a name) is never exported."""
+    m = VERSION.search(line or "")
+    return m.group(0) if m else "invalid"
+
+
+def valid_exit(text):
+    return text if re.fullmatch(r"-?\d{1,3}", text or "") else "invalid"
+
+
+def valid_time(text):
+    return text if ISO.match(text or "") or NUMS.match(text or "") else "invalid"
 
 
 def mark_hit(text, mark_sha):
@@ -4398,6 +4724,8 @@ def hooks(rows):
     launch_calls = {r["tool_use_id"] for r in rows if r.get("event") == "PreToolUse" and r.get("tool") in LAUNCH
                     and r.get("tool_use_id")}
     in_batch = {c["id"]: c for r in rows if r.get("event") == "PostToolBatch" for c in r.get("batch") or [] if c.get("id")}
+    out["children"]["stops_correlated"] = len(stops & starts & launch_ids)
+    out["children"]["starts_uncorrelated"] = len(starts - launch_ids)
     out["children"]["launches_in_batch"] = sum(1 for u in launch_calls if u in in_batch)
     out["children"]["denied_launch_in_batch"] = sum(1 for u in launch_calls if u in in_batch and not in_batch[u].get("agent_id"))
     stop_epochs = sorted(r["epoch"] for r in rows if r.get("event") == "SubagentStop" and r.get("epoch"))
@@ -4440,8 +4768,34 @@ def hooks(rows):
             out["session_crons_max"] = max(out.get("session_crons_max", 0), len(crons))
             out["tick_crons_max"] = max(out.get("tick_crons_max", 0), sum(1 for c in crons if c["is_tick"]))
     out["cron_ids_seen"] = len(cron_ids)
+    # the gate's own rejections: which session, turn and prompt each blocked prompt belonged to
+    out["gate_blocks"] = [{"session": h(r.get("session")), "turn": h(r.get("turn")), "prompt_id": h(r.get("prompt_id")),
+                           "epoch": r.get("epoch")} for r in rows if r.get("event") == "UserPromptSubmit" and r.get("blocked")]
+    # approval requests per turn, and whether our hook denied each one
+    out["permission_requests"] = [{"turn": h(r.get("turn")), "session": h(r.get("session")),
+                                   "denied_by_hook": r.get("permission_decision") == "deny", "tool": allow(r.get("tool") or "?"),
+                                   "mode": allow(r["permission_mode"]) if r.get("permission_mode") else None}
+                                  for r in rows if r.get("event") == "PermissionRequest"]
+    out["asked_turns"] = sorted({x["turn"] for x in out["permission_requests"] if x["turn"]})
+    out["denied_turns"] = sorted({x["turn"] for x in out["permission_requests"] if x["turn"] and x["denied_by_hook"]})
+    # the processes that ran the hooks inside an app-server: the daemon that actually owns the session
+    out["daemon_pids"] = sorted({r["hook_cli_pid"] for r in rows if r.get("hook_in_daemon") and isinstance(r.get("hook_cli_pid"), int)})
+    out["non_daemon_hook_pids"] = len({r.get("hook_cli_pid") for r in rows if r.get("hook_in_daemon") is False})
+    # files written in the turn an admitted tick opened (from its prompt to the next Stop of that session)
+    writes, open_tick = [], {}
+    for r in rows:
+        sess = r.get("session")
+        if r.get("event") == "UserPromptSubmit":
+            open_tick[sess] = bool(r.get("is_tick")) and not r.get("blocked")
+        elif r.get("event") == "Stop":
+            open_tick[sess] = False
+        elif r.get("event") == "PostToolUse" and open_tick.get(sess) and r.get("write_name_h"):
+            writes.append(r["write_name_h"])
+    out["tick_turn_writes"] = sorted(set(writes))
+    out["writes_outside_tick"] = sorted({r["write_name_h"] for r in rows if r.get("write_name_h")} - set(writes))
     prompts = [r["epoch"] for r in rows if r.get("event") == "UserPromptSubmit" and not r.get("is_tick") and r.get("epoch")]
     out["first_prompt_epoch"] = min(prompts) if prompts else None
+    out["prompt_epochs"] = sorted(r["epoch"] for r in rows if r.get("event") == "UserPromptSubmit" and r.get("epoch"))
     stops = sorted(r["epoch"] for r in rows if r.get("event") == "Stop" and r.get("epoch"))
     after = [r for r in rows if r.get("event") == "Stop" and r.get("session_crons") is not None and out["tick_epochs"]
              and r.get("epoch", 0) > min(out["tick_epochs"])]
@@ -4543,19 +4897,32 @@ def summarize(method, d):
                 "id_refs": {"email": ref(acct.get("email")), "workspaceName": ref(acct.get("workspaceName")),
                             "userId": ref(d.get("userId"))}}
     if method == "thread/goal/get":
-        g = d.get("goal") if "goal" in d else (d if "status" in d else None)
-        if not isinstance(g, dict) or not g:
-            return {"present": False, "status": None}
-        return {"present": True, "status": allow(g["status"]) if g.get("status") else None,
-                "origin": allow(g["origin"]) if g.get("origin") else None}
+        # documented shapes only: {"goal": null} is absent; {"goal": {"status": <word>, ...}} is present.
+        # Anything else is malformed and decides nothing: never "absent".
+        if "goal" not in d:
+            return {"state": "malformed", "present": None, "status": None}
+        g = d["goal"]
+        if g is None:
+            return {"state": "absent", "present": False, "status": None}
+        if isinstance(g, dict) and isinstance(g.get("status"), str) and WORD.fullmatch(g["status"]):
+            return {"state": "present", "present": True, "status": g["status"],
+                    "origin": allow(g["origin"]) if g.get("origin") else None}
+        return {"state": "malformed", "present": None, "status": None}
     if method in ("thread/loaded/list", "thread/turns/list", "thread/items/list"):
         data = d.get("data") or []
         items = [x.get("item") if isinstance(x, dict) and isinstance(x.get("item"), dict) else x for x in data]
-        types = {}
+        types, clients = {}, {}
         for w in data:
             if isinstance(w, dict) and isinstance(w.get("item"), dict) and w.get("turnId"):
                 types.setdefault(h(w["turnId"]), []).append(allow(w["item"].get("type") or "?"))
-        return {"count": len(data), "nextCursor": bool(d.get("nextCursor")),
+                if w["item"].get("type") == "userMessage" and w["item"].get("clientId"):
+                    clients.setdefault(h(w["turnId"]), []).append(h(w["item"]["clientId"]))
+        malformed = sum(1 for w in data if not (isinstance(w, str) or (isinstance(w, dict) and (
+            method != "thread/items/list" or (isinstance(w.get("item"), dict) and w.get("turnId"))))))
+        if not isinstance(d.get("data"), list):
+            malformed += 1
+        return {"count": len(data), "nextCursor": bool(d.get("nextCursor")), "malformed": malformed,
+                "clients_by_turn": clients,
                 "ids": [h(x if isinstance(x, str) else x.get("id")) for x in items],
                 "turns": [[h(x.get("id")), allow(x.get("status")) if x.get("status") else None]
                           for x in items if isinstance(x, dict) and method == "thread/turns/list"],
@@ -4579,7 +4946,13 @@ def row(x):
 
 
 def stream(path, mark_sha):
-    rows, out = jsonl(path), {"types": {}}
+    bad = [0]
+    rows, out = jsonl(path, bad), {"types": {}}
+    out["bytes"] = os.path.getsize(path)
+    out["invalid_lines"] = bad[0]
+    out["first_type"] = rows[0].get("type") if rows else None
+    out["last_type"] = rows[-1].get("type") if rows else None
+    out["assistant_events"] = sum(1 for r in rows if r.get("type") == "assistant")
     texts = []
     for r in rows:
         t = r.get("type", "?") + ("/" + r["subtype"] if r.get("subtype") else "")
@@ -4593,8 +4966,9 @@ def stream(path, mark_sha):
             out["result"] = {k: r.get(k) for k in ("subtype", "is_error", "num_turns", "total_cost_usd")}
             out["result"]["session"] = h(r.get("session_id"))
             out["result"]["usage"] = {k: v for k, v in (r.get("usage") or {}).items() if isinstance(v, (int, float))}
-            out["result"]["permission_denials"] = [d.get("tool_name") for d in r.get("permission_denials") or []
+            out["result"]["permission_denials"] = [allow(d.get("tool_name")) for d in r.get("permission_denials") or []
                                                    if isinstance(d, dict)]
+            out["result"]["num_turns_present"] = isinstance(r.get("num_turns"), int)
             texts.append(str(r.get("result") or ""))
         msg = r.get("message") if isinstance(r.get("message"), dict) else {}
         for c in msg.get("content") or []:
@@ -4606,6 +4980,14 @@ def stream(path, mark_sha):
             out["usage_report"] = None if rl is None else {
                 "limits": None if rl.get("limits") is None else [row(x) for x in rl["limits"]],
                 "extra_usage_enabled": (rl.get("extra_usage") or {}).get("is_enabled")}
+    ts = path[:-len(".stream.jsonl")] + ".stream.ts"
+    if os.path.exists(ts):                                # qmts.py: the arrival time of each stream line
+        try:
+            stamps = [float(x) for x in open(ts).read().split()]
+        except ValueError:
+            stamps = []
+        idx = next((i for i, r in enumerate(rows) if r.get("type") == "system" and r.get("subtype") == "init"), None)
+        out["init_epoch"] = stamps[idx] if idx is not None and idx < len(stamps) and len(stamps) == len(rows) + bad[0] else None
     out["assistant_messages"] = sum(1 for r in rows if r.get("type") == "assistant"
                                     and any(isinstance(c, dict) and c.get("type") == "text" and c.get("text")
                                             for c in ((r.get("message") or {}).get("content") or [])))
@@ -4639,6 +5021,8 @@ def codex_events(path, mark_sha):
         item = r.get("item") if isinstance(r.get("item"), dict) else {}
         if item.get("type") == "agent_message":
             texts.append(item.get("text") or "")
+        if item and item.get("type") not in (None, "user_message"):
+            out["agent_items"] = out.get("agent_items", 0) + 1
     out["mark_recalled"] = mark_hit("\n".join(texts), mark_sha)
     return out
 
@@ -4671,6 +5055,7 @@ def statusline(paths, tick_epochs, control_epoch=None, bounds=None):
         return {"seconds": round(hi - lo), "captures_before": sum(1 for c in span if c["ns"] < t * 1e9),
                 "captures_after": sum(1 for c in span if c["ns"] >= t * 1e9),
                 "max_gap_s": round(max(b - a for a, b in zip(edges, edges[1:])), 1),
+                "api_ms_missing": sum(1 for c in seq if not isinstance(c["api_ms"], (int, float))),
                 "api_ms_increases": sum(1 for a, b in zip(seq, seq[1:]) if (b["api_ms"] or 0) > (a["api_ms"] or 0))}
     bounds = bounds or [[t - 30, t + 90] for t in (tick_epochs or [])]
     fires = [window_stats(t, lo, hi) for t, (lo, hi) in zip(tick_epochs or [], bounds)]
@@ -4681,6 +5066,8 @@ def statusline(paths, tick_epochs, control_epoch=None, bounds=None):
         free = decision("INCONCLUSIVE", "no tick fire was observed")
     elif not covered:
         free = decision("INCONCLUSIVE", "missing evidence: a fire's interval has no capture on one side or a gap over 15 s")
+    elif any(f["api_ms_missing"] for f in fires) or (control and control["api_ms_missing"]):
+        free = decision("INCONCLUSIVE", "missing evidence: a capture in a fire's interval, its baseline or the control lacks the API duration")
     elif not control or control["api_ms_increases"] < 1:
         free = decision("INCONCLUSIVE", "the positive control showed no response")
     elif sum(f["api_ms_increases"] for f in fires) == 0:
@@ -4695,6 +5082,23 @@ def statusline(paths, tick_epochs, control_epoch=None, bounds=None):
             "fire_windows": fires, "fires_covered": covered,
             "fire_api_ms_increases": sum(f["api_ms_increases"] for f in fires),
             "control_window": control, "free_fires": free}
+
+
+def stamps(lines):
+    """The first and last leading ISO timestamps of a log, as epochs; (None, None) if none is timestamped."""
+    import datetime
+    stamp = re.compile(r"^\[?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)")
+    seen = []
+    for t in lines:
+        m = stamp.match(t)
+        if not m:
+            continue
+        try:
+            when = datetime.datetime.fromisoformat(m.group(1).replace("Z", "+00:00").replace(" ", "T"))
+        except ValueError:
+            continue
+        seen.append((when if when.tzinfo else when.astimezone()).timestamp())
+    return (min(seen), max(seen)) if seen else (None, None)
 
 
 def timed(lines, regs, lo, hi):
@@ -4739,7 +5143,10 @@ def account_decision(files, exits):
             return decision("FAIL", "no account reference (is $QMF_ROOT/.salt missing?)")
         if r.get("type") != "chatgpt":
             return decision("FAIL", "not a ChatGPT sign-in: usage-billed accounts get no bands")
-        return decision("PASS", "signed in; account bound by salted references")
+        if not any((r.get("id_refs") or {}).values()):
+            return decision("INCONCLUSIVE", "a ChatGPT sign-in with no email, workspace or user id: the type alone binds no account")
+        return dict(decision("PASS", "signed in; account bound by salted identifying references"),
+                    ref=r["account_ref"], binding="exact")
     if "session.auth.json" in files:
         a = files["session.auth.json"]
         if a.get("parsed") is False:
@@ -4750,40 +5157,153 @@ def account_decision(files, exits):
             return decision("FAIL", "not a claude.ai sign-in: no plan windows")
         if not a.get("account_ref"):
             return decision("FAIL", "no account reference (is $QMF_ROOT/.salt missing?)")
-        return decision("PASS", "claude.ai sign-in; account bound by salted references")
+        tele = sorted({x for k, f in files.items() if k.endswith(".otel.txt") for x in f.get("account_uuid_refs") or []})
+        if a.get("identity_ref") or len(tele) == 1:
+            return dict(decision("PASS", "claude.ai sign-in; account bound by an account identifier"),
+                        ref=a.get("identity_ref") or tele[0], binding="exact")
+        if len(tele) > 1:
+            return decision("FAIL", "two different telemetry account identifiers in one case")
+        # a configuration directory and sign-in method survive a switch of accounts: partial, and labelled so
+        return dict(decision("PASS", "claude.ai sign-in; bound only by directory and sign-in method: identity partial"),
+                    ref=a["account_ref"], binding="partial")
     return None
 
 
-def blocked_dispatch(files):
-    """F-C5b, F-X5b: did a resume whose prompt our gate blocked leave terminal evidence that no model turn ran?"""
+def merged(files, name, method):
+    """Every page of a paged list in one view: turns, item types and user-item clients per turn, with a count of
+    malformed pages or entries. Revision 4 read the first page only, so a reply on page two went unseen."""
+    pages = [x for m, x in (files.get(name) or {}).get("results") or [] if m == method]
+    out = {"pages": len(pages), "malformed": 0, "turns": [], "types_by_turn": {}, "clients_by_turn": {}, "count": 0}
+    for x in pages:
+        if not isinstance(x, dict):
+            out["malformed"] += 1
+            continue
+        out["malformed"] += x.get("malformed") or 0
+        out["count"] += x.get("count") or 0
+        out["turns"] += x.get("turns") or []
+        for k, v in (x.get("types_by_turn") or {}).items():
+            out["types_by_turn"].setdefault(k, []).extend(v)
+        for k, v in (x.get("clients_by_turn") or {}).items():
+            out["clients_by_turn"].setdefault(k, []).extend(v)
+    out["complete"] = bool(pages) and (files.get(name) or {}).get("pages_complete", {}).get(method) is True
+    return out
+
+
+def blocked_dispatch(files, gate_blocks):
+    """F-C5b, F-X5b: did a resume whose prompt our gate rejected leave terminal evidence that no model turn ran?
+    PASS needs the gate's own rejection record, a complete ordered stream or every page of the scans, and explicit
+    evidence of no model turn. A missing field, an empty item set, a malformed record, an unrelated turn or a launch
+    with no observed gate is INCONCLUSIVE: never a reason to replay."""
     if "blocked.stream.jsonl" in files:                                   # Claude -p
         st = files["blocked.stream.jsonl"]
-        res = st.get("result")
-        if not res:
-            return {"decision": decision("INCONCLUSIVE", "no result event: the stream is incomplete")}
-        if st.get("assistant_messages", 0) > 0 or (res.get("num_turns") or 0) > 0:
-            return {"decision": decision("FAIL", "the blocked prompt still produced a model turn")}
-        return {"decision": decision("PASS", "a complete stream with num_turns 0 and no assistant message")}
+        res = st.get("result") or {}
+        init = st.get("init") or {}
+        gate = [g for g in gate_blocks if g.get("session") and g["session"] == init.get("session")]
+        base = {"session": init.get("session"), "gate_blocks": len(gate)}
+        if st.get("assistant_events", 0) > 0 or (isinstance(res.get("num_turns"), int) and res["num_turns"] > 0):
+            return dict(base, decision=decision("FAIL", "the blocked prompt still produced a model turn"))
+        if st.get("invalid_lines") or st.get("first_type") != "system" or st.get("last_type") != "result" or not init:
+            return dict(base, decision=decision("INCONCLUSIVE", "the stream is not complete and ordered (init first, result last, no malformed record)"))
+        if not res.get("num_turns_present"):
+            return dict(base, decision=decision("INCONCLUSIVE", "the result carries no num_turns: no explicit evidence that no turn ran"))
+        if res.get("session") != init.get("session"):
+            return dict(base, decision=decision("INCONCLUSIVE", "the result belongs to another session than the stream's init"))
+        if len(gate) != 1:
+            return dict(base, decision=decision("INCONCLUSIVE", f"{len(gate)} gate rejections recorded for this session: exactly one is needed"))
+        return dict(base, decision=decision("PASS", "the gate rejected the prompt; a complete stream with num_turns 0 and no assistant event"))
     if "blocked-turns.rpc.txt" in files and "blocked-turns-before.rpc.txt" in files:   # Codex
-        before = result_of(files, "blocked-turns-before.rpc.txt", "thread/turns/list") or {}
-        after = result_of(files, "blocked-turns.rpc.txt", "thread/turns/list") or {}
-        items = result_of(files, "blocked-items.rpc.txt", "thread/items/list") or {}
-        complete = all((files.get(n) or {}).get("pages_complete", {}).get(m) for n, m in (
-            ("blocked-turns.rpc.txt", "thread/turns/list"), ("blocked-turns-before.rpc.txt", "thread/turns/list"),
-            ("blocked-items.rpc.txt", "thread/items/list")) if n in files)
-        if not complete or "blocked-items.rpc.txt" not in files:
-            return {"decision": decision("INCONCLUSIVE", "a scan was incomplete or missing")}
-        old = {t[0] for t in before.get("turns") or []}
-        new = [t for t in after.get("turns") or [] if t[0] not in old]
+        before = merged(files, "blocked-turns-before.rpc.txt", "thread/turns/list")
+        after = merged(files, "blocked-turns.rpc.txt", "thread/turns/list")
+        items = merged(files, "blocked-items.rpc.txt", "thread/items/list")
+        ev = files.get("blocked.events.jsonl") or {}
+        gate = [g for g in gate_blocks if g.get("turn")]
+        base = {"gate_blocks": len(gate), "gate_turn": gate[0]["turn"] if len(gate) == 1 else None}
+        if not (before["complete"] and after["complete"] and items["complete"]):
+            return dict(base, decision=decision("INCONCLUSIVE", "a scan was incomplete or missing"))
+        if before["malformed"] or after["malformed"] or items["malformed"]:
+            return dict(base, decision=decision("INCONCLUSIVE", "a malformed page or entry in a scan"))
+        old = {t[0] for t in before["turns"]}
+        new = [t for t in after["turns"] if t[0] not in old]
+        model = [ty for t in new for ty in items["types_by_turn"].get(t[0], []) if ty != "userMessage"]
+        if model or (ev.get("types") or {}).get("item.completed") and ev.get("agent_items"):
+            return dict(base, decision=decision("FAIL", "the blocked prompt's turn holds more than its user message"))
+        if len(gate) != 1:
+            return dict(base, decision=decision("INCONCLUSIVE", f"{len(gate)} gate rejections with a turn id recorded: exactly one is needed"))
         if not new:
-            return {"decision": decision("PASS", "no turn was created for the blocked prompt")}
-        types = [ty for t in new for ty in ((items.get("types_by_turn") or {}).get(t[0]) or [])]
-        if any(t[1] in (None, "inProgress", "other") for t in new):
-            return {"decision": decision("INCONCLUSIVE", "the new turn has no terminal status yet")}
-        if any(ty != "userMessage" for ty in types):
-            return {"decision": decision("FAIL", "the blocked prompt's turn holds more than its user message")}
-        return {"decision": decision("PASS", "the new turn is terminal and holds only its user message")}
+            return dict(base, decision=decision("PASS", "the gate rejected the prompt and no turn was created for it"))
+        if [t[0] for t in new] != [gate[0]["turn"]]:
+            return dict(base, decision=decision("INCONCLUSIVE", "a new turn other than the gate's own turn appeared: unrelated activity"))
+        if new[0][1] in (None, "inProgress", "other"):
+            return dict(base, decision=decision("INCONCLUSIVE", "the gate's turn has no terminal status yet"))
+        if not items["types_by_turn"].get(new[0][0]):
+            return dict(base, decision=decision("INCONCLUSIVE", "the gate's turn shows no item at all: an empty item set proves nothing"))
+        return dict(base, decision=decision("PASS", "the gate's turn is terminal and holds only its user message, over every page"))
     return None
+
+
+def cached_fallback(p6):
+    """F-C2: is the populated cached fallback demonstrated? Only a complete p6 stream marked last-known, with rows,
+    shows it. A zero-byte or incomplete p6 is inconclusive; a complete failed or empty one leaves the cached
+    marking unqualified (inconclusive), never passed; a p6 classified fresh fails."""
+    if not p6 or not p6.get("bytes"):
+        return {"decision": decision("INCONCLUSIVE", "p6 wrote nothing: no evidence about the cached fallback")}
+    if p6.get("invalid_lines") or p6.get("last_type") != "result":
+        return {"decision": decision("INCONCLUSIVE", "p6's stream is incomplete")}
+    if p6.get("probe_class") == "fresh":
+        return {"decision": decision("FAIL", "a forced fetch failure was classified fresh")}
+    if p6.get("probe_class") == "cached" and p6.get("populated"):
+        return {"decision": decision("PASS", "a populated last-known report was shown and classified cached")}
+    return {"decision": decision("INCONCLUSIVE", f"p6 was {p6.get('probe_class')}: the populated cached fallback was not shown, so it stays unqualified")}
+
+
+def init_order(files, hk):
+    """F-C5: was the resumed process's system/init (its effective restrictions) seen before our gate decided?
+    Needs qmts.py arrival times. Reverse order is recorded: the gate must then wait for init (§9.6)."""
+    st = files.get("corr.stream.jsonl")
+    if not st:
+        return None
+    ups = [e for e in (hk.get("prompt_epochs") or [])]
+    init = st.get("init_epoch")
+    if init is None or not ups:
+        return {"decision": decision("INCONCLUSIVE", "no arrival time for system/init, or no gate record")}
+    lead = round(min(ups) - init, 3)
+    if lead >= 0:
+        return {"lead_s": lead, "decision": decision("PASS", f"system/init arrived {lead} s before the gate fired")}
+    return {"lead_s": lead, "decision": decision("INCONCLUSIVE", "the gate fired before system/init arrived: admission must wait for init")}
+
+
+CONFIG = re.compile(r"^NC-(?:X-daemon|X-exec|C-attached|C-print)$")
+TRIGGER = re.compile(r"\b(shifted-policy|natural)\b")
+
+
+def case_evidence(run_dir, rec):
+    """The case-specific evidence an import binds to, every field validated before export: CLI and skill
+    revisions, account reference, named configuration, session and turn references, the observed result, and
+    the shifted-policy or natural trigger. A field that fails validation is "invalid", never passed through."""
+    status = {}
+    for name in ("status-start.json", "status-end.json"):
+        try:
+            status = json.load(open(os.path.join(run_dir, name)))
+            break
+        except (OSError, ValueError):
+            continue
+    proj = status.get("project") if isinstance(status.get("project"), dict) else {}
+    rev = status.get("installed_revision")
+    conf = proj.get("configuration")
+    try:
+        label = open(os.path.join(run_dir, "label.txt"), errors="replace").read()
+    except OSError:
+        label = ""
+    triggers = sorted(set(TRIGGER.findall(label)))
+    acct = rec["account"].get("ref") if isinstance(rec.get("account"), dict) else None
+    hk = rec.get("hooks") or {}
+    verdict = (rec.get("checks") or {}).get("verdict")
+    return {"cli_version": (rec.get("versions") or {}).get("version.txt"),
+            "skill_revision": rev if isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{7,64}", rev) else (None if rev is None else "invalid"),
+            "configuration": conf if isinstance(conf, str) and CONFIG.match(conf) else (None if conf is None else "invalid"),
+            "account_ref": acct, "account_binding": (rec.get("account") or {}).get("binding"), "sessions": hk.get("sessions"), "turns": hk.get("turn_digests"),
+            "trigger": triggers[0] if len(triggers) == 1 else (None if not triggers else "invalid"),
+            "verdict": verdict}
 
 
 def observed_reset(files, times):
@@ -4861,14 +5381,14 @@ def main(run_dir):
                 if os.path.exists(os.path.join(run_dir, "mark.sha256")) else None)
     rec = {"run": os.path.basename(run_dir.rstrip("/")), "files": {}}
     for p in sorted(glob.glob(os.path.join(run_dir, "version*.txt"))):
-        rec.setdefault("versions", {})[os.path.basename(p)] = open(p, errors="replace").readline().strip()[:80]
+        rec.setdefault("versions", {})[os.path.basename(p)] = valid_version(open(p, errors="replace").readline())
     for p in sorted(glob.glob(os.path.join(run_dir, "*.exit"))):
-        rec.setdefault("exits", {})[os.path.basename(p)] = open(p).read().strip()[:20]
+        rec.setdefault("exits", {})[os.path.basename(p)] = valid_exit(open(p, errors="replace").read().strip())
     for name in ["started.txt", "t0.txt", "t1.txt", "t2.txt", "delay.txt"] + sorted(
             os.path.basename(p) for p in glob.glob(os.path.join(run_dir, "*.time"))):
         p = os.path.join(run_dir, name)
         if os.path.exists(p):
-            rec.setdefault("times", {})[name] = open(p).readline().strip()[:40]
+            rec.setdefault("times", {})[name] = valid_time(open(p, errors="replace").readline().strip())
     if os.path.exists(os.path.join(run_dir, "hooks.jsonl")):
         rec["hooks"] = hooks(jsonl(os.path.join(run_dir, "hooks.jsonl")))
     for p in sorted(glob.glob(os.path.join(run_dir, "*.rpc.txt"))):
@@ -4882,12 +5402,16 @@ def main(run_dir):
             data = json.load(open(p))
         except (OSError, ValueError):
             data = None
-        items = data if isinstance(data, list) else (data or {}).get("sessions") or []
+        items = data if isinstance(data, list) else (data.get("sessions") if isinstance(data, dict) else None)
+        # a listing is usable only as a list of session objects that each carry a session id: anything else is
+        # malformed, so "S is not listed" can never be concluded from it
+        wellformed = isinstance(items, list) and all(isinstance(s, dict) and isinstance(s.get("sessionId"), str)
+                                                     and s.get("sessionId") for s in items)
         rows = [{"session": h(s.get("sessionId")), "kind": allow(s.get("kind")) if s.get("kind") else None,
                  "state": allow(s.get("state")) if s.get("state") else None,
                  "status": allow(s.get("status")) if s.get("status") else None, "pid_present": bool(s.get("pid"))}
-                for s in items if isinstance(s, dict)]
-        rec["files"][os.path.basename(p)] = {"parsed": data is not None, "sessions": [r["session"] for r in rows],
+                for s in items if isinstance(s, dict)] if wellformed else []
+        rec["files"][os.path.basename(p)] = {"parsed": wellformed, "sessions": [r["session"] for r in rows] if wellformed else None,
                                              "rows": rows}
     for p in sorted(glob.glob(os.path.join(run_dir, "*.auth.json"))):
         try:
@@ -4897,7 +5421,9 @@ def main(run_dir):
                                                  "loginExpiresAt_present": bool(d.get("loginExpiresAt")),
                                                  "login_ref": ref(d.get("loginExpiresAt")),
                                                  "id_refs": {"configDirectory": ref(d.get("configDirectory"))},
-                                                 "account_ref": account_ref(d.get("configDirectory"), d.get("authMethod"))}
+                                                 "account_ref": account_ref(d.get("configDirectory"), d.get("authMethod")),
+                                                 "identity_ref": account_ref(d.get("email"), d.get("orgId") or d.get("organizationUuid"))
+                                                 if (d.get("email") or d.get("organizationUuid")) else None}
         except (OSError, ValueError, AttributeError):
             rec["files"][os.path.basename(p)] = {"parsed": False}
     sl = glob.glob(os.path.join(run_dir, "sl-*.json"))
@@ -4924,8 +5450,13 @@ def main(run_dir):
                 ctl = (rec.get("hooks") or {}).get("first_prompt_epoch")
                 rec["files"][key]["control_matches"] = cm = timed(text, regs, ctl - 5, ctl + 120) if ctl else None
                 fm = rec["files"][key]["fire_matches"]
+                first, last = stamps(text)
+                rec["files"][key]["covers_fires"] = covers = (first is not None and first <= min(b[0] for b in bounds)
+                                                             and last >= max(b[1] for b in bounds))
                 if len(regs) < 4 or fm is None:
                     res = decision("INCONCLUSIVE", "missing evidence: the debug log is absent, not timestamped, or not calibrated")
+                elif not covers:
+                    res = decision("INCONCLUSIVE", "missing evidence: the debug log does not span every fire's whole interval")
                 elif not cm or cm[2] < 1:
                     res = decision("INCONCLUSIVE", "the positive control showed no request line in the debug log")
                 elif fm[2] == 0 and fm[3] == 0:
@@ -4940,10 +5471,16 @@ def main(run_dir):
             r"user\.account_uuid['\"]?\s*[:=]\s*['\"]?([0-9A-Za-z-]{8,})", text)} - {None})
         entry["organization_refs"] = sorted({ref(x) for x in re.findall(
             r"organization\.id['\"]?\s*[:=]\s*['\"]?([0-9A-Za-z-]{8,})", text)} - {None})
+    p6 = os.path.join(run_dir, "p6.stream.jsonl")
+    if os.path.exists(os.path.join(run_dir, "p1.stream.jsonl")):
+        rec["cached_fallback"] = cached_fallback(rec["files"].get("p6.stream.jsonl") if os.path.exists(p6) else None)
+    order = init_order(rec["files"], rec.get("hooks") or {})
+    if order:
+        rec["init_order"] = order
     acct = account_decision(rec["files"], rec.get("exits") or {})
     if acct:
         rec["account"] = acct
-    blocked = blocked_dispatch(rec["files"])
+    blocked = blocked_dispatch(rec["files"], (rec.get("hooks") or {}).get("gate_blocks") or [])
     if blocked:
         rec["blocked_dispatch"] = blocked
     reset = observed_reset(rec["files"], rec.get("times") or {})
@@ -4959,6 +5496,7 @@ def main(run_dir):
                          "inconclusive": sum(1 for r in rows if r.get("result") == "INCONCLUSIVE"),
                          "labels": {allow(k): v for k, v in a["labels"].items()}, "case": a["case"],
                          "required": a["required"], "missing_required": a["missing_required"], "verdict": a["verdict"]}
+    rec["case_evidence"] = case_evidence(run_dir, rec)
     json.dump(rec, sys.stdout, indent=1, sort_keys=True)
     print()
 
@@ -5014,22 +5552,23 @@ COMMON_F = ["context", "settings-unchanged"]
 REQUIRED = {
     "F-C1": ["F-C1", "account"] + COMMON_F,
     "F-C2": ["account", "login-stable", "calibration", "no-model-request", "classes", "cached-fallback",
-             "recursion", "debug-log"] + COMMON_F,
+             "usage-fetch", "recursion", "debug-log"] + COMMON_F,
     "F-C3": ["account", "tick", "free-fires", "failed-requests", "cleanup"] + COMMON_F,
     "F-C3b": ["account", "admitted-follows-context", "admitted-keeps-tick", "ungated-retires"] + COMMON_F,
     "F-C4": ["account", "process-exited", "F-C4"] + COMMON_F,
     "F-C4b": ["account", "sigint-interrupts"] + COMMON_F,
-    "F-C5": ["account", "correlation", "approval", "posture", "restriction-change"] + COMMON_F,
+    "F-C5": ["account", "correlation", "approval", "posture", "restriction-change", "init-order"] + COMMON_F,
     "F-C5b": ["account", "blocked-dispatch"] + COMMON_F,
     "F-C6": ["account", "F-C6"] + COMMON_F,
     "F-X1": ["account", "F-X1", "observations"] + COMMON_F,
     "F-X1b": ["account", "reads", "reset-without-turn"] + COMMON_F,
     "F-X1c": ["account", "reads", "observations"] + COMMON_F,
     "F-X2": ["account", "F-X2"] + COMMON_F,
-    "F-X3": ["account", "writer-model", "F-X3", "pages-complete", "idle"] + COMMON_F,
+    "F-X3": ["account", "writer-model", "owner", "F-X3", "pages-complete", "idle"] + COMMON_F,
     "F-X4": ["account", "interrupt-call", "turn1", "turn2", "interrupt", "approval-outcome"] + COMMON_F,
     "F-X5": ["account", "writer-state", "F-X5", "process-exited", "approval", "permission-mode"] + COMMON_F,
-    "F-X5b": ["account", "writer-state", "blocked-dispatch"] + COMMON_F,
+    "F-X5b-exec": ["account", "writer-state", "blocked-dispatch"] + COMMON_F,
+    "F-X5b-daemon": ["account", "blocked-dispatch"] + COMMON_F,
     "F-X6a": ["account", "files", "F-X6a"] + COMMON_F,
     "F-X6b": ["account", "F-X6b", "goal-active", "goal-after", "goal-cleared"] + COMMON_F,
     "F-X7": ["account", "F-X7"] + COMMON_F,
@@ -5045,8 +5584,8 @@ REQUIRED = {
     "L-7": ["context", "L-7", "no-automatic-work-left"],
     "L-8": ["context", "L-8", "unfinished-at-second-pause", "task-result", "no-automatic-work-left"],
     "L-13": ["context", "L-13", "no-automatic-work-left"],
-    "L-9": ["context", "L-9", "disable-residual", "disable-final"],
-    "L-10": ["context", "L-10", "task-result", "no-automatic-work-left"],
+    "L-9": ["context", "L-9", "disable-residual", "disable-final", "foreign-hook-kept"],
+    "L-10": ["context", "L-10", "b-works-after-a-disabled", "user-edit-kept", "task-result", "no-automatic-work-left"],
     "L-11": ["context", "L-11", "no-automatic-work-left"],
 }
 
@@ -5580,7 +6119,9 @@ and never leaves this private run directory. It never holds a string value, an u
 anything under a key that may hold credentials (env, token, key, secret, password, auth, cookie, header,
 bearer, helper); inside other strings, spans shaped like a credential are masked before the keyed digest,
 so a change anywhere else in the string is still detected.
-verify: PASS "untouched" when the metadata are unchanged; PASS "rewritten, same content" when the file
+Each file also gets a keyed digest of its whole text with credential-shaped spans masked first (content_h),
+so an in-place edit of the same length with the modification time put back is still seen.
+verify: PASS "untouched" only when the metadata and content_h are unchanged; PASS "rewritten, same content" when the file
 was rewritten but every compared key and value is equal; FAIL when a key or a compared value changed,
 even with the same length, naming the key paths only. --strict passes only untouched files.
 Exit 1 on any FAIL, including a missing salt.
@@ -5652,6 +6193,11 @@ def describe(path):
     except FileNotFoundError:
         return {"exists": False}
     out = {"exists": True, "size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino}
+    try:
+        with open(path, errors="replace") as f:
+            out["content_h"] = keyed(CREDENTIAL_SHAPE.sub("<masked>", f.read()))
+    except OSError:
+        out["content_h"] = None
     data = parse(path)
     if data is not None:
         out["shape"] = shape(data) if data != "<unparsable>" else "<unparsable>"
@@ -5718,7 +6264,9 @@ def main(argv):
             now = describe(path)
             name = f"file {i + 1} ({os.path.basename(path)})"
             same_meta = all(now.get(k) == before.get(k) for k in ("exists", "size", "mtime_ns", "ino"))
-            if same_meta:
+            if same_meta and not now.get("exists"):
+                ok, note = True, f"{name} still absent"
+            elif same_meta and now.get("content_h") and now.get("content_h") == before.get("content_h"):
                 ok, note = True, f"{name} untouched"
             elif now.get("exists") != before.get("exists"):
                 ok, note = False, f"{name} {'created' if now.get('exists') else 'removed'}"
@@ -6027,7 +6575,7 @@ shift_to() {
 ```python
 """Decide, before a detached `codex exec resume`, whether anything may still write to the thread.
 
-usage: python3 -I qmwriter.py THREAD_ID [--cwd DIR] [--timeout S] [--record RUN_DIR]
+usage: python3 -I qmwriter.py THREAD_ID [--cwd DIR] [--timeout S] [--record RUN_DIR] [--expect-instance PID:START]
 Polls every 5 s until the state is idle, or the timeout (default 180 s) passes, then decides:
   idle         no CLI still runs with its cwd in DIR, and either no app-server daemon runs, or the
                daemon answers and a complete scan of thread/loaded/list does not list the thread
@@ -6035,7 +6583,12 @@ Polls every 5 s until the state is idle, or the timeout (default 180 s) passes, 
   busy         a CLI still runs in DIR, or the daemon lists the thread     -> FAIL, exit 1
   unavailable  a daemon process runs, but the proxy does not answer        -> FAIL, exit 3
   ambiguous    the scan was incomplete, or the evidence disagrees: `daemon version` answers while
-               no daemon process is visible, or the reverse               -> FAIL, exit 4
+               no daemon process is visible; a Codex CLI runs in another directory and may hold the
+               thread; process visibility is incomplete (/proc mounted with hidepid, or a process whose
+               command line or directory cannot be read); more than one daemon; or, with
+               --expect-instance, the daemon is not the instance seen before  -> FAIL, exit 4
+Every decision names the daemon instance it relied on (pid and start time) as INSTANCE PID:START, so the
+same check can be repeated at admission with --expect-instance: a restarted or different daemon is ambiguous.
 Only idle lets a runbook continue; every other state stops it before the resume. The decision is
 recorded under the label writer-state. It never starts a turn and names processes by pid and name
 only. rpc.py from this directory does the scan; QM_CODEX selects another codex executable.
@@ -6072,15 +6625,47 @@ def ancestors():
     return out
 
 
+def hidden_proc():
+    """Whether /proc hides other users' processes (hidepid): then absence proves nothing."""
+    try:
+        for line in open("/proc/mounts"):
+            f = line.split()
+            if len(f) > 3 and f[1] == "/proc" and any(o.startswith("hidepid=") and o != "hidepid=0" for o in f[3].split(",")):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def start_time(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def kernel_thread(pid):
+    try:
+        return int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1]) == 2
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def processes():
-    """(daemons, clis_in_dir): app-server daemon processes, and other codex processes, each as pid:name."""
+    """(daemons, clis, unreadable): app-server daemon processes, other codex processes with their cwd, and the
+    count of user processes whose command line could not be read (incomplete visibility)."""
     mine = ancestors()
-    daemons, clis = [], []
+    daemons, clis, unreadable = [], [], 0
     for entry in os.listdir("/proc"):
         if not entry.isdigit() or int(entry) in mine:
             continue
         argv = cmdline(entry)
         if not argv:
+            if os.path.exists(f"/proc/{entry}") and not kernel_thread(entry) and entry != "1":
+                try:
+                    open(f"/proc/{entry}/cmdline", "rb").close()
+                except PermissionError:
+                    unreadable += 1
             continue
         try:
             name = open(f"/proc/{entry}/comm").read().strip()[:16]
@@ -6088,14 +6673,15 @@ def processes():
             name = "?"
         codexish = any("codex" in os.path.basename(a) for a in argv[:2])
         if "app-server" in argv and "proxy" not in argv and not any("stdio://" in a for a in argv):
-            daemons.append((entry, name))
+            daemons.append((entry, name, start_time(entry)))
         elif codexish and "app-server" not in argv:
             try:
                 cwd = os.path.realpath(os.readlink(f"/proc/{entry}/cwd"))
             except OSError:
                 cwd = None
+                unreadable += 1
             clis.append((entry, name, cwd))
-    return daemons, clis
+    return daemons, clis, unreadable
 
 
 def daemon_answers():
@@ -6130,31 +6716,47 @@ def loaded(thread):
     return ("busy", "the daemon still lists the thread") if thread in ids else ("idle", "the daemon does not list the thread")
 
 
-def state(thread, cwd):
-    daemons, clis = processes()
+def state(thread, cwd, expect=None):
+    daemons, clis, unreadable = processes()
+    if hidden_proc():
+        return "ambiguous", "/proc hides other processes (hidepid): absence cannot be shown"
+    if unreadable:
+        return "ambiguous", f"{unreadable} process(es) could not be inspected: visibility is incomplete"
     if cwd:
         root = os.path.realpath(cwd)
         inside = [f"{p}:{n}" for p, n, c in clis if c and (c == root or c.startswith(root + os.sep))]
         if inside:
             return "busy", "a CLI still runs in the project: " + ", ".join(inside[:5])
+    outside = [f"{p}:{n}" for p, n, c in clis if not (cwd and c and (c == os.path.realpath(cwd) or c.startswith(os.path.realpath(cwd) + os.sep)))]
+    if outside:
+        return "ambiguous", "a Codex CLI runs in another directory and may hold the thread: " + ", ".join(outside[:5])
+    if len(daemons) > 1:
+        return "ambiguous", "more than one app-server daemon runs"
+    inst = f"{daemons[0][0]}:{daemons[0][2]}" if daemons else "none"
+    if expect is not None and inst != expect:
+        return "ambiguous", f"the daemon instance changed since the first check (now {inst})"
     answers = daemon_answers()
     if not daemons and not answers:
         return "idle", "no app-server daemon runs"
     if not daemons and answers:
         return "ambiguous", "`daemon version` answers, but no daemon process is visible"
     if daemons and not answers:
-        return "unavailable", "a daemon process runs (" + ", ".join(f"{p}:{n}" for p, n in daemons[:3]) + ") but does not answer"
-    return loaded(thread)
+        return "unavailable", "a daemon process runs (" + ", ".join(f"{p}:{n}" for p, n, _ in daemons[:3]) + ") but does not answer"
+    st, note = loaded(thread)
+    return st, note + f" (instance {inst})"
 
 
 def main(argv):
     args = argv[1:]
     run_dir = cwd = None
     timeout = 180.0
-    while len(args) >= 3 and args[-2] in ("--record", "--cwd", "--timeout"):
+    expect = None
+    while len(args) >= 3 and args[-2] in ("--record", "--cwd", "--timeout", "--expect-instance"):
         k, v = args[-2], args[-1]
         args = args[:-2]
-        if k == "--record":
+        if k == "--expect-instance":
+            expect = v
+        elif k == "--record":
             run_dir = v
         elif k == "--cwd":
             cwd = v
@@ -6165,12 +6767,14 @@ def main(argv):
         return 64
     end = time.monotonic() + timeout
     while True:
-        st, note = state(args[0], cwd)
+        st, note = state(args[0], cwd, expect)
         if st == "idle" or time.monotonic() >= end:
             break
         time.sleep(5)
     ok = st == "idle"
     print("PASS" if ok else "FAIL", f"writer state {st}: {note}")
+    daemons = processes()[0]
+    print("INSTANCE", f"{daemons[0][0]}:{daemons[0][2]}" if len(daemons) == 1 else "none")
     if run_dir:
         line = json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "label": "writer-state",
                            "check": f"{st}: {note}"[:200], "result": "PASS" if ok else "FAIL"}) + "\n"
@@ -6302,6 +6906,44 @@ if __name__ == "__main__":
     sys.exit(main(sys.argv))
 ```
 
+<!-- qmf-file: qmts.py -->
+```python
+"""Copy a CLI's output stream to a file, and the arrival time of each line to a companion file.
+
+usage: CLI ... | python3 -I qmts.py OUT.stream.jsonl
+Writes every input line unchanged to OUT.stream.jsonl (0600) and, one per line, its arrival time as epoch
+seconds to OUT.stream.ts. handover.py uses the times only to order a stream's system/init against our gate's
+hook record (F-C5): whether the effective restrictions were known before the admission decision. No text of
+the stream is read here beyond copying it.
+"""
+
+import os
+import sys
+import time
+
+
+def main(argv):
+    if len(argv) != 2 or not argv[1].endswith(".stream.jsonl"):
+        print("FAIL usage: CLI ... | qmts.py OUT.stream.jsonl", file=sys.stderr)
+        return 64
+    out = argv[1]
+    ts = out[:-len(".stream.jsonl")] + ".stream.ts"
+    fo = os.fdopen(os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w")
+    ft = os.fdopen(os.open(ts, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w")
+    for line in sys.stdin:
+        ft.write(f"{time.time():.3f}\n")
+        fo.write(line)
+        ft.flush()
+        fo.flush()
+    fo.close()
+    ft.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+```
+
 ## Appendix B. Design walkthroughs
 
 Five cases traced through the revised text. For each one I checked that the state machine (§9.2), the hook behaviour (§11.5–11.6) and the expected test result (§14.3) agree. Times are local, in the zone of the record. These are design walkthroughs: their tests are planned (§14.3), not yet executed.
@@ -6325,7 +6967,7 @@ Five cases traced through the revised text. For each one I checked that the stat
 | 7 | **Variant W4:** the same step with only `bound` [0, 2]. P⁻ = 88.5 + 0 < 90: no crossing can be shown, because the step may cost 0.2 points. P⁺ = 92 < 99.5: safe from the limit. Rule 5: **`admit-bounded`**; the step runs, and the dated refresh after it decides, as in step 5. | §7.3; §7.5 W4 |
 | 8 | **Variant W14, a 20-point maximum:** the next action is "implement the parser", class feature, [0, 20], with nothing smaller named. P⁺ = 110: not safe from the limit; P⁻ = 88.5: no crossing. Rule 5b, **`split`**: the hooks save checkpoint N+1 with no model turn, and the answer reads `split · the largest step that cannot reach the limit is ≤ 9.5 five-hour points · name a sub-step with its result, or continue one tool call at a time`. The agent names "write `parse_header()` and its test" ([0, 3]): P⁺ = 93 < 99.5, so `admit-bounded`. No pause: 20 is an upper bound, not a cost. | §7.4 rule 5b; W14 |
 | 9 | **Variant W15, no defensible maximum:** "explore the unfamiliar `vendor/` package", basis `none`. Rule 5b: tool by tool. Each `Read` or `Grep` call is admitted alone; the synchronous `PostToolUse` saves a checkpoint after each, and the async one refreshes when 300 s have passed (Codex) or a probe is allowed (Claude). If the provider's limit arrives in the middle of one response, only that response is lost, and the task continues from the last checkpoint (§8.5). | §7.4 rule 5b; W15 |
-| 10 | **Variant W16, a stale reading:** had the last dated reading been 95 %, 20 min old, with the refresh failing, rule 1 would give `suspend(last-known)`. Its blocker records the old sample and the class stale, and is not `exhausted`. The failed refresh adds nothing, and the next fresh reading of that meter decides. | §7.4 rule 1; W16 |
+| 10 | **Variant W16, a stale reading:** had the last dated reading been 95 %, 20 min old, first seen by this active task, with the refresh failing, rule 1b would give `recheck-bounded`: one bounded useful step safe from the limit, a checkpoint before each tool call, and the refresh retried. It is not `exhausted`; the next fresh reading of that meter decides. Had the task already been paused on a confirmed block, it would stay paused (W17). | §7.4 rule 1b; W16, W17 |
 
 **Agreement check.**
 - **State machine.** No wake in steps 1–4. Then `—` → `armed` → `waiting` (§9.2).
@@ -6352,7 +6994,7 @@ Five cases traced through the revised text. For each one I checked that the stat
 | 3 | **Missing-data variants**, each staying `waiting`:<br>• the probe is `cached` ("Showing last-known usage"): insufficient, backoff 300 s;<br>• `weekly_all` is absent from a fresh report: an absent previously blocking window is not cleared;<br>• the probe is throttled until 15:20: next check 15:20;<br>• the probe returns `empty`, or fails: insufficient;<br>• the probe's account digest differs: the result is discarded and the wake holds `posture:account` (§9.6 check 5). | §6.4 classes; §6.5; §9.1 |
 | 4 | **Your counterexample, a status-line blocker.** Suppose instead the weekly blocker was recorded from the status line's `seven_day` at 95 % (key `claude:sl:7d`), while `/usage` on your university sign-in has only ever returned a `session` row.<br>• At 15:05 the fresh probe shows `session` 20 %. That row is another meter: it clears the five-hour blocker, never the weekly one.<br>• No dated source has ever reported this account's weekly meter, so W goes `waiting(no-dated-source)`. Status prints the manual action, and the tick keeps rechecking on the schedule.<br>• Only a fresh `weekly_all` row that passes clears it, under a mapping your F-C1 and F-C2 qualified for this account: equal `resets_at` for `seven_day` and `weekly_all`. Without that mapping, nothing automatic does. The status line itself never does either. | §6.2; §9.1; UT-MAPPING |
 | 5 | **Native variant.** In a project where your user settings set `autoContinueAtUsageLimit: true`, D32 has no effect (K26). After a `StopFailure` `rate_limit`, the native wait is owner of record.<br>• At 15:00, when `quota_auto_resume_fired` precedes the prompt, gate A applies §9.1. The probe shows weekly 91 %, so it **blocks** the continuation, which ends the native wait (C10). A recorded handoff passes W to T's tick.<br>• When the notification follows the prompt, the prompt ran as yours, and our next `PreToolUse` fences it after a fresh probe: late classification.<br>• Without a notification, the continuation runs ungated, and status says so. | §9.8; U-3 |
-| 6 | **Codex counterpart.** At 15:02, a read on the transport W uses shows primary 0 % with its `resetsAt` advanced past the recorded 15:00. That reset evidence dates the **whole read** after 15:00, so the five-hour threshold clears. The same read shows secondary at 91 %, now a dated weekly value, which still blocks, and `ordinaryUsageAllowed: null`, so the `exhausted` blocker does not clear either: null means unavailable. W stays waiting. A read whose values fell **without** an advanced `resetsAt` would clear nothing, however short F-X1b's measured delay was. Later, a read with `true`, the secondary's `resetsAt` advanced and its value below 90 clears them all. | §9.1 `exhausted (Codex)`; §6.3; UT-CODEX-FRESH |
+| 6 | **Codex counterpart.** At 15:02, a read on the transport W uses shows primary 0 % with its `resetsAt` advanced past the recorded 15:00. That reset evidence dates **the primary window only**, so the five-hour threshold clears. The same read shows secondary at 91 %, but the five-hour rollover dates neither the weekly value nor `ordinaryUsageAllowed` (§6.3): the weekly blocker stays, whatever value the read shows, and so does the `exhausted` incident, which was reported through `ordinaryUsageAllowed: false` and now shows `null`, unavailable. W stays waiting. A read whose values fell **without** an advanced `resetsAt` would clear nothing. Later, a read in which the **secondary's own** `resetsAt` shows a newer instance, its value below 90, and `ordinaryUsageAllowed: true`, clears them all; had the weekly value fallen below 90 within its instance, status would show the manual check instead. | §9.1 `exhausted (Codex)`; §6.3; UT-CODEX-FRESH |
 | 7 | **Monday 09:05.** The tick's probe is fresh: weekly 2 %, five-hour 0 %. All blockers clear. The posture verifies:<br>• the CLI version, unchanged since your imports;<br>• the account, like for like, with no re-login since the pause (no `auth_success`, `loginExpiresAt` unchanged; partial on Claude without the telemetry identifier, K21);<br>• billing configuration, model, and the settings files' permission rules re-read by the gate;<br>• sandbox, worktree, selection, children, and no background process;<br>• the writer, which is the same interactive process, idle, with the tick in it.<br>The admission compare-and-set moves W to `delivering`, writes the lease's turn {interactive instance, `prompt_id`, dispatch D}, and injects the restore context. That interactive process never inherited `QM_DISPATCH_ID`, so `qm restore --dispatch D` gives stage 4 through the lease's admitted turn; the next action gives stage 5: **`delivered`**. | §9.4 rule 1; §9.5; §9.6 |
 
 **Agreement check.**
