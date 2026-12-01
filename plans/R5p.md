@@ -568,7 +568,7 @@ A capability is claimed for a surface only when its prerequisites hold. `qm doct
 |---|---|---|---|---|---|
 | K-1 Activation | Our user hooks trusted (X12) and firing: L-1 | Same: L-1 | Plugin hooks (C15): L-1 | Hooks in `-p` (C8): L-1 | Nothing runs half-activated. The surface is inert, and `qm doctor` names the missing piece. |
 | K-2 Observation during work | `account/rateLimits/read` per transport (X1): F-X1 | Same | The probe, dated (F-C2); the status line, undated (F-C1) | The probe (F-C2) | The windows are `unknown`: bounded steps continue, launches are deferred, and nothing supports an early pause (§6.5) |
-| K-3 Dated non-billable refresh while waiting (needed for every automatic recovery) | A transport that shows a reset without a turn (F-X1b on that transport); clearing only by a read with its own reset evidence (§6.3) | Same | The probe: `fresh` class, non-billable, account-checked, its cached fallback classified (F-C2) | Same | That provider's wakes are manual-only, attached and detached. Policy, checkpoints, proactive pause and `qm resume` still work. **Partial even when proven:** a spend-window blocker; a Codex `exhausted` blocker on an account whose reads only return `ordinaryUsageAllowed: null`; and a status-line blocker of a meter the probe never reports, without a qualified mapping, are manual-only (§9.1). |
+| K-3 Dated non-billable refresh while waiting (needed for every automatic recovery) | A transport that shows a reset without a turn (F-X1b on that transport); clearing only by a read with its own reset evidence (§6.3) | Same | The probe: `fresh` class, non-billable, account-checked, its cached fallback classified (F-C2) | Same | That provider's wakes are manual-only, attached and detached. Policy, checkpoints, proactive pause and `qm resume` still work. **Partial even when proven:** a spend-window blocker; a Codex `exhausted` blocker on an account whose reads never offer `ordinaryUsageAllowed: true`; and a status-line blocker of a meter the probe never reports, without a qualified mapping, are manual-only (§9.1). |
 | K-4 Attached delivery through the existing writer | Helper → daemon `turn/start` into a TUI on the daemon: F-X3, F-X4 | — (exec ends with its run) | The gated tick (C12): F-C3 | — | The wake waits while the session is open, and continues detached after exit (K-5) |
 | K-5 Detached delivery after proven quiescence | `codex exec resume T -`, with our hooks firing in exec: F-X5 | Same | `claude -p --resume S`, exact (C13): F-C4, F-C5 | Same | Detached recovery is manual; attached may still work |
 | K-6 Delivery correlation | Returned turn id, user item `clientId` with `turnId`, hooks with `turn_id`, the receipt (X5, X10): F-X4, F-X2 | Environment marker, hooks, the receipt: F-X5 | `prompt_id` and `CLAUDE_CODE_SESSION_ID` (C5, C9): F-C5 | Same | Every dispatch ends `held(uncertain-delivery)`, manual in effect |
@@ -596,7 +596,7 @@ A capability is claimed for a surface only when its prerequisites hold. `qm doct
 - usage-billed sign-ins (API keys, Bedrock, Vertex);
 - a Codex TUI with `--no-daemon` while it is open;
 - hooks disabled in any settings source;
-- an account whose Codex reads only return `ordinaryUsageAllowed: null`;
+- an account whose Codex reads never offer `ordinaryUsageAllowed: true` (§9.1);
 - a spend-window blocker;
 - a meter that no dated source reports;
 - any configuration after a CLI upgrade, until you requalify it.
