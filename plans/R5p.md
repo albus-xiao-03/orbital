@@ -625,9 +625,10 @@ Evidence gathered on 2026-11-30 and checked again on 2026-12-01 for this revisio
 
 **Found after the commit `5d6a873`, corrected in its consistency fix (prose only).** Checking that each qualification gives one answer everywhere, I found:
 - four sentences that still nudged Codex outside dispatches before F-X6a passed (§7.7 rule 4, §13.4's F-X6 row, UT-PROGRESS and A.2's F-X6a), against this revision's rule; and §1.3 and §10.3 spoke of a wrapping that F-X6a records, which no published step does, since the probe passes only on the verbatim nudge. They now say: no Codex nudge until F-X6a passes for the installed CLI version, and a wrapping counts only once a revision lists it and F-X6a passes with it;
-- owner texts that named less than their verdict applies: F-X5b-exec's and F-X5b-daemon's pass conditions now state the token, thread, delta and turn-item vetoes, F-X5's writer check states that its own ancestors count, and F-C2's account bullet states §13.4's sign-in rule.
+- owner texts that named less than their verdict applies: F-X5b-exec's and F-X5b-daemon's pass conditions now state the token, thread, delta and turn-item vetoes, F-X5's writer check states that its own ancestors count, and F-C2's account bullet states §13.4's sign-in rule;
+- one code block outside every case: A.2's generic Codex preamble, which my B1 rewrite guarded with `qmf_ok F-C6`, a Claude case. It repeated steps every Codex case's own chain already holds, and no case or suite runs it (each case's blocks are taken from its own section), so it is now a sentence. A check of every A.2 and A.3 section found no other guard naming another section's case.
 
-Every code block is byte-identical to the committed `5d6a873` (`check/same_blocks.py`), so the offline results above stand.
+Every other code block is byte-identical to the committed `5d6a873`, in the same order, so the offline results above stand.
 
 **Earlier revisions** (unchanged; Revisions 4 to 8 record their own conduct in commits `e885e32`, `2a8a886`, `067bda7`, `a3ddbe4` and `640cdcb`, apart from the Git commands and the real `claude auth status` disclosed above): in Revision 3 I wrote two temporary files into the session scratchpad, and ran a stray `rm -rf /dev/null` that failed harmlessly; in Revision 1 I deleted three temporary documentation copies and re-downloaded them at once. The temporary files of Revisions 4 to 8 are under `.tmp/r5p/plan-rev4-20261201/` to `.tmp/r5p/plan-rev8-20261201/`, untouched by this revision.
 
@@ -3555,15 +3556,7 @@ else echo "STOP no ready run of this case in this terminal (its start or setup f
 
 #### Codex CLI (your Codex sandbox, ChatGPT sign-in, disposable `CODEX_HOME`)
 
-Each Codex case begins with `export CODEX_HOME="$QMF_ROOT/codex-home"`, then these lines right after `qmf.sh`:
-
-```bash
-if qmf_ok F-C6; then
-REAL_CODEX_HOME=$(cat "$QMF_ROOT/real-codex-home.txt")
-python3 -I "$QMF_ROOT/qmsnap.py" save "$QMF_DIR" "$REAL_CODEX_HOME/config.toml" "$REAL_CODEX_HOME/hooks.json"
-python3 -I "$QMF_ROOT/rpc.py" account/read '{}' > "$QMF_DIR/account.rpc.txt"; echo $? > "$QMF_DIR/account.exit"
-else echo "STOP no ready run of this case in this terminal (its start or setup failed, or another case ran since): nothing was run"; fi
-```
+Each Codex case begins with `export CODEX_HOME="$QMF_ROOT/codex-home"`. Its setup chain saves a snapshot of your real `config.toml` and `hooks.json` (`qmsnap.py save`, from the path in `$QMF_ROOT/real-codex-home.txt`) before `qmf_ready`, and once the case is ready its first command reads the account (`rpc.py account/read`) into `account.rpc.txt`. Every case block below already contains both steps: there is nothing separate to run. (Revision 9 as first committed still showed them here as a block of their own, guarded by `qmf_ok F-C6`, a Claude case, so in the Codex sandbox it could only print STOP.)
 
 Each case ends with the `account` check from that read, `python3 -I "$QMF_ROOT/qmsnap.py" verify "$QMF_DIR" --record`, `python3 -I "$QMF_ROOT/qmctx.py" "$QMF_DIR" --codex`, and the verdict. If the disposable home is signed out, `account/read` answers `account: null` with `requiresOpenaiAuth: true`: that documented answer is accepted as "signed out", and the case ends `CASE INCOMPLETE` rather than failed; sign in to the disposable home and run it again.
 
