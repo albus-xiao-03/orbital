@@ -1,5 +1,7 @@
 **Requirements 5 preview · Draft for implementation planning · 29 November 2026 · Intended repository path `specs/R5p.md`**
 
+> **Status (2026-12-04):** Terminated. The operator declared R5p unreliable and terminated its development. Its implementation plan, `plans/R5p.md`, ends at Revision 12 (`d33697c`), which was never approved; nothing is implemented. The requirements below are unchanged and kept as a record.
+
 An operator should be able to give either agent an ordinary development task and walk away across a quota reset. The agent should put its available quota to work on the requested objective, including the reasoning, implementation and verification the task deserves. It must preserve enough allowance to checkpoint and resume unfinished work in the same conversation when capacity returns. One-time setup should cover subsequent tasks in the enabled project.
 
 # Preview scope
