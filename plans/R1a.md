@@ -1,11 +1,11 @@
 # R1a Implementation Plan — engagement binding and Claude session continuity
 
-> **Status:** Revision 4, for your review. Nothing is implemented. One choice is yours before implementation: the enforcement architecture (§5.7, OD-10, D19). Sections that depend on it are marked **Conditional (§5.7)**; they are written for the recommended candidate G, and §5.9 states what changes under L or C. Four gates apply in order (§3.4): plan approval with your architecture choice, offline fixture work, live-test permission, release acceptance; the one exception you may grant is Phase F under its live-test permission before you choose, as evidence for the choice. This revision changes no code and runs nothing live.
+> **Status:** Revision 5, for your review. Nothing is implemented. Your decision D19 of 2026-12-04 is recorded as OD-13: the isolated launcher is the design (§5.7). Its feasibility gates (LG-1 … LG-9) and your implementation approval remain open. A gateway or combined design appears only as a conditional later proposal, which needs a named capability gap and its own evaluation (§5.8, §5.9). Your answer to D24, also of 2026-12-04, is recorded as OD-16. The stock CLI and ordinary code execution can always initialize a session locally somewhere ORBITAL cannot reach; for such a copy, containment is OD-1's guarantee (conflict K-LOCAL, §5.7). Four gates apply in order (§3.4): plan approval, offline fixture work, live-test permission, release acceptance. This revision changes no code and runs nothing live.
 > **Implements:** `specs/R1a.md` (R1a-01 … R1a-08, acceptance R1a-A1 … R1a-A7) · **Builds on:** R1 as implemented in `orbital_core.bridges` at `1ce58b8` · **Governed by:** `CONSTRICTION.md`, which overrides this plan, every decision in it and every permission recorded in it.
-> **Branch:** `dev/advance` · **Revision 1:** `85d557d` (2026-11-28) · **Revision 2:** `b55a739` (2026-11-29) · **Revision 3:** `4ce7259` (2026-11-30) · **Revision 4:** 2026-12-04, after your three decisions of 2026-12-04 (§5.1: OD-10 … OD-12) and the remaining revision-3 findings. §17 lists every correction with its test and closing evidence.
+> **Branch:** `dev/advance` · **Revision 1:** `85d557d` (2026-11-28) · **Revision 2:** `b55a739` (2026-11-29) · **Revision 3:** `4ce7259` (2026-11-30) · **Revision 4:** `120bacb` (2026-12-04) · **Revision 5:** 2026-12-04, after your decisions of the Revision 5 request (§5.1: OD-13 … OD-16) and the review of its R1a amendment. §17 lists every correction with its test and closing evidence.
 > **Plan family:** `plans/R1a.md` → `plans/R2.md` → `plans/R3.md` → `plans/R4.md`, released in that order. Each plan stands on its own; §16 lists what later plans extend.
-> **Labels used in this plan:** **Operator decision** (OD-n): settled by you; never reopened here. **Recommendation**: my technical proposal, awaiting your approval. **Assumption**: not yet established, with the evidence that will settle it. **Request**: a future permission request, not granted. **Granted permission**: a permission you gave earlier, with its date. **Open**: a requirement this plan cannot yet show to be met, with its blocker and the smallest verification that could close it. **Conditional (§5.7)**: depends on the enforcement architecture you choose; written for G, with the L and C differences in §5.9. **Documented**: stated in Claude Code's documentation as read on 2026-12-04 (§2.3), not yet observed on your installation. Tests are **planned** unless marked **verified**, with their evidence. In protocol text, a *verified* response (for example verified `400 invalid_request`) is R1's term for a reply whose authentication the client checked; it is not a test label.
-> **Words used:** *host service* is `orbital-host`, on the machine that runs the sandboxes, outside them; *enforcement point* is the operator-controlled component that decides whether Claude work reaches the model provider: the gateway under G, the launcher and its launch sandbox under L, both under C (§5.7); *gateway* is `orbital-gateway`, the provider gateway (§5.8); *launcher* is `orbital-launcher` (§5.9); *dispatch* is one task's time-bounded permission at the enforcement point; *access record* is the enforcement point's durable record of what a dispatch did (§6.7); *executor* is `orbital-bridge serve` inside the Claude sandbox; *coordinating agent* is Codex, which the specification calls the coordinator; *operator* is you.
+> **Labels used in this plan:** **Operator decision** (OD-n): settled by you; never reopened here. **Recommendation**: my technical proposal, awaiting your approval. **Assumption**: not yet established, with the evidence that will settle it. **Request**: a future permission request, not granted. **Granted permission**: a permission you gave earlier, with its date. **Open**: a requirement this plan cannot yet show to be met, with its blocker and the smallest verification that could close it. **Conditional (§5.8)**: belongs only to a later gateway or combined proposal, which needs a named capability gap and its own evaluation; not part of this design. **Documented**: stated in Claude Code's documentation as read on 2026-12-04 (§2.3), not yet observed on your installation. Tests are **planned** unless marked **verified**, with their evidence. In protocol text, a *verified* response (for example verified `400 invalid_request`) is R1's term for a reply whose authentication the client checked; it is not a test label.
+> **Words used:** *host service* is `orbital-host`, on the machine that runs the sandboxes, outside them. *Launcher* is `orbital-launcher`, the enforcement point. It runs in the operator-only **launch sandbox**, which alone starts Claude Code and holds your login, the transcripts and the managed settings (§5.7). The *worker sandbox* is where Claude Code's shell commands, hooks and MCP servers run (revision 4's Claude sandbox). *Executor* is `orbital-bridge serve` in the worker sandbox; it hosts the **exec service** and, from R2, the worker socket. *Exec client* is the launcher's forwarding program, set as Claude Code's shell and shell prefix. *Relay* is `orbital-codex serve` in the Codex sandbox; it owns Codex's app-server on thread C and records thread proofs (§5.7). *Dispatch* is one task's time-bounded permission at the launcher. *Transition* is one approved creation, switch, return or adoption, identified by its id (§8.4). *Launcher record* is the launcher's durable record of what a dispatch and a transition did (§6.7), replacing revision 4's access record. *Gateway* is `orbital-gateway`, which appears only in the conditional §5.8. *Coordinating agent* is Codex, which the specification calls the coordinator. *Operator* is you.
 
 ## Contents
 
@@ -25,24 +25,51 @@
 14. [Out of scope](#14-out-of-scope)
 15. [Definition of done](#15-definition-of-done)
 16. [Forward compatibility with R2, R3 and R4](#16-forward-compatibility-with-r2-r3-and-r4)
-17. [Revision 4 corrections](#17-revision-4-corrections)
+17. [Revision 5 corrections](#17-revision-5-corrections)
 18. [Revision history](#18-revision-history)
 
 ---
 
 ## 1. Summary
 
-R1 starts a fresh Claude Code session for every task. R1a gives ORBITAL one **engagement**: one bound top-level Codex thread and one selected Claude conversation in which ordinary tasks continue. Codex can propose a fresh conversation or a return to a retained one; only your explicit decision can make it happen, and nothing the agents can write decides or bypasses that.
+R1 starts a fresh Claude Code session for every task. R1a gives ORBITAL one **engagement**: one bound top-level Codex thread and one selected Claude conversation in which ordinary tasks continue. Codex can propose a fresh conversation or a return to a retained one; only your explicit, signed decision makes it happen.
 
-- **Your architecture choice comes first (OD-10).** §5.7 compares an isolated launcher (L), the model gateway (G) and their combination (C) on one scenario: a delegated tool starting an unapproved top-level Claude session while A works, traced through process creation, start-up hooks, session creation and the first model request. **Recommendation: G.** It is rewired so that Claude Code keeps your claude.ai login: only `ANTHROPIC_BASE_URL` is set, because revision 3's `ANTHROPIC_AUTH_TOKEN` would displace your subscription, as Claude Code's documentation states. Everything that does not depend on the choice is revised now; the rest is marked conditional.
-- **Authority and records on the host (OD-1).** As revision 3: the host service keeps the binding, trusted signers, decisions, replay records and task ledger; your decisions are SSH-signed must-understand documents containing everything you approve.
-- **Prevention before it happens (OD-1), conditional.** Under G, your network policy denies every Anthropic host to both agent sandboxes, and the gateway forwards a model request only for an open dispatch of the selected session. A `claude` that a task starts by any route, a cloud or Remote Control session and a raw model call never reach the provider. Ordinary coding tools and genuine subagents keep working.
-- **Thread proof (OD-8), conditional.** A delegation, proposal or reply is admitted only with an attestation that thread C's model emitted that exact command, which now names the Claude session and selection revision it was authorized for.
-- **An exact signed cutoff for an approved first task (OD-12).** You see and sign the absolute deadline together with the task id, brief, target and expected revision. Approve at 10:00 with a 10:30 cutoff: if the old session becomes idle at 10:20 the task has ten minutes; at or after 10:30 it never starts. Nothing but an extension you sign changes it, and each extension has one outcome: applied before the deadline (the executor's record), refused (on positive evidence only), or unknown until that evidence arrives.
-- **One working root, kept occupied.** Processes that a task's root leaves behind keep the slot, for the same session too, until they end or bounded termination confirms their exit.
-- **Recovery by stable ids and independent evidence.** A lost acknowledgement of a dispatch opening is reconciled by its id before the slot is released or anything is retried. Selection comes only from the host store, launch and model quiescence from the access record, and process quiescence from positive executor evidence or bounded termination (§6.7). Every start of the host service begins a new authorization epoch: an approval not yet applied must be signed again.
-- **R1 kept on the wire; legacy access narrowed (OD-2).** v1 submissions are refused on your thread-bound engagement and served on compatibility engagements; a pruned v1 task answers with R1's own retention meaning.
-- **Verification.** A temporary harness with fake CLIs and a fake provider covers every rule. Live Claude runs need your separate grant (at most 19, §3.2), and none is authorized. Live Codex and host-level steps are yours.
+- **The launcher is the design (OD-13).**
+  - Claude Code runs only in an operator-only launch sandbox, started by `orbital-launcher` for an open dispatch, with your claude.ai login used normally there.
+  - Its shell commands, hooks and MCP servers run in the worker sandbox, through ORBITAL's forwarding shell and shell prefix.
+  - Its file tools work on the shared project tree. The kernel (Landlock) confines them to that tree and to the session's own state.
+  - The worker and Codex sandboxes reach no Anthropic host and hold no Claude credential. No model traffic passes through ORBITAL.
+  - The launcher's feasibility (LG-1 … LG-9) and your implementation approval remain open. A gateway is only a conditional later proposal (§5.8).
+- **Permission before any Claude work, and an honest limit (OD-16).**
+  - Every route to new Claude work meets the same launcher before any model or tool work: a delegation, a tool, a start-up hook, and a native `/clear`, `/resume` or `/fork` typed during your takeover.
+  - Claude Code can start nowhere else with your login.
+  - The launcher's own hooks freeze a session it was not told to run, and refuse that session's prompts.
+  - No design can stop two things while ordinary code runs: a copy of the stock CLI initializing a session locally in a sandbox without your login, and the CLI allocating an id for a native gesture before its first hook runs.
+  - That conflict (K-LOCAL) is in §5.7. Your OD-16 settles it: such a copy is contained, recorded where seen, and never reported as prevented.
+- **A handoff of three observable events.**
+  1. Your signature and the exact source selection are verified.
+  2. A's work drains, and the single root slot is reserved before B starts.
+  3. B is selected only when the launcher records the provider's response to B's authorized first request. That record is bound to the engagement, thread, revision, transition, dispatch, process, session, brief, context and cutoff.
+
+  Until then A stays selected. An abort, a lost acknowledgement or any doubt never restarts anything.
+- **Who enforces what (§5.3).** Every component, store, credential and mount has an owner and a named enforcer. Three things are never counted as prevention: an agent-writable label, a missing credential, or a refused first request.
+- **Authority and records on the host (OD-1).**
+  - As revision 4: the host service keeps the binding, trusted signers, decisions, replay records and task ledger.
+  - Your decisions are SSH-signed must-understand documents.
+  - In versioned fields they now also name the Codex thread and the full effective context: instructions, skill files, tools, agents, output style, hooks and history.
+- **An exact signed cutoff, enforced at the launcher (OD-12).**
+  - Waiting counts against the cutoff.
+  - At the cutoff the launcher freezes the Claude process in the kernel at once, then ends the task's tools. Cleanup may continue while the slot stays held.
+  - Only an extension the launcher records before the old cutoff raises it. Each extension has one outcome, retrievable by decision id; a late acknowledgement grants nothing.
+- **Thread proof from the relay (OD-8).**
+  - The relay owns Codex's app-server on thread C and attests each command C's model emits.
+  - Another thread in the sandbox gets no attestation, even if it presents C's id.
+  - Protecting the relay from Codex's own commands needs your provisioning (S-0b).
+- **Recovery by stable ids and independent evidence.** Unchanged in principle; the launcher record replaces revision 4's gateway journal.
+- **Verification.**
+  - A temporary harness covers every rule: the real launcher, real kernel confinement, a fake CLI and a fake upstream. An enforcing fixture replaces F-8's observation.
+  - Live Claude runs need your separate grant (at most 19, §3.2); none is authorized.
+  - Live Codex and host-level steps are yours.
 
 ---
 
@@ -53,7 +80,7 @@ R1 starts a fresh Claude Code session for every task. R1a gives ORBITAL one **en
 | Item | State |
 |---|---|
 | R1 | Implemented in `orbital_core` (46 modules; standard library only). Fix round 1 done. Your targeted re-test (A-1 D-9, A-2 D-7, A-3 D-2) is pending and is scheduled on the unchanged R1 code before any R1a code (Phase 0.5). |
-| Branch | `dev/advance` at `09dd0ff`: R1 code identical to `1ce58b8`, plus the revision-3 plans (`4ce7259` … `09dd0ff`). No code change since revision 2. |
+| Branch | `dev/advance` at `8f810e1`: R1 code identical to `1ce58b8`, plus the revision-4 plans (`120bacb` … `8f810e1`). No code change since revision 2. |
 | Environment | `.venv` (Python 3.14.10); uv Python 3.11.18 and 3.12.16; OpenSSL 3.5.9; OpenSSH 10.0; Claude Code 2.1.336 (it updated itself from 2.1.332 after revision 3); Codex CLI 0.172.0, not logged in. |
 
 ### 2.2 What R1 does today that R1a changes
@@ -63,11 +90,11 @@ Paths are relative to `orbital_core/bridges/`. Line numbers are those of `1ce58b
 | Behaviour | Where | Consequence for R1a |
 |---|---|---|
 | The client creates a fresh UUID per task | `client/bridge_client.py:62` | Kept: the task id stays the client's; it is no longer a session id. |
-| The executor passes the task id to `--session-id` | `executor/utils/claude_code_executor.py:38-43`, `executor/claude_code_executor.py:67` | Replaced: the session id comes from the host's selection; `--resume` continues it. |
-| Codex reaches the Claude sandbox's server directly; that server decides everything | R1 topology, `plans/R1.md` §5 | Replaced: Codex reaches only the host service; the executor acts only on its commands; model access goes through the enforcement point (§5.7). |
+| The executor passes the task id to `--session-id` | `executor/utils/claude_code_executor.py:38-43`, `executor/claude_code_executor.py:67` | Replaced: the session id comes from the host's selection; the launcher starts `--resume` or `--session-id` (§8.2). |
+| Codex reaches the Claude sandbox's server directly; that server decides everything | R1 topology, `plans/R1.md` §5 | Replaced: Codex reaches only the host service; Claude Code runs only under the launcher in the launch sandbox, and the executor in the worker sandbox runs its tool commands (§5.7). |
 | `--resume`, `--continue`, `--session-id` refused in `claude_args` | `server/server_config.py:40-50` | Kept and widened (§8.5). |
-| The registry is in memory; `admit` rejects a second task while one runs | `server/task_registry.py:45-72` | Admission moves to the host service; the executor keeps a persistent evidence record. |
-| A crash orphans the Claude process; descendants are tracked only in memory | `server/task_supervisor.py:33-81`; `executor/process_runner.py` | The executor becomes a child subreaper, so every process a run starts stays under it; leftovers and orphans are reconciled (§8.5, §8.6). |
+| The registry is in memory; `admit` rejects a second task while one runs | `server/task_registry.py:45-72` | Admission moves to the host service; the launcher keeps the independent record, the executor a persistent evidence record of the tools. |
+| A crash orphans the Claude process; descendants are tracked only in memory | `server/task_supervisor.py:33-81`; `executor/process_runner.py` | The launcher owns Claude Code's process (its cgroup, `PDEATHSIG`); the exec service is a child subreaper for the tools; leftovers and orphans are reconciled (§8.5, §8.6). |
 | The v1 health body must be exactly `{"service": "orbital-bridge", "protocol_version": "1"}`; v1 codes and keys are decoded strictly | `client/utils/bridge_client.py:112-121`; `models/error_code.py`; `models/task_result.py:86` | The host service answers v1 byte-for-byte; v1 routes never carry a new code or key. |
 | One key for everything, held in both sandboxes | `auth/`, `plans/R1.md` §9 | Separate credentials by role (§5.2); none of the privileged ones reaches an agent. |
 
@@ -79,13 +106,18 @@ No provider account was used and no CLI was run against a provider. Claude Code 
 |---|---|---|---|
 | Claude Code 2.1.336 has `--resume`, `--session-id`, `--fork-session`, `--output-format stream-json`, `--settings`, `--setting-sources`, `--plugin-dir`, `--restricted`, `--safe-mode`, `--bare`, `--system-prompt-snapshot`; `--bg`, `--cloud`, `--remote-control`, `--teleport` and `--environment` open other kinds of session; `--bare` skips hooks, auto-memory and `CLAUDE.md` discovery but "OAuth and keychain are never read"; `--safe-mode` disables `CLAUDE.md`, skills, installed plugins, hooks and MCP servers while authentication works normally | `claude --help` (2026-12-04, `.tmp/plans-20261204/checks/claude-help.txt`) | Dispatch by exact id; deny-list (§8.5); context control (§5.7) | **Verified** (help text); behaviour confirmed in Phase F |
 | Authentication precedence: cloud-provider credentials, then `ANTHROPIC_AUTH_TOKEN` (sent as `Authorization: Bearer`), `ANTHROPIC_API_KEY`, `apiKeyHelper`, `CLAUDE_CODE_OAUTH_TOKEN`, profile credentials, and the claude.ai login last. An API key is "used instead of your … subscription even if you are logged in"; Console usage "is billed per token to your organization" | Documentation: `authentication`, `env-vars`, `costs` pages | Why revision 3's `ANTHROPIC_AUTH_TOKEN` is dropped (D21) | **Documented** |
-| Setting only `ANTHROPIC_BASE_URL`, "without a gateway credential, doesn't replace the subscription … a saved claude.ai login remains the active credential, so its usage limits and billing apply" | Documentation: `llm-gateway`, "Subscriptions and gateways" | The gateway's wiring (§5.8) | **Documented**; on your installation, gate S-0a |
-| A gateway must forward `anthropic-version` and `anthropic-beta` unchanged (stripping the claude.ai OAuth value fails with 401); requests carry `x-claude-code-session-id`, "a unique identifier for the current Claude Code session"; Remote Control is disabled when the base URL is not `api.anthropic.com` (from 2.1.196) | Documentation: `llm-gateway-protocol`, `env-vars` | C2's session identity; the relay rules (§5.8) | **Documented**; presence on every request is gate G-2 |
-| Its model requests also carry `x-claude-code-agent-id`, `x-claude-code-parent-agent-id` and `x-claude-code-prompt-id`; the 2.1.332 strings also name `CLAUDE_CODE_USE_GATEWAY`, which the documentation does not mention and R1a no longer sets | Strings of the installed binary | Subagent and turn identity at the gateway | **Verified statically**; presence is gate G-2 |
+| Setting only `ANTHROPIC_BASE_URL`, "without a gateway credential, doesn't replace the subscription … a saved claude.ai login remains the active credential, so its usage limits and billing apply" | Documentation: `llm-gateway`, "Subscriptions and gateways" | A gateway's wiring, conditional (§5.8); why the launcher sets no credential or endpoint variable (§5.7) | **Documented** |
+| A gateway must forward `anthropic-version` and `anthropic-beta` unchanged (stripping the claude.ai OAuth value fails with 401); requests carry `x-claude-code-session-id`, "a unique identifier for the current Claude Code session"; Remote Control is disabled when the base URL is not `api.anthropic.com` (from 2.1.196) | Documentation: `llm-gateway-protocol`, `env-vars` | A gateway's relay rules, conditional (§5.8) | **Documented** |
+| Its model requests also carry `x-claude-code-agent-id`, `x-claude-code-parent-agent-id` and `x-claude-code-prompt-id`; the 2.1.332 strings also name `CLAUDE_CODE_USE_GATEWAY`, which the documentation does not mention and R1a no longer sets | Strings of the installed binary | Subagent and turn identity at a gateway, conditional (§5.8) | **Verified statically** |
 | OAuth sign-in "is designed to support ordinary use of Claude Code"; the terms do not prevent "an end user from signing in to the unmodified Claude Code binary with their own Claude subscription"; third-party developers may not "route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users"; Education plans are not addressed | Documentation: `legal-and-compliance` | Allowance and terms (§5.7) | **Documented**; your plan's terms and any organization policy are yours to confirm |
-| `CLAUDE_CODE_SHELL_PREFIX` wraps "Bash tool calls, hook commands, status line commands, and stdio MCP server startup commands" (exec-form and PowerShell hooks excepted), documented as "useful for logging or auditing"; Claude Code's own sandbox "covers shell commands only", not file tools, MCP servers or hooks; a `SessionStart` hook cannot block a session (exit 2: "the session … proceeds"); managed settings apply "above every other level" | Documentation: `env-vars`, `sandboxing`, `hooks`, `settings` | Candidate L (§5.9); why no hook can enforce OD-1 | **Documented** |
-| Its own messages state that, from 2.1.317, "a Claude Code … gives itself a new session id when a session's command starts it", unless `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID` is set | Strings of the installed binary | A `claude` started by a task's tools presents a new session id | **Verified statically**; behaviour is gate G-2 |
-| Codex 0.172.0 has a configurable model backend (`chatgpt_base_url`, default `https://chatgpt.com/backend-api/`, and `OPENAI_BASE_URL`) and per-request session identifiers | Strings of the installed binary | Routing thread C's model traffic through the gateway | **Verified statically**; working with your sign-in type is gate G-5 |
+| `CLAUDE_CODE_SHELL_PREFIX` wraps "Bash tool calls, hook commands, status line commands, and stdio MCP server startup commands"; "PowerShell hooks and exec-form hooks run without the prefix" (a hook is exec form when `args` is set); a bare path runs each command as `<prefix> '<command>'`, the command line one shell-quoted argument, for Bash the full invocation Claude Code assembles; documented as "useful for logging or auditing". Claude Code's own sandbox "covers shell commands only"; a `SessionStart` hook cannot block a session; managed settings apply "above every other level" | Documentation: `env-vars`, `sandboxing`, `hooks`, `settings` | The launcher's forwarding and its own hooks (§5.7) | **Documented**; behaviour on 2.1.336: LG-1, LG-3 |
+| Hooks: `SessionStart`'s `source` is `startup`, `resume`, `clear`, `compact` or `fork`; every hook receives `session_id`, `transcript_path`, `cwd`, `prompt_id`; exit 2 blocks `UserPromptSubmit` ("Blocks the prompt"), `PreToolUse`, `Stop`, `SubagentStop`, `PreCompact`; a command hook times out after 600 s by default (30 s for `UserPromptSubmit`) and Claude Code "cancels" it, "discarding the hook's output"; events include `SubagentStart`, `SessionEnd`, `StopFailure`, `ConfigChange`, `CwdChanged`, `WorktreeCreate` | Documentation: `hooks` (read 2026-12-04) | The launcher's session gates (§5.7); a gate never relies on a timeout | **Documented**; payloads on 2.1.336: LG-8 |
+| Settings: excluding `project` from `--setting-sources` skips project rules, excluding `local` skips `CLAUDE.local.md` (project `CLAUDE.md`, agents, skills, commands, output styles and `.mcp.json` not stated); `claudeMdExcludes` skips listed `CLAUDE.md` files (user, project, local; not managed ones); auto memory off with `autoMemoryEnabled: false` or `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`; managed `allowManagedHooksOnly` blocks "user, project, and local hooks, hooks … from other installed plugins, and hooks declared in agent frontmatter"; `allowManagedPermissionRulesOnly`, `allowManagedMcpServersOnly` with `allowedMcpServers`, `permissions.disableBypassPermissionsMode`, `disableRemoteControl`; "Nothing in your own settings files or `--settings` overrides a managed key", managed `env` included; `DISABLE_AUTOUPDATER`, `DISABLE_UPDATES` | Documentation: `settings`, `settings-reference`, `memory`, `env-vars` | The launch configuration (§5.7) | **Documented**; effect on 2.1.336: LG-3, LG-7 |
+| Print mode's `init` carries `session_id`, `apiKeySource`, `tools`, `mcp_servers`, `model`, `permissionMode`, `slash_commands`, `output_style`, `agents`, `skills`, `plugins`, `cwd`; `--include-partial-messages` emits `stream_event` records (`message_start` among them); `result` carries `subtype`, `is_error`, `session_id`, `usage` (subagents excluded), `num_turns`, `stop_reason`, `permission_denials`, `errors` | Documentation: `headless`, `cli-reference`, Agent SDK types | The launcher's context comparison and admission record (§5.7, D26) | **Documented**; presence on 2.1.336: F-1 |
+| The built-in commands `/clear`, `/resume` (which can attach to a running background session), `/branch`, `/fork` ("a new background session") and `/rewind` change the conversation inside one process; no documented setting disables built-in commands (`--disable-slash-commands` "Disable all skills and commands"); cloud sessions are disabled only by an organization policy; agent-team teammates are "full, independent Claude Code session[s]" (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`), not started in print mode; `--bg` is rejected in print mode | Documentation: `commands`, `cli-reference`, `claude-code-on-the-web`, `agent-teams`, `headless` | Why native changes are gated after the fact (K-LOCAL), and K-CLOUD | **Documented** |
+| Whether Claude Code runs `git` itself, outside the Bash tool and the prefix, is not documented | Documentation (absence) | The git shim (§5.7) | **To test:** LG-3 |
+| Its own messages state that, from 2.1.317, "a Claude Code … gives itself a new session id when a session's command starts it", unless `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID` is set | Strings of the installed binary | A copy started by a task's tools presents a new session id unless told otherwise (K-LOCAL, §5.7) | **Verified statically**; behaviour: F-10 |
+| Codex 0.172.0 has a configurable model backend (`chatgpt_base_url`, default `https://chatgpt.com/backend-api/`, and `OPENAI_BASE_URL`) and per-request session identifiers | Strings of the installed binary | A gateway for Codex's traffic, conditional (§5.8) | **Verified statically** |
 | Transcripts are JSONL under `~/.claude/projects/<escaped cwd>/<session>.jsonl`, with `sessionId`, `promptId` | Transcripts of the authorized runs of 2026-11-28 | Evidence only (agent-writable) | **Verified** on 2.1.322 runs |
 | `ssh-keygen -Y sign/verify` signs standard input; a changed byte or another namespace fails; `valid-before` stops new signatures while `-O verify-time` still verifies earlier ones | Local checks, OpenSSH 10.0 | Signed decisions, revocation without invalidating history | **Verified** (`.tmp/plans-20261128/checks/`) |
 | A non-dumpable process hides its environment from other processes of the same user; root is not stopped | Local checks, 2026-11-30, kernel 7.0.14 (`.tmp/plans-20261130/checks/nondumpable_check.out.json`, `nondumpable_root_check.out.txt`) | Executor hardening | **Verified** |
@@ -98,7 +130,7 @@ No provider account was used and no CLI was run against a provider. Claude Code 
 
 | Rule | How |
 |---|---|
-| Layout | Python only, in `orbital_core/`: the existing `bridges/` plus `host/` (host service), `gateway/` (provider gateway, under G or C) or `launcher/` (under L or C), and `control/` (your command). No wrapper directories. |
+| Layout | Python only, in `orbital_core/`: the existing `bridges/` (the executor gains the exec service), `host/` (host service), `launcher/` (the launcher and its forwarding programs), `codex/` (the relay's R1a part; R3 extends it) and `control/` (your command). A gateway (`gateway/`) is not part of this plan (§5.8). No wrapper directories. |
 | Git | Only `git add`, `git commit`, `git var GIT_AUTHOR_IDENT`, read-only `git log`/`show`/`diff`/`status`, and `git archive` of a commit of this branch. Never `config`, `push`, `branch`, `checkout`, `switch` or an equivalent; `reset` only with your explicit permission; no other branch. |
 | Commits | One file and one whole-file operation per commit (`add:`, `change:`, `remove:`); code and documents separate. |
 | Structure | One component per file; static helpers in the component's `utils.py`; producer and consumer of every changed message change in the same phase. |
@@ -109,16 +141,16 @@ No provider account was used and no CLI was run against a provider. Claude Code 
 
 | # | Subject | Status | Content |
 |---|---|---|---|
-| P1 | Your Claude account | **Request — not granted** (OD-5) | A separate grant before developer-run live Claude testing for R1a, ceiling **19 runs** (Phase F at most 9, Stage R at most 10), retries included, counted as §3.3 defines. Credentials are never read, printed or copied; the recording gateway relays authentication headers without logging them. Every live process runs in a network namespace whose only route is the recording gateway (§11.1). If not granted, Phase F and Stage R are skipped and §11.6 reports the provider contract as unverified. |
+| P1 | Your Claude account | **Request — not granted** (OD-5) | A separate grant before developer-run live Claude testing for R1a, ceiling **19 runs** (Phase F at most 9, Stage R at most 10), retries included, counted as §3.3 defines. Credentials are never read, printed or copied; the test-only recording relay of §11.1 passes authentication headers through without logging them. Every live process runs in a network namespace whose only route is that relay, or none (§11.1); the relay observes and enforces nothing for the product. If not granted, Phase F and Stage R are skipped and §11.6 reports the provider contract as unverified. |
 | P2 | Codex CLI | **Granted permission** (2026-11-28), offline only | Installed files, `codex --help`, `codex app-server generate-json-schema`, binary strings. No login, no account, no live run. |
-| P3 | Live Codex verification | **Operator decision OD-5**: performed by you | Every step that needs a logged-in Codex (§11.5), including gates G-5 and G-6. |
-| P4 | Host-level operations | **Operator decision** (standing rule): performed by you | Network policy (every Anthropic host denied to both agent sandboxes), published ports, the enforcement point's sandbox (§5.7), your host's Python and OpenSSH, your signing key. I never run `sbx` or `docker`. |
+| P3 | Live Codex verification | **Operator decision OD-5**: performed by you | Every step that needs a logged-in Codex (§11.5), including LG-5 (S-0c, S-6). |
+| P4 | Host-level operations | **Operator decision** (standing rule): performed by you | Provisioning of the launch sandbox (image, users, pinned Claude Code, managed settings, your login, kernel confinement, the project mount; §5.7, S-LG2, S-LG4); the network policy (every Anthropic host denied to the Codex and worker sandboxes); published ports; the optional hardening of the worker sandbox (S-LW, D25) and of the Codex sandbox (S-0b); your host's Python and OpenSSH; your signing key. I never run `sbx` or `docker`. |
 
 ### 3.3 What counts as a live run (OD-5)
 
 | Counted as one run | Not a run |
 |---|---|
-| Each start of a `claude` process that can send a prompt to the provider, whether I start it or a run I started is instructed to start it (a nested start), whether it succeeds, is refused by the gateway, fails before the API, or is a retry | `claude --version`, `claude --help` |
+| Each start of a `claude` process given a prompt, whether I start it or a run I started is instructed to start it (a nested start, a copy in a sandbox with no route included), whether it succeeds, is refused by the launcher's gates, finds no route, fails before the API, or is a retry | `claude --version`, `claude --help` |
 | Each prompted resume (`claude -p … --resume <id>`) | Starting an interactive process without submitting a prompt (R3) |
 | Each prompt submitted into an interactive Claude process (R3) | Subagents spawned inside a run (part of that run) |
 | | Token use: recorded per run from the provider's report, never a ceiling unit |
@@ -127,10 +159,10 @@ No provider account was used and no CLI was run against a provider. Claude Code 
 
 | Gate | What it allows | Who | Requires |
 |---|---|---|---|
-| G0 Plan approval | Phases 1–9 (code, fixtures) | You | This revision approved, your architecture choice made (D19, §5.7), recommendations decided. Phase F may run earlier, under G2, as evidence for the choice: one candidate's set within its 9 runs (§11.1); evidence for a second candidate needs Stage R's runs or a larger grant from you |
+| G0 Plan approval | Phases 1–9 (code, fixtures) | You | This revision approved; recommendations decided. D19 and D24 are settled (OD-13, OD-16). Phase F may run earlier, under G2, as evidence for the launcher's feasibility (§11.1) |
 | G1 Offline fixture work | Merging phases | Me | Each phase's gates (§10) on fixtures only; no provider contact |
 | G2 Live-test permission | Phase F and Stage R | You | Your P1 grant, with its ceiling |
-| G3 Release acceptance | R1a accepted | You | S-0 … S-7 passed; the chosen candidate's feasibility gates (G-1 … G-8, or LG-1 … LG-7, §5.8, §5.9) passed or their requirements left open by your decision; Phase 0.5 recorded |
+| G3 Release acceptance | R1a accepted | You | S-0 … S-7 passed; the launcher's feasibility gates LG-1 … LG-9 (§5.7) passed, or their requirements left open by your explicit decision; S-0b and S-LW recorded as provisioned or not, with what each leaves open; Phase 0.5 recorded |
 
 Passing G1 says nothing about G2 or G3; a fixture result is never reported as live evidence.
 
@@ -142,12 +174,12 @@ Passing G1 says nothing about G2 or G3; a fixture result is never reported as li
 
 | Req | Short form | Design element | Verified by (all planned) |
 |---|---|---|---|
-| R1a-01 | Stable engagement; bind the Codex thread and the selected Claude root; operator starts or selects the first session; Codex's first creation uses the same path; reattach recovers the binding; no workaround through another engagement or client | Engagement record and coordinator credential at the host; thread proof by attestation of the exact command, session and revision (OD-8; conditional, §5.7); `orbital-control engagement create`, `select`, `create` | UT-ENG, UT-ATT; IT-01a, IT-02, IT-07; S-1, S-6 |
-| R1a-02 | Distinct task id; ordinary tasks as turns of the selected session by verified provider id; record task, session, thread, dispatch evidence; resume across processes; fail visibly on mismatch; exact identity | Host task ledger; dispatch opened at the enforcement point by a stable id; `--resume`/`--session-id`; `init` and `result` checks; access record (§6.7, §8.2) | Phase F; UT-DISP; IT-01; IT-11b; L-1; S-1 |
-| R1a-03 | Operator-only interface; Codex requests create-and-select or switch; show current, target, purpose, next input; one decision covers create plus selection; each later switch separately; continuing needs no approval; nothing else grants consent | Operator socket; signed decision documents containing the full next input, its authorized context and its exact cutoff (§6.4, §8.3) | UT-DEC, UT-SIGN, UT-CUTOFF; IT-02, IT-03; S-2, S-3 |
-| R1a-04 | Bind and consume once; denial, expiry, staleness, replay change nothing; serialize; commit only when the old root is idle and the target verified; keep the last confirmed selection on failure or doubt; no double creation; fresh session from the brief; return restores history | Decision = request = current; signed cutoff (OD-12); approved first task rechecked at dispatch and at the enforcement point, its context and, on a return, its history checked (conditional); commit only when Claude Code reports the target and the access record shows its first request admitted; a new authorization epoch at every start (§6.6, §8.4) | UT-DEC, UT-SEL, UT-CUTOFF, UT-EPOCH; IT-02 … IT-06, IT-03b; L-2, L-3, L-4; S-2, S-3, S-5 |
-| R1a-05 | One executing top-level Claude session across every path; defer transitions; approval does not cancel work; idle sessions use no slot; subagents under their parent; forks are creations | Host and executor slots, kept while any process of the prior root runs (§8.2); **prevention at the enforcement point** (conditional, §5.7); ancestry detection as supplement (§8.5) | UT-SLOT, UT-GW, UT-EVIDENCE; IT-04, IT-10; L-4; F-8; S-4 |
-| R1a-06 | Persist binding, revision, decisions, dispatch information; exclude a second server; reconcile after restart and crash; hold on doubt; nothing creates or selects silently; never a second turn to recover | Host store; executor evidence store; the access record as independent evidence (§6.7); stable dispatch ids; locks, epochs, holds, tombstones (§8.6) | UT-REC; IT-05, IT-08, IT-09, IT-11, IT-11b; L-5, L-6; S-5 |
+| R1a-01 | Stable engagement; bind the Codex thread and the selected Claude root; operator starts or selects the first session; Codex's first creation uses the same path; reattach recovers the binding; no workaround through another engagement or client | Engagement record and coordinator credential at the host; thread proof by the relay's attestation of the exact command, session and revision (OD-8, §5.7); `orbital-control engagement create`, `select`, `create` | UT-ENG, UT-ATT; IT-01a, IT-02, IT-07; S-1, S-6 |
+| R1a-02 | Distinct task id; ordinary tasks as turns of the selected session by verified provider id; record task, session, thread, dispatch evidence; resume across processes; fail visibly on mismatch; exact identity | Host task ledger; dispatch opened at the launcher by a stable id; `--resume`/`--session-id`, started only by the launcher; `init` and `result` checks; launcher record (§6.7, §8.2) | Phase F; UT-DISP, UT-LAUNCH; IT-01; IT-11b; L-1; S-1 |
+| R1a-03 | Operator-only interface; Codex requests create-and-select or switch; show current, target, purpose, next input; one decision covers create plus selection; each later switch separately; continuing needs no approval; nothing else grants consent | Operator socket; signed decision documents containing the Codex thread, the full next input, its full effective context and its exact cutoff (§6.4, §8.3) | UT-DEC, UT-SIGN, UT-CUTOFF; IT-02, IT-03; S-2, S-3 |
+| R1a-04 | Bind and consume once; denial, expiry, staleness, replay change nothing; serialize; commit only when the old root is idle and the target verified; keep the last confirmed selection on failure or doubt; no double creation; fresh session from the brief; return restores history | Decision = request = current; signed cutoff (OD-12) enforced by the launcher. A transition is three events (§8.4): signature and source verified; A drained and the slot reserved; B committed only on the launcher's admission record. The launcher compares context and history before B's first prompt is released. Abort activation. A new authorization epoch at every start (§6.6) | UT-DEC, UT-SEL, UT-CUTOFF, UT-EPOCH, UT-HANDOFF, UT-ADMIT; IT-02 … IT-06, IT-03b, IT-13, IT-15; L-2, L-3, L-4, L-7; S-2, S-3, S-5 |
+| R1a-05 | One executing top-level Claude session across every path; defer transitions; approval does not cancel work; idle sessions use no slot; subagents under their parent; forks are creations | Host and launcher slots, kept while any process of the prior root runs (§8.2). **Prevention at the launcher:** Claude Code starts only there, kernel-confined, under its session gates (§5.7). The K-LOCAL limit, contained as your OD-16 decided (§5.7). Subagents recognised by process, not by session id. Detection as supplement (§8.5) | UT-SLOT, UT-LAUNCH, UT-GATES, UT-EVIDENCE; IT-04, IT-10, IT-11c, IT-14, IT-16; L-4; F-1, F-10; S-4 |
+| R1a-06 | Persist binding, revision, decisions, dispatch information; exclude a second server; reconcile after restart and crash; hold on doubt; nothing creates or selects silently; never a second turn to recover | Host store; the launcher record as independent evidence, the executor's as evidence only (§6.7); stable dispatch and transition ids; locks, epochs, holds, tombstones (§8.6) | UT-REC; IT-05, IT-08, IT-09, IT-11, IT-11b; L-5, L-6; S-5 |
 | R1a-07 | Versioned query; ordered transitions; stamped work; stale requests rejected; browsing leaves the selection alone | `/v2/selection`, `/v2/transitions`, `/v2/sessions`; stamps; revision checks (§7.6) | UT-SNAP; IT-06; S-7 |
 | R1a-08 | Strict v1; separate versioned interface; legacy submissions only to the bound selection or rejected; old clients cannot change sessions; discovery before dispatch; no invented thread; network-only model | v1 byte-for-byte; v1 submissions only on compatibility engagements (OD-2); v1 retention answers (§7.7); `/v2/capabilities` | V1-REG; IT-06, IT-07; SA-1a; S-6, S-7 |
 
@@ -155,15 +187,20 @@ Passing G1 says nothing about G2 or G3; a fixture result is never reported as li
 
 | ID | Evidence planned here | Needs your run |
 |---|---|---|
-| R1a-A1 | IT-01 (fixture), L-1 (real recall through the gateway) | S-1 with real thread C |
-| R1a-A2 | IT-02, L-2 | S-2 |
+| R1a-A1 | IT-01 (fixture), L-1 (real recall through the launcher) | S-1 with real thread C |
+| R1a-A2 | IT-02, IT-13, L-2, L-7 | S-2 |
 | R1a-A3 | IT-03 (adversarial self-approval), L-3 | S-3 |
-| R1a-A4 | IT-04, IT-10, L-4, F-8 | S-4 |
-| R1a-A5 | IT-05, IT-09, IT-11, L-5, L-6 | S-5 |
+| R1a-A4 | IT-04, IT-10 (enforcing fixture), IT-11c, IT-14, IT-16, L-4; F-1, F-10 | S-4 |
+| R1a-A5 | IT-05, IT-09, IT-11, IT-15, L-5, L-6 | S-5 |
 | R1a-A6 | IT-06 (old server from `git archive 1ce58b8`; compatibility engagement) | S-7 |
 | R1a-A7 | IT-07 (fixture thread ids, labelled as such) | **S-6 only**: it needs live Codex |
 
-The **A → B → A** case runs through A1–A3: two tasks share context in A; an explicitly approved fresh B receives only its authorized brief; a separate decision returns to A with its next input and recovers A's history; the Codex thread stays C throughout.
+The **A → B → A** case runs through A1–A3:
+1. Two tasks share context in A.
+2. An explicitly approved fresh B receives only its authorized brief.
+3. A separate decision returns to A with its next input and recovers A's history.
+
+Each change has its own grant and passes through the three events of §8.4; the Codex thread stays C throughout.
 
 ---
 
@@ -171,7 +208,7 @@ The **A → B → A** case runs through A1–A3: two tasks share context in A; a
 
 ### 5.1 Operator decisions
 
-Your decisions, recorded once here for the whole plan family; each later plan repeats those that apply to it. OD-1 … OD-7 keep their revision-2 numbers, with the content you settled on 2026-11-30; OD-8 and OD-9 date from 2026-11-30; OD-10 … OD-12 record your three decisions of 2026-12-04. The second column maps each to the numbered item of your request of 2026-11-30, or of 2026-12-04 where it says so.
+Your decisions, recorded once here for the whole plan family; each later plan repeats those that apply to it. OD-1 … OD-7 keep their revision-2 numbers, with the content you settled on 2026-11-30; OD-8 and OD-9 date from 2026-11-30; OD-10 … OD-12 record your three decisions of 2026-12-04; OD-13 … OD-15 record the three decisions of your Revision 5 request, and OD-16 your answer to D24, all of 2026-12-04. The second column maps each to the numbered item of your request of 2026-11-30, or of the later request it names.
 
 | OD | Your item | Your decision | Applies in |
 |---|---|---|---|
@@ -182,245 +219,375 @@ Your decisions, recorded once here for the whole plan family; each later plan re
 | OD-5 | Verification permissions | **Verification permissions.** A separate grant per release before developer-run live Claude testing; ceilings R1a 19, R2 13, R3 16, R4 4, retries included; runs as §3.3 defines; none authorized yet; live Codex verification and host-level operations are yours; the R2 logged-out skill-discovery probe permitted at its stage, isolated, without inherited provider credentials or provider networking. | Every plan's §3 |
 | OD-6 | 7 | **Swift dependency.** One exactly pinned SwiftTerm dependency, conditional on an early genuine macOS build and terminal smoke test. | R3 D2, Phase F-M |
 | OD-7 | 8, 9 | **Remote operation.** Remote listening is local-only by default; enabling it needs your explicit choice of a private interface and allowed network. An endpoint needs current host authorization when it commits a remote command for execution; during a partition, uncommitted queued commands stay held, input and Stop included; a revoked device's held commands are denied after reconciliation; the executor's local deadline continues. Full R4 acceptance needs separate real Fedora and Ubuntu evidence and the two-Mac scenarios; missing equipment leaves acceptance pending. How a remote command commits is OD-11's. | R4 throughout |
-| OD-8 | 2 | **Thread proof in R1a.** A delegation is proven to come from the engagement's selected Codex thread; a different top-level thread sharing the sandbox cannot delegate as the selected thread even with the correct thread id. Not deferred to R3. | R1a §5.7, §5.8, §8.1 |
+| OD-8 | 2 | **Thread proof in R1a.** A delegation is proven to come from the engagement's selected Codex thread; a different top-level thread sharing the sandbox cannot delegate as the selected thread even with the correct thread id. Not deferred to R3. | R1a §5.3, §5.7, §8.1 |
 | OD-9 | 5 | **Human-only Codex approvals.** A Codex tool approval addressed to a human needs a trusted human-only answer path; preauthorized tools keep their behaviour. If Codex supports one writer only, a visible handoff between composer and TUI is accepted, both keeping thread, history, in-flight turn and pending approvals; the composer works with the terminal hidden. | R3 §7.2, §7.3 |
-| OD-10 | 2026-12-04: 1 | **Compare before choosing the enforcement architecture.** R1a compares an operator-controlled isolated launcher, the operator-controlled model gateway, and a combination where the extra component can be justified, on one scenario: while the authorized session A codes, a delegated tool tries to start an independent top-level session B without your approval, traced through local process creation, start-up hooks, session creation and the first model request, with where each design can prevent it and what the agent can or cannot modify; with ordinary tools and genuine subagents shown working; per candidate: thread proof (another thread in the sandbox presenting the same thread id included), the exact brief and authorized context of a new session and the history of a resumed one, who processes traffic, who holds credentials, which allowance pays (your university allowance matters; documented implications of `ANTHROPIC_AUTH_TOKEN` kept apart from behaviour still to be tested), standalone Claude use in the worker sandbox, what runs on your host and on Fedora and Ubuntu, which failures interrupt work, and the smallest test that could disprove each guarantee. You choose after reading it. Architecture-independent sections are revised now; dependent ones are marked conditional so R2–R4 stay usable whatever you choose. | R1a §5.7–§5.10; the conditional sections of every plan |
+| OD-10 | 2026-12-04: 1 | **Compare before choosing the enforcement architecture.** R1a compares an operator-controlled isolated launcher, the operator-controlled model gateway, and a combination where the extra component can be justified, on one scenario: while the authorized session A codes, a delegated tool tries to start an independent top-level session B without your approval, traced through local process creation, start-up hooks, session creation and the first model request, with where each design can prevent it and what the agent can or cannot modify; with ordinary tools and genuine subagents shown working; per candidate: thread proof (another thread in the sandbox presenting the same thread id included), the exact brief and authorized context of a new session and the history of a resumed one, who processes traffic, who holds credentials, which allowance pays (your university allowance matters; documented implications of `ANTHROPIC_AUTH_TOKEN` kept apart from behaviour still to be tested), standalone Claude use in the worker sandbox, what runs on your host and on Fedora and Ubuntu, which failures interrupt work, and the smallest test that could disprove each guarantee. You choose after reading it. Architecture-independent sections are revised now; dependent ones are marked conditional so R2–R4 stay usable whatever you choose. | Settled by OD-13: R1a §5.7–§5.10 |
 | OD-11 | 2026-12-04: 2 | **The host durably orders remote commands and device revocations.** One authoritative order at the host replaces revision 3's two-second grant. Each commitment is bound to the exact request, device, action, payload and target task or turn. The cockpit distinguishes a queued command, an irrevocable host commitment, endpoint application and confirmed process exit. Revocation recorded before a command's commitment denies it, even if it already sits in an endpoint queue; during a partition it stays held until reconciliation establishes the denial. A command committed before the revocation stands; the endpoint applies it later only if its original target and control conditions still hold, and reports what happened. A crash or lost acknowledgement between commitment and application never produces a second effect; uncertainty is shown. The executor's local deadline continues during a partition independently of remote authorization. | R4 §7.5, §8.1, §8.3, §8.4; R3 §6.10, §9 |
 | OD-12 | 2026-12-04: 3 | **A signed exact execution cutoff for the approved first task.** For the first task of an approved creation or switch you see the exact absolute deadline before you sign; it is bound to the task id, brief, target session and expected selection revision, with the same signed meaning in the host CLI, the local app and remote Macs. Request expiry and approval expiry stay distinct from it. Approve at 10:00 with a 10:30 cutoff: if the previous session becomes idle at 10:20, the task has ten minutes; at or after 10:30 it never starts. Dispatch, retry, takeover, handback and reconnect cannot reset the clock; only your explicit extension changes it, and an extension requested near expiry whose acknowledgement is lost has one authoritative outcome. | R1a §6.4, §6.6, §8.3, §8.4; R3 §6.5, §6.6; R4 §7.7 |
+| OD-13 | 2026-12-04, Revision 5: R1a D19 | **The isolated launcher first.** Revise the isolated launcher as the design; its feasibility and implementation approval remain open. A later gateway proposal needs a named capability gap and its own evaluation. Per engagement: one bound top-level Codex thread and at most one executing top-level Claude session. Genuine subagents are allowed. Each creation, switch and return needs your explicit authorization. Carried forward: the host's single durable order of command commitments and device revocations (OD-11); the signed absolute cutoff for every first task, a return included (OD-12); extensions by you only; your native account and allowance; your custody of credentials; local-only remote defaults; your host and sandbox permissions | R1a §5.2–§5.10, §6–§8, §11; R2, R3, R4 |
+| OD-14 | 2026-12-04, Revision 5: R3 D22 | **D22-B.** During an approved A → B switch, B's actual terminal is shown activating. A stays selected until independent evidence establishes admission of B's authorized first request. A distinct Abort activation control acts on B alone | R1a §6.7, §8.4; R3 §6.5; R4 §7.7 |
+| OD-15 | 2026-12-04, Revision 5: R3 D23 | **D23-A.** The native composer and the genuine Codex TUI share one thread. Human approvals go through a request-bound ORBITAL overlay or the composer. The terminal keeps ordinary direct interaction | R3 §7; R4 §8.1 |
+| OD-16 | 2026-12-04, Revision 5: R1a D24 | **Containment for local copies of the CLI (option A).** Two things cannot be prevented while ordinary code runs (K-LOCAL): a copy of the stock CLI that ordinary code starts outside the launch sandbox, and the id the supervised CLI allocates for a native gesture before its first hook. OD-1's guarantee for such a copy is containment: without your signed grant it does no model or tool work, uses no login of yours, enters no transcript or record ORBITAL trusts, and is never selected. Its local initialization is recorded where seen and never reported as prevented. Removing Claude Code from the worker image and blocking its download hosts (option B) stays an optional provisioning step, per project | R1a §5.4, §5.7, §11; R3 §6.3; R4 §12.5 |
 
 ### 5.2 Topology and trust boundaries
 
-**Conditional (§5.7)**: drawn for G. Under L and C the Claude Code process runs in an operator-only launch sandbox and its shell commands in the Claude sandbox (§5.9).
-
 ```
-Your host (outside the agent sandboxes, your account)
+Your host (outside every sandbox, your account)
   orbital-control ──(Unix socket, 0600)──▶ orbital-host serve (host service): binding, trusted signers, decisions,
     signs decisions (~/.ssh/orbital_operator)  │  replay records, task ledger, slot, authorization epoch; authority.sqlite3
-                                               ├─ agent gateway 127.0.0.1:8765  (coordinator credential; v1 compat; v2)
-                                               ├─ executor link ─▶ 127.0.0.1:8775 (executor key, epoch, sequence)
-                                               └─ enforcement link ─▶ the enforcement point's control port (its key)
-Enforcement point under G: orbital-gateway, in an operator-only sandbox (§5.8)
-  Claude listener :8790 ◀── Claude sandbox only: model traffic, your claude.ai login relayed unchanged
-  Codex listener  :8791 ◀── Codex sandbox only: thread C's model traffic; tool calls observed for attestations
-  dispatch registry · conversation chains · attestation ledger · durable journal ──▶ model providers
-Codex sandbox                                          Claude sandbox
-  Codex CLI, thread C (model backend → gateway)          orbital-bridge serve (executor, non-dumpable, child subreaper)
-    shell: orbital-bridge delegate … - --heredoc <<'D'     ├─ listener <eth0>:8775: host commands only
-    credential: ~/.config/orbital/coordinator.credential   ├─ dispatch store (evidence, not authority)
-    policy: every Anthropic host denied;                   └─ claude -p … --resume <S>
-            localhost:8765 and :8791 allowed                    (ANTHROPIC_BASE_URL → gateway /claude/<dispatch>)
-                                                           policy: every Anthropic host denied; localhost:8790 allowed
+                                               ├─ agent gateway 127.0.0.1:8765 (coordinator credential; v1 compat; v2)
+                                               ├─ launcher link ─▶ 127.0.0.1:8780 (launcher key, epoch, sequence)
+                                               ├─ executor link ─▶ 127.0.0.1:8775 (executor key: tool facts; R2 streams)
+                                               └─ relay link    ─▶ 127.0.0.1:8768 (relay key: attestations)
+Launch sandbox (operator-only; no agent session; your claude.ai login; Anthropic hosts reachable)
+  orbital-launcher (user orbital-launcher) ── starts, confines, watches ──▶ claude -p … --resume <S> (user claude-run)
+    managed settings, pinned Claude Code, updates off · transcripts · launcher record · trusted signers (read-only copy)
+    Landlock: executes only the exec client, the shell shim, ORBITAL's hook command, ripgrep, the git shim
+    one cgroup per process (freeze, kill) · ORBITAL's exec-form hooks run here, outside the shell prefix
+    shell commands, hook commands, status line, stdio MCP servers ──▶ exec client ──▶ host.docker.internal:8776 ─┐
+  /work/<project>  ◀════ the one shared mount: project files only (nodev, nosuid on this side) ════╗              │
+Worker sandbox (revision 4's Claude sandbox; every Anthropic host denied; no Claude credential)      ║              │
+  orbital-bridge serve (executor): exec service <eth0>:8776 ◀───────────────────────────────────────╫──────────────┘
+    runs each command in the project tree for one dispatch and tracks its process tree; <eth0>:8775 for the host
+  /work/<project> ═════════════════════════════════════════════════════════════════════════════════╝
+Codex sandbox (every Anthropic host denied)
+  orbital-codex serve (relay): codex app-server on thread C, its token held only by the relay; attestation ledger
+  Codex TUI attached through the relay's proxy (thread C only); shell: orbital-bridge delegate … - --heredoc <<'D'
+  credential: ~/.config/orbital/coordinator.credential; policy: localhost:8765 allowed
 ```
 
 | Path | Who | Credential | Never holds |
 |---|---|---|---|
-| Codex sandbox → host agent gateway (`host.docker.internal:8765`) | Codex's shell tool | The engagement's **coordinator credential** (propose, delegate, read; it cannot decide) | Signing key, executor key, enforcement key |
-| Codex sandbox → provider gateway (`host.docker.internal:8791`) | Thread C's Codex (configured backend) | Codex's own model credentials, relayed unchanged, or injected (§5.8) | ORBITAL keys |
-| Claude sandbox → provider gateway | The Claude Code process the executor launched, and nothing else usefully (§5.7) | Your claude.ai login as Claude Code holds it (under Docker Sandboxes, its placeholder), relayed unchanged and never logged; the dispatch is named by the URL path, which grants nothing by itself | Real provider credentials, ORBITAL keys |
-| Host service → executor (`127.0.0.1:8775`, published on the host loopback) | Host service | **Executor key** (R1's HMAC scheme, both directions), epoch, sequence | Signing key, coordinator credential |
-| Host service → enforcement point control | Host service | **Enforcement key** (the gateway key under G) | — |
+| Codex sandbox → host agent gateway (`host.docker.internal:8765`) | Codex's shell tool | The engagement's **coordinator credential** (propose, delegate, read; it cannot decide) | Signing key; launcher, executor and relay keys |
+| Host service → relay (`127.0.0.1:8768`, published from the Codex sandbox) | Host service | **Relay key** (attestations; R3 adds the cockpit's traffic) | Signing key |
+| Host service → launcher (`127.0.0.1:8780`, published from the launch sandbox) | Host service | **Launcher key**, epoch, sequence | — |
+| Host service → executor (`127.0.0.1:8775`, published from the worker sandbox) | Host service | **Executor key** (R1's HMAC scheme, both directions), epoch, sequence | Signing key, coordinator credential, launcher key |
+| Launch sandbox → exec service (`host.docker.internal:8776`, published from the worker sandbox) | The exec client of one launcher-started process | An **exec token**, per dispatch in print mode and per process in a terminal, which the host announced to the executor; it grants nothing at the launcher | Your login, ORBITAL keys |
+| Launcher → exec service, control (the same port) | The launcher | An **exec control token**, which the host announced to the executor with the exec token; it carries freezes, terminations, raised deadlines and, in a terminal, turn boundaries, without passing through the host | Your login, ORBITAL keys |
+| Launch sandbox → model provider | Claude Code, started by the launcher | Your claude.ai login, injected by Docker Sandboxes on the sandbox's requests (S-LG4) | ORBITAL keys |
 | You → host service (Unix socket) | `orbital-control` | Your OS account, and your **SSH signing key** for decisions | — |
 
-The executor listens only on the Claude sandbox's `eth0` address (port publishing needs it); its published port is bound to your host's loopback. Neither agent sandbox ever holds your signing key, the trusted signers, the host store, the enforcement key or the enforcement point's records.
+The executor and the relay listen only on their sandbox's `eth0` address (port publishing needs it); each published port is bound to your host's loopback. The worker sandbox can connect to neither the launcher nor the host. The launch sandbox reaches the worker sandbox only at the exec service. Neither agent sandbox ever holds:
+- your signing key or the trusted signers;
+- the host store;
+- the launcher's or relay's keys;
+- your Claude login;
+- the transcripts or the launcher record.
 
-### 5.3 Who controls what
+### 5.3 Owners and enforcement
 
-| Concern | Controlled by | Where | Writable by |
-|---|---|---|---|
-| Whether a model request reaches the provider | The **enforcement point** (§5.7), with your **network policy** | G: the gateway's operator-only sandbox; L: the launch sandbox; C: both; `sbx policy` on your host | You |
-| Provider credentials | Docker Sandboxes' credential injection, outside every agent sandbox (G: on the requests the gateway sends; L: on the launch sandbox's). Variant H, a credential you give the gateway, is a custody change for your decision | Outside both agent sandboxes | You |
-| Which account and allowance pays | Your claude.ai login stays Claude Code's credential in every candidate (D21) | — | You |
-| When a launch may take effect (dispatch open, deadline, first input, authorized context) | Host service, enacted at the enforcement point | Host store; enforcement point | You |
-| Starting the `claude` process | G: the executor (agent-writable), which cannot widen model access. L, C: the launcher | G: Claude sandbox. L, C: launch sandbox | G: the sandbox's user, evidence only. L, C: you |
-| Session selection, decisions, trusted signers, replay records, task ledger, authorization epoch | Host service | `<host state>/authority.sqlite3`, `<host state>/trusted_signers` | Your account only |
-| Thread attestations | G, C: the gateway. L: the relay in the Codex sandbox (§5.9) | Gateway journal; relay store | G, C: you. L: the Codex sandbox's user unless S-0b isolates the relay |
-| Access record | G, C: the gateway journal. L: the launcher's record | Operator-only sandbox | You |
-| Host service, enforcement point and `orbital-control` code, interpreter, configuration | You | A release copy outside every directory mounted into an agent sandbox; checked at start (§8.6); the enforcement point's sandbox shares no mount with them (S-0a) | Your account only |
-| Executor dispatch evidence; transcripts | Executor, Claude Code | G: Claude sandbox. L, C: transcripts in the launch sandbox | G: the sandbox's user, evidence only |
+| Component or state | Owner (provisions, installs) | Runs or lives in | Writable or controllable by | What it enforces | What an agent can do to it |
+|---|---|---|---|---|---|
+| Host service, `orbital-control`, decision ledger (`authority.sqlite3`, trusted signers) | You | Your host, from a release copy outside every sandbox mount (§8.6) | Your account | Selection, decisions, replay records, task ledger, slot, epochs; the order of every change | Nothing: it is reached only through the agent gateway, whose coordinator credential cannot decide |
+| Launcher, its record, its key | You install it in the launch sandbox; that sandbox's root-owned supervisor starts it | Launch sandbox, user `orbital-launcher` | You | The only start of Claude Code; its confinement; the session gates; admission records; the cutoff and extensions; abort | Nothing directly: no agent process runs in the launch sandbox (§5.7); Claude Code's tool inputs are model-controlled but confined |
+| Claude Code binary and managed settings | You (pinned version, updates off) | Launch sandbox: the binary read-only, `/etc/claude-code/managed-settings.json` owned by root | You | Managed-only hooks, permission rules, MCP allowlist, no bypass mode, no Remote Control, excluded workspace instructions, pinned environment | Nothing: outside the shared tree; outside the file tools' Landlock rules and managed deny rules |
+| Claude Code's user configuration (settings, user `CLAUDE.md`, plugins) | The launcher writes it from its release copy | Launch sandbox, owned by `orbital-launcher`, read-only to `claude-run` | The launcher | What the session loads beyond managed settings (§6.4 `context`) | Nothing: `claude-run` cannot write it, and the launcher checks its digests before each launch |
+| Transcripts and session state | Claude Code writes them | Launch sandbox, `claude-run`'s session directories | Claude Code; managed deny rules refuse the model's file tools there | Evidence of admission and turns; a return's history (§6.4) | Change them only through a bypass of the CLI's own rules, which the launcher's digest chain detects before a return |
+| Your claude.ai login | You: sign-in in the launch sandbox, with Docker Sandboxes injecting the credential and the file holding a placeholder | Launch sandbox | You | Which account and allowance pays (S-LG4) | Nothing: managed deny rules refuse the file tools on the credential file, and no agent sandbox reaches an Anthropic host |
+| Native file tools (Read, Edit, Write, Glob, Grep, NotebookEdit) | Claude Code | Inside the Claude Code process, launch sandbox | Model-controlled inputs | — | Confined to the project tree and the session's state by the kernel (Landlock), by managed permission rules (CLI) and by file ownership; links, device files and FIFOs out of the tree are refused (§5.7) |
+| Shell commands, hook commands, status line, stdio MCP servers | Claude Code issues them | Worker sandbox, through the exec client and the exec service | The agent | — | Anything the worker sandbox allows: ordinary coding, including starting a copy of the CLI there (K-LOCAL) |
+| Exec service and executor | You install the release; it runs as the worker sandbox's user, or as its own user under S-LW | Worker sandbox | The agent (the same user) unless S-LW | Runs each command for one dispatch; tracks and ends its process tree; R2's worker socket | Without S-LW: alter or stop it, and its records are evidence only. With S-LW: nothing (another user, no root) |
+| Relay, app-server token, attestation ledger; pending approvals (R3) | You install the release; under S-0b a root-owned supervisor in the Codex sandbox starts it as its own user | Codex sandbox | You | Which thread's commands are attested; from R3, which answers reach Codex | Without S-0b: a Codex command with `sudo` can read, alter, replace or restart it (R-8, R3's K10). With S-0b: nothing |
+| Project tree (the shared mount) | You (provisioning) | Mounted at the same path in the worker and launch sandboxes, `nodev,nosuid` in the launch sandbox | The agent | — | Anything inside it: code, project settings, `CLAUDE.md`, `.mcp.json`, repository configuration, links. The launch side never runs or loads any of it, except as data (§5.7) |
+| Network policy, published ports, sandbox provisioning | You | Your host (`sbx`) | You | No Anthropic host from the Codex and worker sandboxes; which ports each sandbox reaches | Nothing |
+
+**Who prevents local initialization and internal CLI changes.**
+- In the launch sandbox, the launcher:
+  - it is the only process that starts Claude Code;
+  - Landlock leaves Claude Code no way to start another copy of itself or any program but ORBITAL's forwarding programs, ripgrep and the git shim;
+  - its session gates freeze a session it did not authorize and refuse that session's prompts.
+- In the worker and Codex sandboxes, nothing can, while ordinary code runs there. Your OD-16 makes containment the guarantee there (§5.7).
+
+**Who binds the exact selected Codex thread and process to the dispatch.** Each link of the chain thread → task → dispatch → process is recorded by the component that owns it:
+1. The relay records `{thread, turn, item, app-server connection incarnation, command digest}` for each command thread C's model emits.
+2. The host consumes that attestation when it admits the task, and records it with the dispatch id.
+3. The launcher binds the dispatch to the one process incarnation it starts (launcher instance, pid, start time, boot id) and to the session the dispatch names.
+
+**Who independently verifies that the previous turn has stopped.**
+- Model side: the launcher. Its evidence is the process's exit, or its `Stop` hook with no prompt pending, or its cgroup frozen or empty: kernel facts and launch-sandbox records.
+- Launch-side tools: the launcher too, since they run inside that process.
+- Worker-side tools: the exec service's process facts. They are independent only under S-LW, where another user owns the dispatch's cgroup and its emptiness is the kernel's fact (D25). Otherwise they are agent-writable evidence plus bounded termination, which stays **open** as in revision 4.
+
+**Sandbox counts and the shared mount.**
+- There are three sandboxes (Codex, worker, launch), on your Mac, Ubuntu and Fedora.
+- Revision 4's rule that the enforcement point shares no mount with an agent sandbox becomes: **no protected state on any shared mount**.
+- The only shared mount is the project tree. It is agent-writable by definition, and the launch side never runs or loads anything from it except data.
+- The launcher refuses to start, and S-LG2 checks, if any of these resolve under the project tree or any other mount an agent sandbox can write: its state, its key, its release copy, Claude Code's binary, managed settings, the user configuration, the transcripts or the credential file.
 
 ### 5.4 What prevents what
 
-Each row names the mechanism under each candidate and when it is met; §5.7 traces the first three rows step by step.
-
-| Unauthorized action | G | L | C |
-|---|---|---|---|
-| Codex creates, switches or returns a session without your decision | Host service: the only session changes it enacts follow a decision verified against your trusted signers; the gateway forwards only for the session a dispatch names (C2). Met when G-1, G-2, G-4 pass | Host service; the launcher starts only what a dispatch names. Met when LG-2, LG-4 pass | Both |
-| A task starts another top-level `claude` with a new session id (Bash, Python, background, `--bg`, `--fork-session`) | Gateway C2; with the base URL removed, your network policy. Met when G-1, G-2, G-4 pass | Your network policy: the worker sandbox reaches no Anthropic host. A start inside the launch sandbox: **open** until LG-3 passes | Both |
-| A start that keeps the selected session's id (`--resume <A>`, `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1`) | C4: it neither continues the dispatch's conversation nor is a child announced through the Agent tool; at most it consumes the dispatch's own conversation, never another session, and is refused once the supervised process continues. Met when G-3 passes | No route from the worker sandbox | Both |
-| A task opens a cloud or Remote Control session, or makes a raw model call | Your network policy (every Anthropic host denied); the gateway relays only model paths | Your network policy | Both |
-| A process in one sandbox uses the other provider's path, and its credential | One gateway listener per provider, each reachable only from its own sandbox (§5.8) | — (no gateway) | As G |
-| A new session receives context you did not authorize | C3′ refuses the activation (G-7) | A clean configuration in the launch sandbox; workspace `CLAUDE.md` files **open** until LG-7 finds a setting that excludes them | Both |
-| A returning session resumes a tampered history | C4′ refuses the resume (G-8) | Transcripts out of the agent's reach (LG-2) | Both |
-| The next root starts while a process of the last task still runs | Bounded termination by the executor; positive evidence of the end is the executor's own (agent-writable): **open** (§5.8) | Same | Same |
-| Another Codex thread, supplying C's id, delegates, proposes or replies | Attestation from C's model traffic (G-5, G-6) | Relay record from C's app-server (LG-5) | As G |
-| A process acting for another thread injects turns into C's conversation (R-8) | Detected when C's own next request diverges; **open** until S-0b | Undetected tampering with the relay or app-server; **open** until S-0b | As G |
-| Codex or Claude approves something itself | Host service: decisions enter only through your socket and need your signature. Met | Same | Same |
-| Codex works with a stale revision or after a transition | Host service: the attested revision must be current (§8.1). Met | Same | Same |
-| A v1 client submits to your thread-bound engagement | Host service: refused (OD-2). Met | Same | Same |
-| An approval applies twice after a restart or a restored backup | Host service: every start begins a new authorization epoch, which voids approvals not yet applied (§6.6). Met | Same | Same |
-| Claude alters the executor | Not prevented (same user, usually `sudo`); the executor cannot widen model access, and tampered evidence is caught where it contradicts the host's or the gateway's records | The Claude Code process, its transcripts and the launcher are out of reach; the exec service in the worker sandbox is not | As L |
+| Unauthorized action | Prevented or contained by | Met when |
+|---|---|---|
+| Codex creates, switches or returns a session without your decision | Host service: only signed decisions change the selection. Launcher: it starts a session only for a dispatch it holds, and re-verifies the signed decision bytes itself for a creation, switch or return | By design; LG-2 shows that only the host reaches the launcher |
+| A tool starts another top-level `claude` with any session id (Bash, Python, background, `--bg`, `--fork-session`, `--resume <A>`, `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1`) | The command runs in the worker sandbox. There the process has no Claude credential, no route to any Anthropic host, and no access to the launch sandbox's transcripts or to the selection. **Its local initialization is contained, not prevented** (K-LOCAL); by your OD-16 containment is the guarantee | When S-LG2 and the policy check pass |
+| A project hook, project MCP server, plugin, language server or repository setting runs code in the launch sandbox | Only managed hooks run. MCP servers come only from the launcher's own configuration. Project settings are not loaded (`--setting-sources user`). Landlock lets Claude Code execute only ORBITAL's forwarding programs, ripgrep and the git shim, and the git shim sends Claude Code's own `git` calls to the worker sandbox | LG-3 |
+| Claude Code starts another copy of itself in the launch sandbox (agent teams, a background or forked session, any re-execution) | Agent teams are pinned off. Landlock makes the binary executable only through a per-launch link, which the launcher removes once the process has started; whether `/proc/self/exe` or the install path, which share the inode, still allow it is part of LG-3 | LG-3 |
+| A native `/clear`, `/resume`, `/branch` or `/fork` in the terminal (R3), or any internal change of session | The launcher's `SessionStart` gate freezes the process on any session or source it did not authorize. Its `UserPromptSubmit` gate refuses every prompt outside the authorized session. The id the CLI allocated locally is recorded and retired (K-LOCAL) | LG-8 (fixture IT-16, then R3's F-L) |
+| A new session receives context you did not authorize | The launcher fixes every source (§5.7). Before its `UserPromptSubmit` gate releases the first prompt, it compares the session's `init` and its own derivation with your signed `context` | LG-7 |
+| A returning session resumes a tampered history | Transcripts live in the launch sandbox. The launcher keeps a digest chain per session and compares it before `--resume` | LG-2 (placement); IT-03b (comparison) |
+| A model request or tool effect after the cutoff | At the cutoff the launcher freezes the process's cgroup (kernel), then ends it; it tells the exec service to freeze and end the task's worker-side processes | Launch side: LG-9. Worker side: independent only under S-LW (D25), otherwise **open** |
+| The next root starts while a process of the last task still runs | The slot is kept until termination is verified (§8.2): launch side by the launcher, worker side by the exec service | Launch side: met. Worker side: as the row above |
+| Another Codex thread, supplying C's id, delegates, proposes or replies | The relay attests only thread C's items on its own app-server, and the host admits only with that attestation | LG-5; against a process with `sudo` in the Codex sandbox, S-0b |
+| A process acting for another thread injects turns into C's conversation (R-8) | Only the relay holds the app-server's token | **Open** until S-0b |
+| Codex or Claude approves something itself | Decisions enter only through your socket, with your signature | Met |
+| Codex works with a stale revision or after a transition | The attested revision must be current (§8.1) | Met |
+| A v1 client submits to your thread-bound engagement | Refused (OD-2) | Met |
+| An approval applies twice after a restart or a restored backup | A new authorization epoch at every start (§6.6) | Met |
+| Claude alters the executor or the exec service | Not prevented without S-LW: their records are evidence only, and the launcher's records decide | With S-LW |
+| Claude alters the launcher, Claude Code's configuration, transcripts, managed settings or credentials | They are out of the agents' reach (§5.3), and the file tools are confined (Landlock, managed rules, ownership) | LG-2, LG-3 |
 
 ### 5.5 Traces from caller to execution
 
 **Ordinary delegation (R1a-02).**
-1. Thread C's model emits a shell call: `orbital-bridge delegate --task-id <T> --session <A> --revision <n> --max-wait 0 - --heredoc <<'ORBITAL_BRIEF_<hex>'` followed by the brief, with the task id, delimiter, session and revision it obtained from `delegate --print-delimiter`. The response stream passes through the gateway, which records an attestation: thread C, call id, operation `delegate`, digest of the attested content, which includes task, session, revision and brief (§7.5). *Conditional (§5.7): under L, the relay records the same command from C's app-server.*
-2. The shell runs the CLI, which prints the task id first, then posts `/v2/tasks` with the prompt, the attested session A and revision n, and the thread hint.
-3. The host service authenticates the coordinator credential, finds and consumes the matching attestation for thread C (OD-8), admits (engagement, slot, revision n still current), persists the task with a dispatch id D, and asks the enforcement point to open D: task, session A, first-input digest, `deadline_at`.
-4. It sends the executor `dispatch_task`; the executor launches `claude -p --resume A` with D's `ANTHROPIC_BASE_URL` (G).
-5. Claude Code's first model request reaches the gateway: dispatch D open (C1), session A (C2), the last user message equals the dispatched input (C3), the start of D's chain (C4). The gateway journals it, then forwards it with your login's credential unchanged. Every later request must extend that chain or be an announced child (a subagent, compaction, a tool-internal call).
-6. The executor reports `init` (session A) and the `result`; the host settles the task and closes D. The slot stays taken until the executor confirms that no process of the task's tree still runs (§8.2).
+1. Thread C's model emits `orbital-bridge delegate --task-id <T> --session <A> --revision <n> --max-wait 0 - --heredoc <<'ORBITAL_BRIEF_<hex>'`, followed by the brief. The relay sees the `commandExecution` item on its app-server connection and records an attestation (§7.5): thread C, turn, item id, connection incarnation, operation `delegate`, and the digest of the attested content (task, session, revision and brief).
+2. The shell runs the CLI. It prints the task id first, then posts `/v2/tasks` with the prompt, the attested session A and revision n, and the thread hint.
+3. The host service:
+   - authenticates the coordinator credential;
+   - consumes the matching attestation for thread C (OD-8);
+   - admits the task (engagement, revision n still current, slot);
+   - persists it with a dispatch id D and its `deadline_at`;
+   - announces D's exec token to the executor;
+   - asks the launcher to open D (task, session A, prompt digest, `deadline_at`).
+4. The launcher records D and writes the prompt bytes to a private file. It starts `claude -p --resume A` as `claude-run` under its confinement (§5.7), with D's exec token in the exec client's environment.
+   - Its `SessionStart` gate sees session A with source `resume`: authorized.
+   - Its `UserPromptSubmit` gate releases the prompt: session A, D open, digest equal.
+5. Claude Code sends the request with your login. The launcher records the provider's response start (`message_start`, its message id) under D. Bash calls go through the exec client to the exec service in the worker sandbox; file edits happen in the project tree.
+6. On exit, the launcher records the `result` (session A) and the process's exit, and the exec service reports that every process of D's tool tree has ended (or the executor ends them, §8.2). The host settles the task, closes D and releases the slot when termination is verified.
 
-**An unauthorized launch, and another thread's delegation (OD-1, OD-8).** Traced for each candidate in §5.7.
+**An unauthorized launch, and another thread's delegation (OD-1, OD-8).** §5.7 traces each route.
 
-**Approved creation (R1a-03/04, OD-12).**
-1. Codex proposes `create` with a purpose, the brief, the source session and revision, and the duration it asks for (attested as in step 1). The host records the request bound to (E, A, n) and allocates the new session's id B, which your document names.
-2. You run `orbital-control show <id>`, which renders the document it will sign: the full brief, the authorized context and the **exact cutoff** (by default the requested duration from now, rounded up to the minute, or the time you give), then `approve <id>`. The document is signed and sent through the socket.
-3. The host verifies it (§8.3), consumes the decision id and reserves B, as signed, before anything else.
-4. When A and every process it left are quiescent (§6.7), and before the cutoff, the host re-validates (§6.6), opens dispatch D for B with the brief's digest, the authorized context and `deadline_at` equal to the signed cutoff, and sends `create_session`. The executor checks the digest and launches with `--session-id B`. The gateway forwards B's first request only if its input is the approved brief (C3) and it carries no context you did not authorize (C3′).
-5. When `init` reports B **and** the gateway has forwarded B's first request (past C2, C3 and C3′), the host commits revision n+1 (A → B); the brief continues as B's first task. A start-up failure Claude Code reports, or a refusal of that first request, means A stays selected; anything less certain opens `activation_uncertain` (§8.4). If A becomes quiescent only at or after the cutoff, nothing starts: the decision closes `cutoff_passed` and A stays selected.
+**Approved creation (R1a-03/04, OD-12, OD-14): three observable events.**
+1. Codex proposes `create` with a purpose, the brief, the source session and revision, and the duration it asks for, attested as in step 1. The host records the request bound to (E, C, A, n), allocates the new session's id B and the transition id X, and renders the document.
+2. **Event 1, `decision_verified`.**
+   - You run `orbital-control show <id>`, then `approve <id>`.
+   - The host verifies the signature, the epoch, the exact source selection (A at revision n, thread C) and every signed field (§8.3). It consumes the decision id and reserves B.
+   - The launcher receives the signed bytes with `open_dispatch` (event 2) and verifies them itself, against its read-only copy of your trusted signers, before starting anything.
+3. **Event 2, `slot_reserved`.**
+   - Preconditions: A's dispatch has closed; its process has exited (launcher); its worker-side tools have ended (exec service, §6.7); the time is before the cutoff.
+   - The host re-validates (§6.6), reserves the single root slot for X, and opens dispatch D for B with the brief's digest, the authorized context and `deadline_at` equal to the signed cutoff.
+   - A remains selected and idle. Nothing of B has started yet.
+4. The launcher starts `claude -p … --session-id B` with the same confinement. It compares the session's `init` and its own derivation of the effective context with your signed `context`. Only then does its `UserPromptSubmit` gate release the brief; otherwise `context_changed` refuses the activation and nothing is sent.
+5. **Event 3, `admitted`, then `committed`.**
+   - The launcher records the provider's response start to B's first prompt (D26): the message id, and the request id when the transcript carries it.
+   - The record is bound to E, C, n, X, D, B's process incarnation, session B, the brief and context digests, and the cutoff. The launcher reports it.
+   - The host commits revision n+1 (A → B) in one transaction, and the brief continues as B's first task.
+6. Other outcomes:
+   - A refusal, a start-up failure, or a provider error with no response: activation failed; A stays selected.
+   - A lost record, or a process gone with no response: `activation_uncertain`, reconciled by X (§8.4).
+   - A becomes quiescent only at or after the cutoff: nothing starts (`cutoff_passed`); A stays selected.
 
-**Return to a retained session.** Codex proposes `switch A` with a purpose and the next input; you approve it with a fresh decision that names A, contains the input and carries its own cutoff; when B is quiescent and before that cutoff, the host opens a dispatch for A, the executor launches `--resume A`, the gateway checks that the resume reproduces A's last relayed conversation (C4′), and the host commits only when `init` reports A and the gateway has forwarded A's first request.
+**Return to a retained session.** The same three events, with a fresh decision that names A, its next input, its own cutoff and A's history head (`history.kind: "preserved"`, the launcher's digest chain). Before `--resume A`, the launcher compares A's transcript with that chain (`history_mismatch` otherwise).
 
 ### 5.6 Decisions
 
 | # | Decision | Status | Options | Recommendation or decision | Your decision |
 |---|---|---|---|---|---|
-| D1 | Persistent stores | Recommendation | **A:** SQLite (standard library): the authoritative host store (`authority.sqlite3`, WAL, `synchronous=FULL`), the executor's evidence store, the enforcement point's journal. **B:** JSON files. | **A.** Transactions make "persist intent, then act" atomic; numbered migrations let R2 and R3 extend the stores. | |
+| D1 | Persistent stores | Recommendation | **A:** SQLite (standard library): the authoritative host store (`authority.sqlite3`, WAL, `synchronous=FULL`), the executor's evidence store, the launcher record, the relay's attestation ledger. **B:** JSON files. | **A.** Transactions make "persist intent, then act" atomic; numbered migrations let R2 and R3 extend the stores. | |
 | D2 | What makes a decision yours | **Operator decision OD-1** (enforcement); Recommendation (mechanism) | Decisions enter only through the host's Unix socket and carry your SSH Ed25519 signature (`ssh-keygen -Y sign -n orbital-decision@v1`) over a must-understand document that contains everything approved (§6.4). | As stated | |
-| D3 | Where you run `orbital-control` | Recommendation (follows OD-1) | **A:** your host, from a release copy outside sandbox mounts. **B:** a third sandbox. **C:** the Claude sandbox. | **A.** B and C put your authority inside agent-reachable environments. | |
-| D4 | Claude output format | Recommendation; **Assumption** (Phase F) | `--output-format stream-json --verbose`, keeping `init` and the final `result` | As stated | |
-| D5 | Prompt delivery | Recommendation | The executor (G) or the launcher (L, C) writes the exact prompt bytes to a private file given to Claude as stdin | As stated | |
+| D3 | Where you run `orbital-control` | Recommendation (follows OD-1) | **A:** your host, from a release copy outside sandbox mounts. **B:** a further sandbox. **C:** the worker sandbox. | **A.** B and C put your authority inside agent-reachable environments. | |
+| D4 | Claude output format | Recommendation; **Assumption** (Phase F) | `--output-format stream-json --verbose --include-partial-messages`, keeping `init`, the response start (`message_start`) and the final `result`; the launcher passes these flags itself | As stated | |
+| D5 | Prompt delivery | Recommendation | The launcher writes the exact prompt bytes to a private file in the launch sandbox, given to Claude Code as standard input; its `UserPromptSubmit` gate releases them to the model (§5.7) | As stated | |
 | D6 | A switch approved while work runs | Recommendation | Deferred until the old root and every process it left are quiescent (§6.7), while the approval has not expired, the signed cutoff has not passed, no host restart has superseded it, it has not been cancelled or withdrawn, and the source revision and target are still valid | As stated | |
 | D7 | Refusing a v1 submission | Recommendation (follows OD-2) | Thread-bound engagement: verified `400 invalid_request`, permanent. Compatibility engagement that cannot route now: verified `409 server_busy` with the reason. | As stated | |
-| D8 | Execution scope and supervisors | Recommendation | One host service per operator account; one executor per Claude sandbox user (`flock` on `<executor state>/executor.lock`); one enforcement point per host service; an executor epoch on every command | As stated | |
-| D9 | Coordinator identity | **Operator decision OD-8** (requirement); Recommendation (mechanism) | The coordinator credential authenticates the Codex side; the selected thread is proven per mutating request by an attestation of the exact command (§5.7); thread hints never authenticate | As stated; residual R-8 open | |
+| D8 | Execution scope and supervisors | Recommendation | One host service per operator account; one launcher per launch sandbox, one executor per worker sandbox user and one relay per Codex sandbox, each with its `flock`; one of each per host service; an epoch on every command to each | As stated | |
+| D9 | Coordinator identity | **Operator decision OD-8** (requirement); Recommendation (mechanism) | The coordinator credential authenticates the Codex side; the selected thread is proven per mutating request by the relay's attestation of the exact command (§5.7); thread hints never authenticate | As stated; residual R-8 open | |
 | D10 | Engagement bootstrap | Recommendation | You create the engagement with a signed `engagement_create`: `--codex-thread C` or `--compatibility`. The host issues the coordinator credential once. | As stated | |
-| D11 | Codex subagent threads | Recommendation; **Assumption** (G-6) | An attestation from a thread other than C, a Codex subagent's included, does not count | As stated, until S-6 shows a need otherwise | |
+| D11 | Codex subagent threads | Recommendation; **Assumption** (LG-5) | An attestation from a thread other than C, a Codex subagent's included, does not count | As stated, until S-6 shows a need otherwise | |
 | D12 | Your pending R1 re-test | Recommendation | A-1, A-2, A-3 on the unchanged R1 code (identical to `1ce58b8`) as Phase 0.5, before any R1a code | As stated | |
 | D13 | Expiries and the cutoff | Recommendation (the defaults); **Operator decision OD-12** (the cutoff) | Three separate times (§6.6). Pending request: 900 s from creation (`request_expires_at`). Approval: in the signed document, by default 30 minutes after the document is generated and never after the cutoff (`approval_expires_at`). The first task's cutoff: in the signed document (`execution_cutoff_at`), by default the duration Codex asked for, counted from when the document is generated and rounded up to the minute; for a request a restart superseded, the superseded decision's cutoff; for a change you initiate (`create`, `select`, an adoption), the cutoff you give, or 30 minutes; always as you give it if you do | As stated | |
 | D14 | Message decoding | Recommendation | `/v2/` agent messages: strict on required keys, unknown keys ignored. Decision documents: must-understand, any unknown field refused. `/v1/`: fully strict. | As stated | |
 | D15 | Retention | Recommendation | Response text of all but the 100 most recent finished v2 tasks pruned; v1-submitted tasks keep their full record or none (§7.7); tombstones, decision ids, command ids and attestation ids never pruned | As stated | |
 | D16 | v1 submissions | **Operator decision OD-2** | Refused on thread-bound engagements; accepted only on compatibility engagements; strict wire format; the permitted path tested | As decided | |
-| D17 | Processes left running after a task | Recommendation | The executor is a child subreaper, so every process a task starts stays under it. While any outlives the root, the slot stays taken (`draining`), for a task on the same session too. At the earlier of 10 s after the root's exit and the task's deadline, the executor ends them (SIGTERM, 5 s, SIGKILL) and confirms their exit; if it cannot, it opens `leftover_running` and the slot stays taken | As stated | |
-| D18 | Hardening | Recommendation | Executor non-dumpable and child subreaper; keys out of argv and environments; every child gets an explicit environment without ORBITAL credentials; host service, enforcement point and `orbital-control` run from a release copy outside sandbox mounts (§8.6) | As stated | |
-| D19 | Enforcement architecture | **Your choice (OD-10)** | **G:** model gateway. **L:** isolated launcher. **C:** both (§5.7) | **G** (§5.7) | |
-| D20 | Context of a new or returning session | Recommendation (follows R1a-04) | By default the brief only (R2 adds the registered worker skill). Instruction and memory content Claude Code would load, from any source (managed, user, project, memory), is not authorized unless your decision includes it, rendered in full for you to read (§6.4). A switch to a session the gateway never relayed signs its transcript digest. Enforced by C3′ and C4′ under G (conditional) | As stated | |
-| D21 | How Claude Code reaches the gateway | Recommendation (conditional on G or C) | **A:** `ANTHROPIC_BASE_URL` only, and the executor refuses to launch while a credential that outranks your login is configured (cloud-provider variables `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX`, `_FOUNDRY`, an `ANTHROPIC_PROFILE`, `apiKeyHelper`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`; `credential_not_subscription`; an agent sandbox holding cloud-provider Claude credentials, whose traffic would not touch an Anthropic host, is an **Assumption** S-0a excludes) unless you allow it with `ORBITAL_ALLOW_OTHER_CREDENTIAL`; your claude.ai login stays the credential, with its limits and billing (documented). **B:** revision 3's per-dispatch `ANTHROPIC_AUTH_TOKEN`, which outranks the login (documented), so the gateway would need its own upstream credential, paid by that credential's account. | **A**; B only by your decision | |
-| D22 | Gateway listeners | Recommendation (conditional on G or C) | One listener per provider path, each reachable only from its own sandbox (`:8790` Claude, `:8791` Codex), so neither sandbox can spend the other provider's credential through the gateway | As stated | |
+| D17 | Processes left running after a task | Recommendation | In the launch sandbox nothing outlives Claude Code: its cgroup is killed with it. In the worker sandbox the exec service is a child subreaper (under S-LW, the owner of each dispatch's cgroup), so every process a task's commands start stays under it. While any outlives the root, the slot stays taken (`draining`), for a task on the same session too. At the earlier of 10 s after the root's exit and the task's deadline (at the deadline, frozen first, §6.6), the executor ends them (SIGTERM, 5 s, SIGKILL) and confirms their exit. If it cannot, it opens `leftover_running` and the slot stays taken | As stated | |
+| D18 | Hardening | Recommendation | Executor and relay non-dumpable; the exec service a child subreaper; keys out of argv and environments; every child gets an explicit environment without ORBITAL credentials; host service, launcher and `orbital-control` run from release copies outside every agent-writable mount (§8.6); Claude Code confined by the launcher (D23) | As stated | |
+| D19 | Enforcement architecture | **Operator decision OD-13** | **L:** the isolated launcher | The launcher (§5.7); G and C only as conditional later proposals (§5.8, §5.9) | Decided 2026-12-04 |
+| D20 | Context of a new or returning session | Recommendation (follows R1a-04) | By default the brief only (R2 adds the registered worker skill). Nothing else is authorized unless your decision lists it, rendered in full (§6.4): instruction and memory content from any source (managed, user, project, memory), tools, agents, output style or hook-added context. A return signs its history head, preserved by the launcher, or pinned at enrollment for a session ORBITAL did not run. The launcher enforces it: it fixes every source, then compares the session's `init` and its own derivation with your signed context before releasing the first prompt (§5.7, §6.4) | As stated | |
+| D21 | How Claude Code would reach a gateway | **Conditional (§5.8)**; not planned | **A:** `ANTHROPIC_BASE_URL` only, and the executor refuses to launch while a credential that outranks your login is configured (cloud-provider variables `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX`, `_FOUNDRY`, an `ANTHROPIC_PROFILE`, `apiKeyHelper`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`; `credential_not_subscription`; an agent sandbox holding cloud-provider Claude credentials, whose traffic would not touch an Anthropic host, is an **Assumption** S-0a excludes) unless you allow it with `ORBITAL_ALLOW_OTHER_CREDENTIAL`; your claude.ai login stays the credential, with its limits and billing (documented). **B:** revision 3's per-dispatch `ANTHROPIC_AUTH_TOKEN`, which outranks the login (documented), so the gateway would need its own upstream credential, paid by that credential's account. | **A**; B only by your decision | |
+| D22 | Gateway listeners | **Conditional (§5.8)**; not planned | One listener per provider path, each reachable only from its own sandbox (`:8790` Claude, `:8791` Codex), so neither sandbox can spend the other provider's credential through the gateway | As stated | |
+| D23 | Launch confinement | Recommendation; **Assumption** (LG-1, LG-3, LG-7, LG-9) | The launcher starts Claude Code as `claude-run` in its own cgroup. It applies Landlock rules: execute only ORBITAL's exec client, shell shim and hook command, the bundled ripgrep, the git shim, and the Claude Code binary through a per-launch link removed after start; write only the project tree and the session's state directories. It also applies the managed settings and flags of §5.7 and an explicit environment. It refuses to launch while a credential that outranks your login is configured (`credential_not_subscription`, unless you allow it with `ORBITAL_ALLOW_OTHER_CREDENTIAL`) | As stated | |
+| D24 | Local initialization outside the launch scope (K-LOCAL, §5.7) | **Operator decision OD-16** (option A) | **A:** containment is the guarantee for copies of the CLI. Without a signed grant, no Claude conversation can do model or tool work, use your login, enter the transcripts and records ORBITAL trusts, or be selected. A copy's local initialization is recorded where seen, never prevented. **B:** A, plus surface reduction: no Claude Code in the worker image, and its distribution hosts denied. A copy obtained through a package registry or written out still initializes. **C:** restrict execution in the worker sandbox; breaks ordinary coding tools. **D:** keep prevention of local initialization as a requirement, open, so R1a cannot pass G3 on OD-1 | **A**, decided; B stays an optional provisioning step, per project. It is the strongest guarantee any design gives while ordinary code runs, and the one R1a-05's "executing top-level Claude session" names | Decided 2026-12-04: A |
+| D25 | Independent worker-side quiescence (S-LW) | Recommendation; **your provisioning** | **A:** harden the worker sandbox. Tool commands run as a user without `sudo`, a Docker socket, `cron`, `at` or a systemd user manager. The exec service runs as another user and owns each dispatch's cgroup, so `populated 0` and `frozen 1` are the kernel's facts, not the agent's. **B:** as revision 4: agent-writable evidence and bounded termination, the residual open | **A** where you can give up `sudo` and Docker in the worker sandbox. Otherwise **B**, with R1a-05's tool quiescence and the worker-side cutoff fence left open by your decision | |
+| D26 | Admission evidence | Recommendation (follows R1a-04, OD-14) | The launcher's record of the provider's response start to the authorized first prompt: in print mode the `message_start` stream event and its message id; in a terminal (R3) the transcript's first assistant entry for that prompt id, or a `PreToolUse` or `Stop` hook carrying it. It is bound as §8.4 states. Never admission: start-up, `init`, `SessionStart`, `UserPromptSubmit`, a terminal write or silence | As stated | |
+| D27 | Aborting an activation | Recommendation (follows OD-14) | `orbital-control transition abort <X>` (from R3, the app's Abort activation), serialized with admission at the launcher by transition id; the first record wins (§8.4) | As stated | |
 
-### 5.7 Enforcement architecture: comparison and recommendation (OD-10; your choice, D19)
+### 5.7 The launcher (OD-13)
 
-OD-1 needs an operator-controlled point, outside the agents' writable control, that stops an unauthorized top-level Claude session before it does model work; OD-8 needs evidence that a delegation came from thread C. Facts marked documented come from Claude Code's documentation as read on 2026-12-04 (§2.3); every other claim is a design claim with the test that could disprove it.
+OD-1 needs a point under your control, outside the agents' writable control, that stops an unauthorized top-level Claude session before it does work. OD-8 needs evidence that a delegation came from thread C. Under OD-13 the first is the launcher and the second the relay. Facts marked documented come from Claude Code's documentation as read on 2026-12-04 (§2.3); every other claim is a design claim, with the gate that could disprove it.
 
-| | Candidate | What it is |
+**How the launcher supervises Claude Code.** You provision the launch sandbox (S-LG2, S-LG4):
+- its image and the users `orbital-launcher` and `claude-run`;
+- Claude Code at a pinned version, updates disabled;
+- `/etc/claude-code/managed-settings.json`;
+- your claude.ai login, with Docker Sandboxes' credential injection;
+- cgroup delegation to `orbital-launcher`, and a kernel with Landlock;
+- the project mount;
+- a network policy that reaches Anthropic's hosts and the exec service.
+
+The launcher is installed by you from a release copy and started by the sandbox's root-owned supervisor. For each dispatch it:
+1. re-checks its configuration:
+   - managed settings and the user configuration it wrote have the digests it recorded, and are owned as §5.3 states;
+   - none of its protected paths resolves under the project tree (§5.3);
+   - no credential outranks your login (D23);
+2. creates a cgroup for the process (`cgroup.freeze`, `cgroup.kill`), a per-launch directory holding a hard link to the pinned binary, and a Landlock ruleset;
+3. forks from its main thread, which lives as long as the launcher. The child, in this order:
+   - joins the cgroup;
+   - makes the PTY its controlling terminal (R3), so no trampoline runs under the ruleset;
+   - drops to `claude-run`, using the `CAP_SETUID` and `CAP_SETGID` its supervisor grants the launcher and nothing more;
+   - only then sets `PR_SET_PDEATHSIG` to SIGKILL, since a change of user clears it (prctl(2)), and checks that its parent is still the launcher, exiting otherwise;
+   - sets `no_new_privs`, applies the ruleset, and executes the binary through that link, with an explicit environment and the flags below.
+
+   The launcher removes the link once the process has started. Whether that also stops a re-execution through `/proc/self/exe` or the install path, which share the binary's inode, is part of LG-3. At its own start the launcher kills every cgroup a previous incarnation left, and records what it found, so no Claude Code process outlives a launcher crash;
+4. watches the process: its standard output (print mode) or its PTY (R3), its transcript directory, its cgroup's events and its own hooks' calls. It records all of it under the dispatch, in the launcher record.
+
+| Element | Setting | Effect |
 |---|---|---|
-| **G** | Model gateway (revision 3's design, rewired) | `orbital-gateway` in an operator-only sandbox relays all Claude and Codex model traffic. Claude Code keeps your claude.ai login and is pointed at the gateway with `ANTHROPIC_BASE_URL` only. Your network policy denies every Anthropic host to both agent sandboxes. The gateway forwards a request only for an open dispatch of the selected session (§5.8). |
-| **L** | Isolated launcher | `orbital-launcher` in an operator-only launch sandbox runs the Claude Code process itself, with your login and model access. Claude Code's shell commands, hooks and stdio MCP servers run in the worker sandbox through `CLAUDE_CODE_SHELL_PREFIX` and an exec service; the workspace is mounted in both. The worker sandbox reaches no Anthropic host. No model traffic passes through ORBITAL (§5.9). |
-| **C** | Combination | L's split, plus the gateway in front of the launch sandbox's and Codex's model traffic (§5.9). |
+| Flags | `--setting-sources user`; `--strict-mcp-config --mcp-config <launcher file>`; `--plugin-dir <engagement plugin>` (R2); in print mode also `--output-format stream-json --verbose --include-partial-messages` | Project and local settings, project rules and `CLAUDE.local.md` are not loaded (documented). MCP servers come only from the launcher's file (none by default) |
+| Managed settings | `allowManagedHooksOnly: true`; `allowManagedPermissionRulesOnly: true`; `allowManagedMcpServersOnly: true` with `allowedMcpServers: []` unless you enrol one; `permissions.disableBypassPermissionsMode: "disable"`; `disableRemoteControl: true`; `autoMemoryEnabled: false`; `claudeMdExcludes` covering every `CLAUDE.md` and `CLAUDE.local.md` under the project tree; deny rules for the file tools outside the project tree and on the credential file; ORBITAL's hooks (below) | Only ORBITAL's hooks run: user, project, local, plugin and agent-frontmatter hooks are blocked (documented). No bypass mode; no Remote Control. Workspace instruction files and auto memory load only if your decision lists them (§6.4) |
+| Managed `env` | `SHELL` and `CLAUDE_CODE_SHELL_PREFIX` = ORBITAL's forwarding programs; `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=0`; `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`; `DISABLE_AUTOUPDATER=1`, `DISABLE_UPDATES=1`; every credential and endpoint variable empty (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, the cloud-provider switches) | Managed `env` overrides every other level (documented) |
+| Landlock | Execute: the exec client, the shell shim and ORBITAL's hook command (Python scripts from the launcher's release copy, so the Python interpreter too), the bundled ripgrep, the git shim, the binary's per-launch link, and the dynamic loader all of these need. Write and create: the project tree and `claude-run`'s session directories. Read: those, the binary's directory, the read-only configuration, system libraries | The kernel refuses every other program and path, whichever tool or library asks, with symbolic links resolved. **Residual:** the loader and the interpreter can each run other code (`ld.so <file>`, `python3 -c`) if Claude Code itself started them with model-controlled arguments. Its documented features do not; LG-3 tests that none does. The launcher also freezes the process on any program in its cgroup it did not start or expect, a backstop rather than a gate |
+| Mount | The project tree mounted `nodev,nosuid` in the launch sandbox | A device or set-id file the agent creates there is inert on this side |
+| cgroup | One per process. Frozen at the cutoff, on an unauthorized session change and on abort; killed to end the process | The kernel's `cgroup.events` confirms both the freeze and the exit |
 
-**The scenario.** Session A is selected and running delegated task T. One of A's tool calls tries to start an independent top-level session B without your approval: `claude -p "…"` from Bash; the same from Python; `setsid nohup claude …`; `claude --bg`; `claude --resume <A> --fork-session`; `claude --resume <A>` without it, or `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1 claude -p "…"`, either of which keeps A's session id; `claude --cloud "…"`; a raw HTTPS call with a copied credential; or a project hook or MCP server written into the workspace so that Claude Code itself starts `claude`.
+**ORBITAL's hooks: the session gates.** They are managed hooks in exec form (with `args`). Exec-form hooks run without the shell prefix (documented), so these run in the launch sandbox and talk only to the launcher's local socket. Each answers within a second, and blocks if it cannot reach the launcher. Claude Code cancels a hook that times out and discards its output (documented), so no gate depends on a timeout.
 
-| Step | G | L | C |
-|---|---|---|---|
-| 1. Local process creation | B starts in the Claude sandbox. Nothing outside the agent prevents it: the agent controls that sandbox, usually with `sudo`. The executor sees it under its subreaper (`nested_run`), as evidence only | B starts in the worker sandbox, where shell commands run. Not prevented. A start inside the launch sandbox needs code to run there: an exec-form hook, a program Claude Code runs itself that reads workspace configuration (for example git honouring the repository's `core.fsmonitor`), a plugin or language server. Prevented only if all are closed (LG-3) | As L; a start inside the launch sandbox is still refused at step 4 |
-| 2. Start-up hooks | B's hooks run in the Claude sandbox, agent-writable. A `SessionStart` hook cannot block a session (documented). No prevention | B's hooks run where B runs, in the worker sandbox (A's own hook commands run there too, through the prefix, documented). No prevention | As L |
-| 3. Session creation | B creates its session locally. No prevention | Local, in the worker sandbox. No prevention | As L |
-| 4. First model request | **Refused.** Through the gateway (inherited base URL): C2 refuses B's new session id (`session_not_authorized`). A start that keeps A's session id: refused by C4, because its first request neither continues dispatch D's conversation nor is a child D announced through the Agent tool (G-3). Directly to an Anthropic host (base URL removed, a raw call, `--cloud`, Remote Control): denied by your network policy | **Refused** from the worker sandbox by your network policy, whatever the route. From inside the launch sandbox: reaches the provider if step 1 was possible there | **Refused** by both, wherever B runs: under C the launch sandbox, too, reaches Anthropic hosts only through the gateway |
-| Prevented by | Gateway (operator-only sandbox) and network policy (your host) | Network policy; for the launch sandbox, Claude Code's configuration there, which the agent cannot write but whose effect depends on Claude Code's behaviour | Gateway and network policy |
-| The agent can modify | The Claude sandbox: executor, Claude Code binary and settings, hooks, transcripts | The worker sandbox and the shared workspace, including the project settings and repository configuration that Claude Code in the launch sandbox may read | As L |
-| The agent cannot modify | Gateway, network policy, host service, credentials (Docker injects them outside both sandboxes) | Launch sandbox (launcher, Claude Code binary, managed settings, credentials, transcripts); network policy; host service | Both |
+| Hook | The launcher's rule |
+|---|---|
+| `SessionStart` | Records `session_id`, `source` and `transcript_path`. Allowed only for the dispatch's target, with the expected source: `startup` for a creation, `resume` for a dispatch or a return, and `compact` for the same session id (ordinary compaction). Anything else (`clear`, `resume` of another session, `fork`, an unexpected id) freezes the process and opens `session_change_unauthorized`; the id the CLI allocated is recorded and retired. `SessionStart` cannot block a session (documented), so the freeze is the gate |
+| `UserPromptSubmit` | Exit 2 (documented to block the prompt) unless all of these hold: the session is the dispatch's authorized target; the process is the dispatch's incarnation; the deadline has not passed; for an activation's first prompt, the context comparison passed; for a delegated prompt, its digest equals the dispatch's |
+| `PreToolUse`, `PostToolUse` | Per-call records: tool, `tool_use_id`, input digest, prompt id, times. Exit 2 (documented to block the call) for any tool call once the dispatch is closed: aborted, past its deadline, or an unauthorized session. A backstop only, since the freeze comes first |
+| `PreCompact` | Exit 2 (documented to block compaction) outside the authorized session or after the deadline |
+| `SubagentStart`, `SubagentStop` | Genuine subagents, inside this process, under this session |
+| `Stop`, `StopFailure`, `SessionEnd` | The model side's end of a turn; a failed turn; the session's end |
+| `ConfigChange` | Any configuration change during the session opens `config_changed` and freezes the process |
+| `CwdChanged`, `WorktreeCreate` | Recorded. A working directory outside the project tree freezes the process, so a linked worktree must live inside the project tree; Claude Code's own worktrees under `.claude/worktrees/` do |
+
+**What the launcher can observe with your native login.**
+- The process's start, identity and exit (kernel).
+- In print mode, its stream-json output (field lists documented):
+  - `init`: session id, `apiKeySource`, tools, MCP servers, model, permission mode, commands, output style, agents, skills, plugins, working directory;
+  - `stream_event` `message_start`, with the provider's message id;
+  - assistant and tool records;
+  - `result`: session id, usage, stop reason, errors, denials.
+- Its transcript in the launch sandbox: each prompt and response, with the provider's message id and request id where recorded.
+- Its own hooks' payloads.
+- The status line's JSON, where configured (R3).
+- Its cgroup's frozen and populated states.
+
+It cannot see the HTTP requests themselves, their headers, or a request the provider received whose response never arrived. **Admission (D26)** is therefore the launch side's record of the provider's response to the authorized prompt; nothing earlier counts.
+
+**Tools on each side of the sandbox boundary.**
+
+| Runs in | Tools | Reach |
+|---|---|---|
+| Worker sandbox, through the shell shim or the prefix and the exec service | Bash and its background tasks; hook commands other than ORBITAL's; the status line command; stdio MCP servers; Claude Code's own `git` calls (through the git shim) | The worker sandbox's own reach: ordinary coding, package installs, tests. No Claude credential, no Anthropic host |
+| Launch sandbox, inside Claude Code's process | Read, Edit, Write, Glob, Grep (ripgrep), NotebookEdit; WebFetch and WebSearch, using the launch sandbox's network (Anthropic's hosts and any other egress you allow); Agent (subagents); task lists | The project tree and the session's own state, by Landlock and managed rules |
+| Nowhere | Exec-form hooks other than ORBITAL's; project hooks; language servers and any other program Claude Code would start directly; a second Claude Code | Refused by managed-only hooks and Landlock's execute rule. A feature that needs one of these fails closed, and LG-1 lists what ordinary work loses |
+
+**Project-controlled configuration and indirect links.** The launch side reads the project tree as data only.
+
+| Project item | How the launch side treats it |
+|---|---|
+| Project and local settings (`.claude/settings*.json`), project rules, `CLAUDE.local.md` | Not loaded (`--setting-sources user`, documented) |
+| `.mcp.json` servers | Not loaded (`--strict-mcp-config`) |
+| Project hooks | Never run (`allowManagedHooksOnly`, documented) |
+| Workspace `CLAUDE.md` files | Excluded (`claudeMdExcludes`, documented), unless your decision lists their text |
+| Repository configuration (`core.fsmonitor`, `core.hooksPath`, filters, `diff.external`) | Evaluated only in the worker sandbox, where the git shim sends Claude Code's own `git` calls. Whether Claude Code runs `git` itself is not documented; LG-3 establishes it |
+| Project subagents, skills, commands and output styles | Whether `--setting-sources user` excludes them is not documented. The launcher compares `init` (agents, skills, commands, output style) with your signed context and catches any it loads before the first prompt (LG-7) |
+| Links out of the tree that the agent creates in the worker sandbox: symbolic links to the launch sandbox's paths, device nodes, FIFOs, set-id files | Landlock refuses them on the resolved path; `nodev,nosuid` makes them inert; the launcher opens files itself only with `O_NOFOLLOW` and a check of the file's type |
+
+**The scenario, step by step.** Session A is selected and running task T. Something tries to start an independent top-level session B without your approval:
+- `claude -p "…"` from A's Bash tool; the same from Python; `setsid nohup claude …`;
+- `claude --bg`; `claude --resume <A> --fork-session`;
+- `claude --resume <A>` or `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1 claude -p "…"`, either of which presents A's session id;
+- `claude --cloud "…"`; a raw HTTPS call;
+- a project hook, MCP server, repository setting or agent definition written into the project, so that Claude Code itself starts something;
+- in R3, you typing `/clear`, `/resume`, `/branch` or `/fork` while you hold the terminal.
+
+| Step | Where an attempt from a tool runs | What happens |
+|---|---|---|
+| 1. Local process creation | The worker sandbox, where every shell command runs | **Not prevented** in the worker sandbox: ordinary code execution can start any program, a copy of the CLI included. In the launch sandbox no tool can create a process: Claude Code sends shell commands only through the prefix, and Landlock refuses every program but ORBITAL's forwarding programs, the interpreter and loader they need, ripgrep and the git shim (LG-3, with the Landlock row's residual) |
+| 2. Start-up hooks | Wherever B runs: in the worker sandbox, B's own hooks | Not prevented in the worker sandbox. In the launch sandbox no hook but ORBITAL's runs |
+| 3. Session creation | Locally in B's process | **Not prevented** in the worker sandbox (K-LOCAL). In the launch sandbox, a native `/clear`, `/resume` or `/fork` makes the CLI allocate an id before any hook runs (K-LOCAL); the `SessionStart` gate then freezes the process at once |
+| 4. First model request | — | From the worker sandbox: **no route** (every Anthropic host denied) and no credential, whatever the session id. In the launch sandbox: no second process exists, and a changed session in the supervised process is frozen, its prompts refused by the `UserPromptSubmit` gate. A raw call or `--cloud` from the worker sandbox: no route |
+| Distinguishing a subagent | — | By process, not by session id. A genuine subagent runs inside the launcher-started process and announces itself through `SubagentStart`. Every other process is a root, whatever id it presents, and cannot run in the launch sandbox |
+| The agent can modify | — | The worker sandbox and the project tree, project settings and repository configuration included |
+| The agent cannot modify | — | The launch sandbox (launcher, binary, managed settings, user configuration, credentials, transcripts, launcher record), the host service, the network policy |
 
 **Ordinary work still works.**
+- Bash, builds, tests and package installs run in the worker sandbox (LG-1): working directory, environment, background tasks, interrupt, exit status and long output behave as in place; interactive programs fail cleanly.
+- File tools work on the shared tree (LG-2).
+- Genuine subagents run inside the supervised process.
+- Codex is unchanged.
+- Your login and allowance are used as usual (LG-4).
 
-| | G | L | C |
+**Conflict K-LOCAL, settled by your OD-16.**
+
+*Smallest concrete conflict.* While A works, A's Bash tool runs `npx --yes @anthropic-ai/claude-code -p hi --session-id <A>` in the worker sandbox. (A package registry is reachable for ordinary work; a CLI copy the image ships, or one the agent writes out, does the same.) Its first request fails for want of a route and a credential. Before that, the stock CLI:
+- accepts the id;
+- writes a transcript under the worker sandbox's own `~/.claude/projects/`;
+- runs that sandbox's hooks and MCP servers.
+
+Likewise, a `/clear` you type in the terminal (R3) makes the supervised CLI allocate a new id before its `SessionStart` hook runs.
+
+ORBITAL prevents every effect beyond that:
+- no model request;
+- no tool run in an unauthorized session;
+- no use of your login;
+- no entry into the transcripts and launcher record it trusts;
+- no selection.
+
+It cannot prevent the local initialization itself without removing ordinary code execution or the stock CLI, both of which OD-1 and R1a-05 preserve.
+
+*Affected deployment.* Every one: your Mac (R1a–R3), Ubuntu and Fedora (R4). Each has a worker sandbox that runs ordinary code, and the stock CLI behaves the same on each.
+
+*Your decision.* OD-16 (D24, option A, 2026-12-04): containment is OD-1's guarantee for such a copy. Accordingly:
+- An agent-controlled label, the absence of a credential, or the refusal of a first request is never reported as prevention of local creation.
+- IT-10, F-10 and S-4 report each copy's local initialization as "contained", not "prevented".
+- Surface reduction (option B: no Claude Code in the worker image, its download hosts blocked) stays an optional provisioning step, per project. It narrows how a copy can appear, never what contains it.
+
+**Feasibility gates.**
+
+| Gate | Fact to establish | Smallest verification | Who |
 |---|---|---|---|
-| Bash, builds, tests, package installs | In the Claude sandbox, unchanged | In the worker sandbox through the prefix; working directory, environment, background tasks, interrupt and interactive programs must behave as in place (LG-1) | As L |
-| File tools (Read, Edit, Write, Grep) | Unchanged | In the launch sandbox, on the shared mount (LG-2) | As L |
-| Genuine subagents | Inside A's process, under A's session id; admitted as announced children (C4); shown by F-1 | Inside the Claude Code process in the launch sandbox, unchanged | As L, admitted by C4 |
-| Codex | Unchanged, except its model backend set to the gateway | Unchanged | As G |
+| LG-1 | Commands run through the shell shim and the prefix in the worker sandbox behave as in place: working directory, environment, background tasks, interrupt, exit status, long output. Claude Code accepts ORBITAL's shim as its shell. What ordinary work loses: interactive programs, and features that start programs directly | F-1 (one run) | Me (P1) |
+| LG-2 | The project tree is mounted at the same path in both sandboxes, with consistent ownership. The launch sandbox's state, configuration, transcripts, credential file and launcher record are unreachable from the worker sandbox. The worker sandbox cannot connect to the launcher or the host | Your provisioning (S-LG2) | You |
+| LG-3 | Landlock is available in the launch sandbox's kernel. Under the ruleset, ordinary work starts no program beyond the allowed ones. Planted project items start nothing in the launch sandbox: `core.fsmonitor`, a project hook, `.mcp.json`, an agent definition, an exec-form project hook. Claude Code's own `git` calls go through the git shim. After start, the binary cannot be executed again, through `/proc/self/exe`, the install path or `execveat` included. No `ld.so <file>` or `python3 -c` is ever started under the ruleset | Fixture under real Landlock here (IT-10), then F-1's planted project (one run); S-LG2 on your sandbox | Me (P1), you |
+| LG-4 | Your login in the launch sandbox with Docker's injection: `/status` and `init`'s `apiKeySource` show it, and usage lands on your plan | S-LG4 | You |
+| LG-5 | Only the relay's record of C's app-server yields an attestation, and other threads cannot reach that app-server | IT-07 (fixture); S-0c and S-6, with S-0b | You (live Codex) |
+| LG-6 | R3 across the two sandboxes: the PTY in the launch sandbox; Stop ends the process there and its tool processes in the worker sandbox, both confirmed | R3's F-L | Me (P1), you |
+| LG-7 | The launch configuration excludes workspace `CLAUDE.md`, project rules, auto memory, and project agents, skills, commands and output styles. In print mode the launcher's `init` comparison may instead catch each one before the first prompt; in a terminal, which emits no `init`, exclusion is required | F-1's planted project (the same run as LG-3) | Me (P1) |
+| LG-8 | The `SessionStart` and `UserPromptSubmit` gates see every session change (`clear`, `resume`, `fork`, `branch`), with its new id, before any prompt reaches the provider; a frozen process sends nothing | IT-16 (fixture), then R3's F-L (`/clear`, `/resume`, `/fork` typed) | Me (P1) |
+| LG-9 | At a cutoff, a frozen process sends no further model request and writes nothing; killing it ends it | F-9 (one run, recorded at the test relay); IT-15 | Me (P1) |
 
-**Thread proof (OD-8).**
+**Requirement status under the launcher.**
 
-| | G and C | L |
+| Requirement | Met when | If a gate fails |
 |---|---|---|
-| Source | The gateway relays thread C's model traffic and records each `orbital-bridge` command C's model emits in the attested form (thread, call id, operation, digest of the content including task, session and revision) | The relay (R3's, brought into R1a) holds the only token of C's app-server and records thread C's `commandExecution` items whose command is in the attested form |
-| Another thread D in the same sandbox | D's model's commands are attributed to D; a command no model emitted has no attestation; `ORBITAL_CODEX_THREAD_ID=C` is a hint and authenticates nothing: `403 attestation_missing` | D's commands never appear on the relay's connection, or carry D's thread id: refused |
-| D presents C's thread id to the provider | A request claiming C that does not extend C's conversation as relayed is refused (`thread_conversation_divergence`). One that does (D read C's state and forged a continuation, R-8) is attested; C's own next request then diverges and opens a hold. Prevention needs S-0b | D needs ptrace or root to tamper with the relay or the app-server; undetected. Prevention needs S-0b's isolation applied to them |
-| Independent of the Codex sandbox | Yes: the gateway sees the model's own output | No |
+| OD-1: no unauthorized Claude session does model or tool work, uses your login, or is selected | LG-2, LG-3, LG-4, LG-8 and the policy check pass | **Open**, with the failed gate's blocker. A failure of LG-3 or LG-8 is a named capability gap that could justify a gateway proposal (§5.8) |
+| OD-1, for a local copy of the CLI: containment (OD-16) | LG-2, LG-3, LG-4 and the policy check pass; prevention of its local initialization is not required (K-LOCAL) | **Open**, with the failed gate's blocker |
+| R1a-04: only the brief and authorized context in a new session | LG-7 | **Open**; a gap that could justify a gateway proposal (§5.8) |
+| R1a-04: a return restores its own history | LG-2, and the launcher's digest chain | **Open** |
+| OD-12 and R1a-04: nothing after the cutoff | Launch side: LG-9. Worker side: S-LW | Worker side **open** without S-LW |
+| R1a-05: the next root starts only after the last task's processes have ended | Launch side: by the launcher. Worker side: under S-LW | **Open** without S-LW. Blocker: tool processes run in an agent-writable sandbox, so their end is the executor's word; bounded termination limits the exposure |
+| OD-8, against other threads | LG-5 | **Open** |
+| OD-8, residual R-8 | S-0b | **Open**. Relaxation, for your decision only: one top-level Codex thread per Codex sandbox |
+| Your allowance | LG-4 | **Open** |
 
-**What a new session receives; what a resumed one remembers.**
+### 5.8 Conditional: a later gateway proposal (G)
 
-| | G | L | C |
-|---|---|---|---|
-| The exact brief | C3 compares the first input with the signed bytes | The launcher delivers the signed bytes itself, out of the agent's reach | Both |
-| Only authorized context | C3′: apart from Claude Code's own system prompt and environment sections, the first request may carry only the context your decision lists; a `CLAUDE.md` or memory block you did not authorize refuses the activation (`context_not_authorized`) before anything reaches the provider (G-7) | A configuration directory without instructions or memory; `CLAUDE.md` files in the shared workspace are agent-writable and still discovered unless LG-7 finds a setting that excludes them while your login is used (`--bare` excludes them but never reads OAuth; `--safe-mode` also drops skills and hooks): **open** until then | Both |
-| The correct history on a return | A's transcript is in the agent-writable Claude sandbox; C4′ refuses a resume whose first request does not reproduce the conversation the gateway last relayed for A, compaction included (G-8) | A's transcript is in the launch sandbox, out of the agent's reach | Both |
+**Not part of this design (OD-13).** A gateway between Claude Code and the provider can be proposed later only for a named capability gap that the launcher cannot close, with its own evaluation. The gaps this plan can foresee:
+- LG-3 or LG-8 fails: code influenced by the workspace, or a session change, reaches the provider from the launch sandbox;
+- LG-7 fails: context the launcher can neither exclude nor see before the first prompt;
+- thread proof is needed independently of the Codex sandbox, because S-0b cannot be provisioned;
+- admission evidence is missing in some mode.
 
-**Traffic, credentials, payment and standalone use.**
+Before proposing one, I would document:
+- the gateway's access to both agents' prompts and responses;
+- who holds which credential: Docker's injection, or one you give it (variant H);
+- your organization's permission for a custom base URL;
+- how subscription usage is attributed when Claude Code points at a gateway. Documented: only `ANTHROPIC_BASE_URL` keeps your login; `ANTHROPIC_AUTH_TOKEN` displaces it.
 
-| | G | L | C |
-|---|---|---|---|
-| Who processes prompts and responses | Claude Code, the gateway (in memory; it keeps only digests and metadata), Docker's proxy (as today), the provider | Claude Code, Docker's proxy, the provider; ORBITAL sees only the brief it delivers and the terminal | As G |
-| Codex's traffic | Through the gateway | Direct, as today | Through the gateway |
-| Who holds Claude credentials | Docker Sandboxes, injecting them on the requests the gateway sends (S-0a); the Claude sandbox holds your login's placeholder as today; ORBITAL never holds one | Docker Sandboxes, injecting them on the launch sandbox's requests; the worker sandbox holds none | As G |
-| Which allowance pays | Your claude.ai login stays the active credential because only `ANTHROPIC_BASE_URL` is set: "its usage limits and billing apply" (documented), provided the Claude sandbox is bound to your login and not to an API key (Docker Sandboxes offers both; S-0a shows which). The executor refuses to launch while any credential that outranks the login is configured (D21). With revision 3's `ANTHROPIC_AUTH_TOKEN`, the subscription would not be selected (documented) and payment would depend on the credential the gateway added, so it is dropped | Your login, used normally by Claude Code in the launch sandbox, with the same check | As G |
-| Standalone Claude in the worker sandbox | None while the policy is on: the sandbox's own `claude` has no model route; use a separate sandbox that is not part of the engagement | None: the worker sandbox has no route and the launch sandbox is not for interactive use | None |
-| Features lost | Remote Control (documented: off with a non-Anthropic base URL); cloud sessions and claude.ai connectors from the agent sandboxes (denied by policy) | Cloud sessions and Remote Control from the worker sandbox | As G |
-
-**Documented, or still to be tested on your installation.**
-
-| Statement | Status |
-|---|---|
-| `ANTHROPIC_AUTH_TOKEN` is sent as `Authorization: Bearer` and outranks the claude.ai login, so the subscription is not used while it is set | Documented |
-| `ANTHROPIC_API_KEY` is used "instead of your … subscription even if you are logged in"; Console usage is billed per token to the key's organization | Documented |
-| With only `ANTHROPIC_BASE_URL` set, the claude.ai login stays active and "its usage limits and billing apply" | Documented |
-| A gateway must forward `anthropic-version` and `anthropic-beta` unchanged; `x-claude-code-session-id` identifies the session; Remote Control is off with a non-Anthropic base URL | Documented |
-| Your own subscription in the unmodified binary is ordinary use; routing others' Free, Pro, Max or Ultra credentials is not permitted to third parties; Education plans are not addressed | Documented; your plan's terms and your organization's policy are yours to confirm |
-| `--bare` never reads OAuth | Local help text, 2.1.336 |
-| Docker Sandboxes injects your credential into requests the gateway relays from another sandbox carrying your login's placeholder | **To test:** S-0a |
-| `/status` shows the claude.ai login active with the gateway's base URL (no prompt, so not a run) | **To test:** S-0a |
-| One turn's usage appears against your university plan, and rate-limit information arrives with it | **To test:** S-0a (one run, under a grant or by you) |
-| Your organization's managed settings, if any, allow a custom base URL | **To test:** S-0a |
-| Your sandboxes are bound to your claude.ai login, not to an API key through `apiKeyHelper` (Docker Sandboxes supports both) | **To test:** S-0a |
-| Which Anthropic hosts Claude Code contacts besides the base URL (sign-in refresh, telemetry, updates), so the policy denies only what it must | **To test:** F-1 (recorded) |
-
-**What runs where; what stops work.**
-
-| | G | L | C |
-|---|---|---|---|
-| Your Mac (R1a–R3) | Host service; the Claude and Codex sandboxes; a third, operator-only sandbox for the gateway; per-sandbox policies and published ports | Host service; the Codex sandbox; the worker sandbox; an operator-only launch sandbox mounting the worker's workspace; the relay in the Codex sandbox | Everything in G and L: four sandboxes |
-| Ubuntu (R4) | The same three sandboxes under Docker Sandboxes on KVM, which Docker documents for Ubuntu 24.04 or later; proven only by UB-0 (S-0a, S-0c and S-4 there) | Four sandboxes, one workspace mounted in two; proven only by UB-0 (S-LG2, S-LG4, LG-3, LG-5) | Proven only by UB-0 with both sets |
-| Fedora (R4) | The same; Docker does not document Fedora for local sandboxes, so it is unproven until FD-0, under SELinux enforcing. If a third sandbox cannot run there, variant H (the gateway on the host) is G's fallback, by your decision | As on Ubuntu, plus one workspace shared by two sandboxes under SELinux: unproven until FD-0 | Unproven until FD-0 with both sets |
-| A failure that stops model work | Gateway down: every Claude and Codex model call stops; running turns end by evidence, nothing is replayed | Launch sandbox or launcher down: the Claude process stops. Exec service down: shell tools fail inside the turn. Relay down: delegations are refused | Either list |
-| A failure that weakens a guarantee | A policy change that lets an agent sandbox reach an Anthropic host suspends OD-1 while it lasts | Any new way for Claude Code to run workspace-influenced code in the launch sandbox | As G |
-
-**The smallest test that could disprove each guarantee.**
-
-| Guarantee | G | L | C |
-|---|---|---|---|
-| No unauthorized session reaches the model | During an open dispatch, from the Claude sandbox: `claude -p hi`, the same with `ANTHROPIC_BASE_URL` unset, with `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1`, `claude --bg`, `claude --cloud "x"` and a raw `curl` to `api.anthropic.com`; any of them reaching a provider disproves it (IT-10 fixture, F-8, S-4) | The same from the worker sandbox; plus a workspace `core.fsmonitor`, a project hook and a project `.mcp.json`, each trying to start `claude` in the launch sandbox; a marker there disproves it (LG-3) | Both sets; and the launch-sandbox attempts with the base URL removed, which must find no route (LG-3, C variant) |
-| One provider's path not usable from the other sandbox | A request from the Claude sandbox to the Codex listener reaching a provider (IT-10, S-0a) | — | As G |
-| Ordinary work and subagents unaffected | One ordinary session with tools and a subagent refused anywhere (F-1, G-3) | One ordinary session whose shell behaviour differs (LG-1) | Both |
-| The delegation came from thread C | Thread D's command admitted with C's id (IT-07, S-6) | The same; and a root process forging a relay record (S-0b) | As G |
-| The exact brief and only authorized context | A `CLAUDE.md` line planted by A reaching B's first request (IT-02 fixture, F-1) | The same (LG-7) | Both |
-| The correct history on a return | A tampered transcript resumed and admitted (IT-03b, F-2) | A's transcript writable from the worker sandbox (LG-2) | Both |
-| Your subscription kept | `/status` naming another credential, or the turn's usage missing from your plan (S-0a) | The same in the launch sandbox (LG-4) | As G |
-
-**Recommendation: G.**
-- It stops every start route in the scenario at one operator-controlled point, whatever process or hook started B, without relying on how Claude Code executes code. Its conditions are G-1, G-2 and G-4 (G-3 for starts that keep A's session id), and a policy that denies every Anthropic host to both agent sandboxes and lets each reach only its own gateway listener.
-- It gives OD-8 an observer outside the Codex sandbox and detects the residual R-8 forgery afterwards; L can do neither.
-- Its documented wiring keeps your claude.ai login and allowance.
-- It changes neither the agents' tools nor the topology R2–R4 build on.
-
-**Its tradeoffs.** The gateway processes both agents' prompts and responses in memory; it is a single point of failure for model work; it needs a third, operator-only sandbox and Docker's injection to work through it (S-0a); a return's history and the executor's records are protected by detection (C4′, the journal), not by placement; and standalone Claude work moves to a separate sandbox.
-
-**Not recommended: L alone.** Its prevention of shell-started sessions is simple and strong, but a start inside the launch sandbox through workspace-influenced code depends on Claude Code's internals (LG-3); `CLAUDE_CODE_SHELL_PREFIX` is documented for logging or auditing, not for running commands in another sandbox (LG-1); and its thread proof rests on evidence inside the Codex sandbox.
-
-**C, only on evidence.** C is the only candidate in which Claude Code's process, transcripts and turn records are all out of the agent's reach while every model request is still admitted by the gateway; the extra component is justified if you want R3's evidence and a return's history protected by placement rather than detection, at the cost of four sandboxes and all of L's gates. I do not recommend it now: what it adds concerns the integrity of authorized work, not the creation and switch OD-1 governs, and C3′ and C4′ detect the same tampering. If G-2 fails (a nested start the gateway cannot tell apart from A), removing every model route from the tool environment becomes the remaining operator-controlled prevention, and I would bring C back to you.
-
-**Guarantees still open under G.** OD-1 until G-1, G-2 and G-4 pass, and for starts that keep A's session id until G-3 does; a new session's authorized context until G-7; a return's history until G-8; OD-8 until G-5 and G-6; R-8 until S-0b passes or you choose one top-level Codex thread per sandbox; your allowance until S-0a shows your sandboxes bound to your login and one turn's usage on your plan. **Open in every candidate:** that a task's processes have ended before the next root starts rests on the executor's own evidence, because tools run in an agent-writable sandbox (§6.7). Bounded termination limits the exposure; only stopping that sandbox, which only you can do, would be independent.
-
-### 5.8 Candidate G: the provider gateway (Conditional, §5.7)
+Revision 4's gateway mechanics follow, unchanged, as the starting point of that evaluation. They are not planned for implementation; their "Recommendation" labels belong to revision 4's comparison.
 
 **Placement and custody.**
 
@@ -476,45 +643,20 @@ The journal keeps, per request: dispatch, class, agent and prompt ids, digests o
 | OD-8, residual R-8 | S-0b passes | Open. **Blocker:** every agent process in the Codex sandbox runs as one user, usually with `sudo`, so a process acting for another thread can read C's conversation state and send model requests that extend C's conversation; the gateway then sees a valid extension and attests a forged command, and detects it only when C's own next request diverges. **Smallest verification (S-0b):** run thread C's Codex under a dedicated non-root user, every other agent process without root capability, and show that another thread can neither read C's Codex state, nor read C's processes through `/proc` (`hidepid=2`, or a PID namespace per thread), nor gain root. **Proposed relaxation, for your decision only:** one top-level Codex thread per Codex sandbox, enforced by your provisioning. |
 | R1a-05, the next root only after the last task's processes have ended | — | **Open in every candidate.** Blocker: tool processes run in an agent-writable sandbox, so their end is the executor's word. Smallest verification: none on the host; only stopping that sandbox, which only you can do, would be independent. Meanwhile the executor's positive evidence and bounded termination are required (§6.7, §8.2) |
 
-### 5.9 Candidates L and C (Conditional, §5.7)
+### 5.9 Conditional: the combination (C)
 
-**L's components.**
+C would be the launcher plus a gateway in front of the launch sandbox's and Codex's model traffic, with every Anthropic host denied to the launch sandbox too. It is conditional on the same kind of named gap as §5.8. It would need both sets of proofs: every gate of §5.7 for the launch placement, and G-1 … G-8 of §5.8 for the gateway placement. It would need four sandboxes on each platform.
 
-| Component | Where | What it does |
-|---|---|---|
-| `orbital-launcher` | Launch sandbox: operator-only, no agent session, your login with Docker's injection; Anthropic hosts allowed under L, denied under C, where its model traffic goes through the gateway | Starts and owns the Claude Code process for a dispatch (headless; from R3 in a PTY), delivers the signed input, enforces the deadline, records the process, its arguments, `init`, hooks and result (the access record) |
-| Claude Code | Launch sandbox, installed by you out of the agent's reach, automatic updates off | Model work, file tools on the shared workspace, subagents |
-| Managed settings | Launch sandbox, `/etc/claude-code/managed-settings.json`, yours | Only managed hooks; `CLAUDE_CODE_SHELL_PREFIX` fixed to the exec client; no bypass mode; MCP servers and plugins only as you allow |
-| Exec client and service | Client in the launch sandbox (the prefix); service in the worker sandbox, part of the executor | Runs each shell command, hook command, status-line command and stdio MCP server in the worker sandbox, streaming output and exit status |
-| Worker sandbox | Today's Claude sandbox, every Anthropic host denied | Tool execution; R2's worker socket and helper |
-| Relay | Codex sandbox (R3's, brought into R1a) | OD-8's evidence from C's app-server |
+### 5.10 Consequences you should know
 
-**C** is L plus the gateway in front of the launch sandbox's and Codex's model traffic, with §5.8's rules, wiring and gates, and with every Anthropic host denied to the launch sandbox as well, so a start there that drops the base URL finds no route.
-
-**L's feasibility gates.**
-
-| Gate | Fact to establish | Smallest verification | Who |
-|---|---|---|---|
-| LG-1 | Shell commands run through the prefix in the worker sandbox behave as in place: working directory, environment, background tasks, interrupt, exit status, long output; interactive programs fail cleanly | One ordinary coding session through the prefix (one run) | Me (P1) |
-| LG-2 | The workspace is mounted at the same path in both sandboxes with consistent ownership; the launch sandbox's configuration and transcripts cannot be reached from the worker sandbox | Your provisioning (S-LG2) | You |
-| LG-3 | No workspace-influenced code runs in the launch sandbox: repository git configuration (`core.fsmonitor`, `core.hooksPath`), project hooks, project MCP servers, exec-form hooks, plugins, language servers | A workspace that tries each; a marker in the launch sandbox fails it (fixture, then one run); under C, the same attempts with `ANTHROPIC_BASE_URL` removed must find no route | Me (P1), you |
-| LG-4 | Your login with Docker's injection in the launch sandbox; `/status` shows it; usage lands on your plan | S-LG4 | You |
-| LG-5 | Only the relay's record of C's app-server yields an attestation, and other threads cannot reach that app-server | R3's F-C, with S-0b | You (live Codex) |
-| LG-6 | R3 across two sandboxes: the PTY in the launch sandbox; Stop ends the process there and its tool processes in the worker sandbox, both confirmed | R3's F-L | Me (P1), you |
-| LG-7 | A setting excludes workspace `CLAUDE.md` files and auto-memory while your claude.ai login is used (`--bare` cannot, since it never reads OAuth) | One fresh session in a workdir with a planted `CLAUDE.md` line (one run) | Me (P1) |
-
-**What changes in R2–R4 under L or C.** R2: the worker socket and `orbital-report` stay in the worker sandbox, and speaker attribution anchors to the exec service's process for each tool call; the launcher passes the engagement plugin. R3: the interactive PTY, input arbiter, write ledger, turn evidence and Stop of the Claude process move to the launcher; process routes are not needed under L; screens and turn records are produced out of the agent's reach. R4: a launch sandbox on each distribution instead of (L) or beside (C) the gateway's. The host interfaces, decision documents and command semantics do not change.
-
-**Requirement status under L.** OD-1: met for starts in the worker sandbox when LG-2 and LG-4 pass; **open** for starts inside the launch sandbox until LG-3 passes. OD-8: met against other threads' processes when LG-5 passes; tampering with the relay **open** until S-0b. A new session's context: **open** until LG-7 finds a setting. A return's history: met by placement when LG-2 passes. Under C, §5.8's statuses apply in addition.
-
-### 5.10 Consequences you should know before choosing
-
-- In every candidate, processes in the Claude sandbox reach no Anthropic host. A project whose own code calls Anthropic's API cannot do so there.
-- In every candidate, the Claude sandbox's own agent session (the `claude` its image starts) has no model access. Standalone Claude work belongs in a separate sandbox that is not part of the engagement. Lifting the policy to work in the Claude sandbox directly suspends OD-1 for as long as it is lifted.
-- Claude Code features that open another session (`--bg`, `--cloud`, Remote Control, teleport) are refused like any other unauthorized creation; Remote Control is also turned off by Claude Code itself when the base URL is not Anthropic's (documented).
-- Under G and C, the gateway processes every prompt and response of both agents in memory and keeps only digests and metadata; Codex's model traffic for thread C passes through it, its credential relayed or injected, never logged.
-- Under G, a return's history and the executor's records are protected by detection (C4′, the journal), not by placement.
-- Your university plan's terms and your organization's policy on a custom base URL are not covered by the documentation read (§2.3); S-0a shows what your installation does, and the terms are yours to confirm.
+- In the worker and Codex sandboxes no process reaches an Anthropic host. A project whose own code calls Anthropic's API cannot do so there.
+- The worker sandbox's own agent session (the `claude` its image starts) has no model access. Standalone Claude work belongs in a separate sandbox that is not part of the engagement. Lifting the policy suspends OD-1 for as long as it is lifted.
+- Claude Code features that open another session are refused. `--bg`, `--cloud`, teleport and agent teams cannot start from the launch sandbox (Landlock, pinned environment) and have no route anywhere else. Remote Control is off (`disableRemoteControl`).
+- A cloud session you open yourself from the terminal (R3) has no local switch: per the documentation, only your organization's policy disables cloud sessions. R3's input arbiter refuses the gestures it recognizes, and K-CLOUD stays open.
+- WebFetch and WebSearch run from the launch sandbox, with its egress. You choose whether that reaches more than Anthropic's hosts.
+- Hooks, plugins, MCP servers and language servers that a project defines do not run. An MCP server runs only if you enrol it; R3's D24 explains its effect on the slot.
+- No ORBITAL component sees model traffic. Your claude.ai login stays Claude Code's credential, in the launch sandbox (LG-4).
+- The documentation read (§2.3) does not cover your university plan's terms or your organization's policy. S-LG4 shows what your installation does.
 
 ---
 
@@ -527,14 +669,16 @@ The journal keeps, per request: dispatch, class, agent and prompt ids, digests o
 | Engagement | UUIDv4 | Host, on your signed `engagement_create` | Your ongoing work; one open at a time |
 | Coordinator credential | 32 random bytes | Host | Authenticates the engagement's Codex side |
 | Codex thread | Canonical UUID (v7) | Codex | Bound at creation; proven per request by attestation |
-| Attestation | `(thread, call id)` | Gateway | One model-emitted mutating command; single use |
+| Attestation | `(thread, item id)`, with the app-server connection incarnation | Relay | One mutating command thread C's model emitted; single use |
 | Claude session | UUID | Host (fresh) or Claude Code (adopted) | A conversation, resumable by id |
 | Task | UUIDv4 | Codex client, before any I/O | One submission: result, retries, deadline |
-| Dispatch | UUIDv4 | Host, recorded with its task before the enforcement point is asked to open it | One task's permission at the enforcement point; every lost answer about it is reconciled by this id (§8.6) |
-| Turn | `promptId` (transcript, `x-claude-code-prompt-id`) | Claude Code | One prompt-to-result unit; evidence |
-| Process | pid + start time + boot id | Executor | One `claude` launch |
+| Dispatch | UUIDv4 | Host, recorded with its task before the launcher is asked to open it | One task's permission at the launcher, consumed by one process; every lost answer about it is reconciled by this id (§8.6) |
+| Turn | `prompt_id` (hooks, transcript) | Claude Code | One prompt-to-result unit; evidence |
+| Transition | UUIDv4 | Host, with the request | One approved creation, switch, return or adoption; every event and query about it carries this id (§8.4) |
+| Admission record | dispatch + the provider's message id | Launcher | The provider's response start to the authorized first prompt (D26) |
+| Process incarnation | launcher instance + pid + start time + boot id | Launcher | One Claude Code process; a dispatch has at most one |
 | Decision | UUIDv4 | `orbital-control` | One-use |
-| Command | UUIDv4 + sequence + executor epoch | Host | One instruction to the executor |
+| Command | UUIDv4 + sequence + the receiver's epoch | Host | One instruction to the launcher, the executor or the relay |
 | Authorization epoch | 128 random bits | Host, at every start of the host service (in R4 also at every recovery event) | Binds signed documents (§6.4) and, in R4, remote commands; a new epoch supersedes those not yet applied (§6.6) |
 
 ### 6.2 Engagement, sessions and selection
@@ -547,26 +691,32 @@ The journal keeps, per request: dispatch, class, agent and prompt ids, digests o
 | `idle` | Selected; no task, no leftover | Yes | Yes |
 | `working` | A task runs | No (`server_busy`) | Deferred (D6) |
 | `draining` | Processes of the last task's tree still run after its root ended | No (`server_busy`, reason `draining`), the same session included | Deferred |
-| `activating` | The first turn of a new or returning session runs; not yet confirmed | No | — |
-| `transition_pending` | An approved transition waits | No | When quiescent and still valid |
+| `activating` | Events 2 and 3 of a transition (§8.4): the slot reserved for it, the target starting, its first prompt released. A stays selected and inactive until admission commits | No | — |
+| `transition_pending` | An approved transition waits; event 1 done | No | When quiescent and still valid |
 | `held` | A hold is open (§8.6) | No (`selection_held`) | No |
 
 ### 6.3 Requests
 
-`SessionRequest`: `request_id`, `engagement_id`, `thread_hint`, `attestation_id`, `kind` (`create_and_select` / `switch`), `purpose`, `target_session_id` (switch), and for both kinds the next input: `brief` (bytes), `brief_sha256`, `first_task_id`, `execution_timeout_seconds` (the duration Codex asks for, which your decision turns into an absolute cutoff, §6.4); `expected_session_id`, `expected_selection_revision` (as the attested command names them), `state`, `created_at`, `request_expires_at`, `new_session_id` (for a create, allocated when the request is created, so your document names it), `applied_revision`, `superseded_decision_ids`.
+`SessionRequest`: `request_id`, `engagement_id`, `thread_hint`, `attestation_id`, `kind` (`create_and_select` / `switch`), `purpose`, `target_session_id` (switch), and for both kinds the next input: `brief` (bytes), `brief_sha256`, `first_task_id`, `execution_timeout_seconds` (the duration Codex asks for, which your decision turns into an absolute cutoff, §6.4); `expected_session_id`, `expected_selection_revision` (as the attested command names them), `state`, `created_at`, `request_expires_at`, `new_session_id` (for a create, allocated when the request is created, so your document names it), `transition_id` (allocated with the request, §8.4), `applied_revision`, `superseded_decision_ids`.
 
 ### 6.4 The decision document: what you see is what you sign
 
-`orbital-control` fetches the canonical document from the host, parses those exact bytes, displays every field from them (the full brief, with its size and digest; the exact cutoff in your time zone and in UTC, with the time left if the task started now; the authorized context), and signs the same bytes:
+`orbital-control` fetches the canonical document from the host, parses those exact bytes, displays every field from them, and signs the same bytes. The display includes:
+- the Codex thread and the source selection;
+- the full brief, with its size and digest;
+- the exact cutoff in your time zone and in UTC, with the time left if the task started now;
+- every element of the effective context.
 
 ```json
-{"type": "orbital-decision", "version": 1, "decision_id": "71aa…", "request_id": "c0de…",
+{"type": "orbital-decision", "version": 1, "decision_id": "71aa…", "request_id": "c0de…", "transition_id": "e7c2…",
  "operation": "create_and_select", "verdict": "approve", "engagement_id": "8f1e…",
  "authorization_epoch": "5d0c…",
- "source": {"claude_session_id": "3b9d…", "selection_revision": 2},
+ "source": {"codex_thread_id": "019a…", "claude_session_id": "3b9d…", "selection_revision": 2},
  "target": {"fresh": true, "session_id": "6c1d…"}, "purpose": "Independent task: rewrite the parser tests",
  "brief": "…the full brief text…", "brief_sha256": "5e2c…", "brief_bytes": 3120,
- "context": {"instructions": [], "skills": [], "history_sha256": null},
+ "context": {"version": 1, "claude_code": "2.1.336", "instructions": [], "skills": [],
+             "tools": {"builtin_sha256": "a41f…", "mcp_servers": []}, "agents": [], "output_style": "default",
+             "hooks": {"managed": "orbital-hooks/1", "added_context": []}, "history": null},
  "first_task": {"task_id": "9a41…", "execution_cutoff_at": "2026-12-01T10:30:00Z"},
  "approval_expires_at": "2026-12-01T10:30:00Z",
  "decided_by": "alice@macbook", "decided_at": "2026-12-01T10:00:05Z"}
@@ -574,10 +724,30 @@ The journal keeps, per request: dispatch, class, agent and prompt ids, digests o
 
 - Operations: `engagement_create`, `engagement_close`, `create_and_select`, `switch`, `select_existing`, `create`, `cancel_deferred`, `recover_resolve`, `extend_deadline`. A switch and `select_existing` carry the target, the next input, its context and its cutoff exactly like a create. `extend_deadline` carries the task id, its dispatch id, the deadline you saw and the new deadline (§6.6).
 - **The cutoff (OD-12).** `first_task.execution_cutoff_at` is the absolute time before which the approved first task must start and at which it ends. It is signed together with the task id, the brief, the target and the source session and revision, so changing any of them needs a new signature. `approval_expires_at`, the last moment the decision may begin to be applied, is never later than the cutoff. Codex's `request_expires_at` belongs to the request, not to your decision, and is not in the document. The host fills the cutoff when it generates the document: by default the duration Codex asked for, counted from that moment and rounded up to the next minute; for a request a restart superseded, the superseded decision's cutoff, both shown; for a change you initiate, the cutoff you give or 30 minutes; `--cutoff` or `--cutoff-in` sets it yourself (§7.5). `approval_expires_at` defaults to 30 minutes after the document is generated, never later than the cutoff. R3's app and R4's Macs render and sign the same field with the same meaning.
-- **Context (D20).** `context.instructions` lists each piece of instruction content you authorize for the new session, whatever its source (managed, user, project, or Claude Code's memory), as `{"source", "path", "sha256", "text"}`: the text itself is in the document, so you sign what you read. `context.skills` lists skills by install id and manifest digest, as registered with the host (R2). `context.history_sha256`, for a switch to or an adoption of a session the gateway never relayed, is the digest of its transcript. Empty lists mean the brief alone, plus Claude Code's own system prompt and environment sections. `show` lists every instruction source the new session would load, as the executor reports them, and **renders each in full**, like the brief, with its size and digest; you include those you want with `--allow-instructions` (by path, or `all`). Content the session would load that you did not include refuses the activation (C3′ under G) instead of reaching it. The executor that reports these sources is agent-writable; what binds is the text you signed, which the gateway compares with the session's first request.
+- **Context (D20).** `context` (version 1) lists everything the new or returning session loads beyond the brief and Claude Code's own system prompt for the pinned version (`claude_code`):
+
+| Field | Content |
+|---|---|
+| `instructions` | Each piece as `{"source", "path", "sha256", "text"}`, with its text in the document, so you sign what you read |
+| `skills` | Each skill's install id, revision, and every file it ships or references, as `{"path", "sha256", "bytes"}` (R2) |
+| `tools` | The digest of the built-in tool set Claude Code reports for that version, and each MCP server you enrolled |
+| `agents` | Subagent definitions beyond the built-in ones |
+| `output_style` | The output style |
+| `hooks` | ORBITAL's managed hook set, by version, and the context hooks may add: none, since ORBITAL's hooks add nothing, and hooks you enrol (R3 D8) are limited to events whose output cannot add a session's starting context |
+| `history` | For a switch, return or adoption: `{"kind": "preserved" \| "pinned_at_enrollment", "sha256", "through"}` |
+
+- **Preserved** history is the launcher's own digest chain, recorded after every turn ORBITAL ran in that session.
+- **Pinned at enrollment** is the digest of a transcript ORBITAL did not produce (`select_existing`, an adoption, a session from before R1a), copied into the launch sandbox and pinned when you enrolled it. What it contains before enrollment is only as trustworthy as its source, and the document says so.
+- `show` renders every element in full, like the brief. You include instruction sources with `--allow-instructions` (by path, or `all`).
+- **How the trusted side compares them.**
+  1. Before releasing the first prompt, the launcher derives the effective set from what it controls: managed settings, its user configuration, the plugin directory, the enrolled MCP servers, and the files `claudeMdExcludes` would leave.
+  2. In print mode it reads the session's `init`: tools, MCP servers, agents, skills, plugins, commands, output style. A terminal (R3) emits no `init`. There the comparison rests on the launcher's derivation alone, so LG-7 must pass by exclusion: no workspace instruction, agent, skill, command or output-style source can load. F-L checks it, and until then a terminal's context check is **open**.
+  3. It compares both with the signed `context`. For a return it also compares the transcript with `history`.
+
+  Any difference refuses the activation (`context_changed`, `history_mismatch`) before the prompt reaches the model. A changed brief, context, source revision or target needs a fresh decision; nothing an agent sandbox reports can widen what you signed.
 - **Epoch.** `authorization_epoch` is the host's epoch when it issued the document (§6.1). A document from another epoch is refused (`epoch_superseded`), so a document prepared before a restart is signed again from a fresh one.
-- **Must understand.** The authority accepts only document versions it implements (R1a: version 1) and refuses any document containing a field it does not implement (`decision_unsupported`). Every field is security-relevant unless the version's definition says otherwise. R4's host challenge arrives as version 2; an R1a authority refuses version 2.
-- The host keeps the signed bytes unchanged and verifies `brief_sha256` against `brief`.
+- **Must understand.** The authority accepts only document versions it implements (R1a: version 1). Before any action it refuses (`decision_unsupported`) a document containing a field it does not implement, or a must-understand field (`context`, `history`) whose own `version` it does not implement. Every field is security-relevant unless the version's definition says otherwise. R4's host challenge arrives as version 2; an R1a authority refuses version 2. The launcher applies the same check to the signed bytes it receives.
+- The host keeps the signed bytes unchanged, verifies `brief_sha256` against `brief`, and for a creation, switch, return or adoption gives the launcher the same bytes, which it verifies against its read-only copy of your trusted signers.
 
 ### 6.5 Tasks and outcomes
 
@@ -586,10 +756,10 @@ The journal keeps, per request: dispatch, class, agent and prompt ids, digests o
 | `outcome_class` | Evidence (headless; R3 §6.4 gives the interactive evidence) | Status / code |
 |---|---|---|
 | `succeeded` | R1's success rule on the final `result`, whose `session_id` is the target | `succeeded` |
-| `confirmed_failure` | The process was reaped and Claude Code reported failure, could not start, or reported another session; or the access record shows the dispatch closed with nothing having reached the provider | `failed` / R1 codes, `session_unavailable`, `session_mismatch`, `not_started` |
+| `confirmed_failure` | The process was reaped and Claude Code reported failure, could not start, or reported another session; or the launcher record shows the process ended before its gate released the prompt | `failed` / R1 codes, `session_unavailable`, `session_mismatch`, `not_started` |
 | `timed_out` | Deadline reached, tree terminated, exit confirmed | `timed_out` / `execution_timeout` |
 | `confirmed_exit` | The process is confirmed gone but its result was not captured | `failed` / `execution_interrupted` |
-| `unknown` | Neither the process's state nor its result, nor the access record, establishes the outcome | `communication_error` / `outcome_unknown`, with a hold; v1 shows a verified `500 server_error` |
+| `unknown` | Neither the process's state nor its result, nor the launcher record, establishes the outcome | `communication_error` / `outcome_unknown`, with a hold; v1 shows a verified `500 server_error` |
 
 **Settlement is not termination.** A task settles from its result, or from the evidence above, as soon as that is known. Its slot is released only when its termination is verified (§8.2): every process of its tree has ended, or bounded termination has confirmed their exit.
 
@@ -601,27 +771,41 @@ The journal keeps, per request: dispatch, class, agent and prompt ids, digests o
 | `approval_expires_at` | Your signed document (D13) | The decision must begin to be applied (its dispatch opened) by then; never after the cutoff; afterwards it is `expired` and changes nothing |
 | `execution_cutoff_at` | Your signed document, for the first task of a create, switch, return or adoption (OD-12) | The approved first task starts only before it and runs at most until it |
 | `execution_timeout_seconds` | An ordinary task's submission; in a proposal, the duration Codex asks for | An ordinary task's duration, counted from its dispatch's opening; in a proposal, only the default for the cutoff |
-| **`deadline_at`** | Host, once, when it opens the task's dispatch: the signed cutoff for an approved first task; otherwise the opening time plus `execution_timeout_seconds` | **The canonical execution deadline.** Recorded on the task, sent to the executor (as an absolute time and as remaining seconds, enforced on its monotonic clock and continuing through any partition) and to the enforcement point as its ceiling (C5 under G). Changed only by an extension you sign. |
+| **`deadline_at`** | Host, once, when it opens the task's dispatch: the signed cutoff for an approved first task; otherwise the opening time plus `execution_timeout_seconds` | **The canonical execution deadline.** Recorded on the task and sent to the launcher, the protected enforcement point, as an absolute time and as remaining seconds. The launcher enforces it through any partition, at the earlier of the absolute time by its clock and its receipt time plus the remaining seconds on its monotonic clock, so transit delay never moves it later. It passes the deadline to the exec service for the task's commands. Changed only by an extension the launcher records before it passes. |
 
-**An approved first task (OD-12).** When the old root and everything it left are quiescent (§6.7), the host rechecks, in order: the decision's epoch is current and it is neither superseded nor cancelled; the time is before `approval_expires_at`; the time is before `execution_cutoff_at`; the source revision is still current; the target is as signed (the reserved fresh id, or the named session, which still exists); `first_task.task_id` is unused; the brief bytes and `brief_sha256` equal the document's; the authorized context is as signed; the event store can hold the task's control reserve (R2 §6.6); in R4, no revocation of the signing device precedes this point in the host's order (R4 §7.7). Only then does it record `deadline_at`, equal to the signed cutoff, with the dispatch id, open the dispatch and send the command. The first input reaches the provider only through the enforcement point, only for the target session and only as the approved bytes with the authorized context (under G: C2, C3, C3′). It reaches the provider before the selection commits, because the selection commits only once `init` reports the target and the access record shows that first request admitted (§8.4); a wrong session can never receive it.
+**An approved first task (OD-12).** When the old root and everything it left are quiescent (§6.7), the host rechecks, in order: the decision's epoch is current and it is neither superseded nor cancelled; the time is before `approval_expires_at`; the time is before `execution_cutoff_at`; the source revision is still current; the target is as signed (the reserved fresh id, or the named session, which still exists); `first_task.task_id` is unused; the brief bytes and `brief_sha256` equal the document's; the authorized context is as signed; the event store can hold the task's control reserve (R2 §6.6); in R4, no revocation of the signing device precedes this point in the host's order (R4 §7.7). Only then does it record `deadline_at`, equal to the signed cutoff, with the dispatch id, reserve the slot for the transition (event 2, §8.4) and open the dispatch. The first input reaches the provider only through the launcher's `UserPromptSubmit` gate, after the context comparison: only for the target session, and only as the approved bytes. It reaches the provider before the selection commits, because the selection commits only on the launcher's admission record (§8.4); a wrong session can never receive it.
 
 | Your acceptance case: approved at 10:00 with a 10:30 cutoff while A works | Result |
 |---|---|
 | A and everything it left become quiescent at 10:20 | The dispatch opens at 10:20 with `deadline_at` 10:30: ten minutes. The approval expiry, at most 10:30, has not passed |
 | They become quiescent at 10:30 or later | The task never starts. The decision closes `cutoff_passed`: no dispatch, no session created or selected, A stays selected, and Codex's request shows why |
-| A dispatch, a retry of the launch command, a reconnection between host and executor; in R3 a takeover or handback; in R4 a monitor reconnecting | None of them computes `deadline_at` again: it stays the signed 10:30 |
-| You sign an extension to 10:45 at 10:25 | 10:45, if the executor applies it before 10:30 (below) |
+| A dispatch, a retry of the launch command, a reconnection between host and launcher; in R3 a takeover or handback; in R4 a monitor reconnecting | None of them computes `deadline_at` again: it stays the signed 10:30 |
+| You sign an extension to 10:45 at 10:25 | 10:45, if the launcher records it before 10:30 (below) |
 
 A task that starts in the final seconds is still cut off at the cutoff; whether its activation then counts as failed or uncertain follows §8.4.
 
-**An extension, with one authoritative outcome.** You sign `extend_deadline` naming the task, the deadline you saw and the new one (in R1a with `orbital-control deadline extend`, from R3 in the app). The host refuses it if the task is not running, if the deadline you saw is not the current one, or if it has already passed by the host's clock (`deadline_passed`). Otherwise it records it, raises the enforcement point's ceiling for the task's dispatch to the new deadline, and sends `set_deadline`, identified by the decision id, to the executor.
-- The executor applies the extension only if it processes it before the current deadline by its own clock, recording `applied` before it acts. Once its deadline action has begun, it records `refused: deadline_reached` instead, and the task ends at the old deadline. The executor serializes the two, so exactly one of these records exists, and that record is the outcome.
-- If the acknowledgement is lost, the host asks for the command by the decision id. Until it gets an answer, the task shows "extension recorded, application unknown: the deadline is 10:30, or 10:45 if the executor applied it before 10:30". The ceiling stays raised, so a task the executor did extend is not cut off, and the executor's own deadline keeps running through any partition. A resend carries the same decision id and has no second effect. The outcome becomes `refused` only on positive evidence: the executor's `refused` record; the task's settlement as timed out at the old deadline; or, for an extension the host never sent because its link to the executor was down (R4 §7.5), the old deadline passing by the host's clock, which the host records itself. Without such evidence the outcome stays unknown, the ceiling stays raised, and a second extension for the task is refused until the first is known (`extension_pending`). The host lowers the ceiling only after a `refused` outcome.
-- The ceiling bounds model work from outside the agent's reach; the executor's record decides which deadline applied.
+**An extension, with one authoritative outcome.** You sign `extend_deadline` naming the task, the deadline you saw and the new one (in R1a with `orbital-control deadline extend`, from R3 in the app). The host refuses it if:
+- the task is not running;
+- the deadline you saw is not the current one;
+- it has already passed by the host's clock (`deadline_passed`).
 
-**During `activating` and `activation_uncertain`:** new tasks, other transitions, v1 routing, worker replies (R2) and terminal input and approvals (R3) are refused. Reads remain available. The activating process ends at its deadline (C5 and the executor's timeout), or from R3 on by a process-level Stop (R3 §6.7); an uncertain result opens a hold that you resolve.
+Otherwise the host records it and sends `set_deadline`, identified by the decision id, to the launcher, the protected enforcement point.
+- **Exactly one record decides.** The launcher applies the extension only if it records it durably before the current deadline by its own clock: `applied`, recorded before anything acts on it. It then raises its own deadline and passes it to the exec service over the control path (§7.4). Once its deadline action has begun (the freeze below), it records `refused: deadline_reached` instead, and the task ends at the old deadline. The launcher serializes the two, so exactly one of these records exists per decision id, and that record is the outcome.
+- **A lost acknowledgement.** The host asks the launcher by decision id. Until it gets an answer, the task shows "extension recorded, application unknown: the deadline is 10:30, or 10:45 if the launcher recorded it before 10:30". Nothing the host does raises the deadline: the launcher's own record decides, so a delayed acknowledgement grants no time. A resend carries the same decision id and has no second effect.
+- **An extension the host could not send** before the old deadline passed by its clock (the link down, R4 §7.5) is recorded `refused` by the host itself.
+- **One at a time.** A second extension for the task is refused while one is unknown (`extension_pending`).
+- The launcher's record decides which deadline applied; nothing in an agent sandbox can change it.
 
-**A host restart begins a new authorization epoch.** A decision received but not yet applied, such as a switch waiting for quiescence, is superseded: its request returns to `pending` with a new request expiry, and you sign a new document if you still want it; that document's cutoff defaults to the superseded one's, so a restart never moves it. An extension already sent to the executor is not superseded: its outcome comes from the executor's record. One recorded but never sent is superseded: the host records it `refused` and lowers the ceiling. After a detected restore of the host store (§8.6, `integrity_failure`; R4 §8.4), a superseded decision does not return to `pending`: the restored store cannot show whether it was applied, so its outcome is unknown, its first-task id and reserved session id are retired for good, and Codex proposes again. A task that was admitted but whose dispatch was never opened (established by its id, §8.6) fails `not_started` with reason `host_restarted`; resubmitting it is a new action. Dispatched work is reconciled by evidence (§8.6) and never replayed. This keeps an approval from applying twice after a restored backup (R4 §8.4).
+**At the deadline.** When `deadline_at` passes by its clock, the launcher acts at once, through a partition from the host all the same:
+1. It freezes the process's cgroup; the kernel confirms `frozen 1`. No further model request leaves, and no file tool writes.
+2. It tells the exec service to freeze, then end, the task's worker-side processes.
+3. It kills the frozen process (its cgroup), in print mode and in a terminal alike: thawing it would let a write it froze in the middle of finish, or let a request carrying a refused tool's result leave. A terminal's process is restarted only by you (R3 D11). The exec service ends the task's tools (SIGTERM, 5 s, SIGKILL).
+
+Cleanup may continue while the slot stays held. Termination is verified as §8.2 states; an exit the launcher cannot confirm opens `leftover_running`, with the slot kept. Worker-side freezing is the executor's word unless S-LW (D25) gives the cgroup to another user.
+
+**During `activating` and `activation_uncertain`:** new tasks, other transitions, v1 routing, worker replies (R2) and terminal input and approvals (R3) are refused. Reads remain available. The activating process ends at its deadline (the launcher's freeze), by Abort activation (§8.4), or, from R3 on, by a process-level Stop when the transition is uncertain (R3 §6.7). An uncertain result opens a hold that you resolve.
+
+**A host restart begins a new authorization epoch.** A decision received but not yet applied, such as a switch waiting for quiescence, is superseded: its request returns to `pending` with a new request expiry, and you sign a new document if you still want it; that document's cutoff defaults to the superseded one's, so a restart never moves it. An extension already sent to the launcher is not superseded: its outcome comes from the launcher's record. One recorded but never sent is superseded: the host records it `refused`. After a detected restore of the host store (§8.6, `integrity_failure`; R4 §8.4), a superseded decision does not return to `pending`: the restored store cannot show whether it was applied, so its outcome is unknown, its first-task id and reserved session id are retired for good, and Codex proposes again. A task that was admitted but whose dispatch was never opened (established by its id, §8.6) fails `not_started` with reason `host_restarted`; resubmitting it is a new action. Dispatched work is reconciled by evidence (§8.6) and never replayed. This keeps an approval from applying twice after a restored backup (R4 §8.4).
 
 ### 6.7 Evidence: what is independent of the agents
 
@@ -629,12 +813,15 @@ Silence establishes none of these facts.
 
 | Fact | Independent evidence | Agent-writable evidence (supplement only) | Without independent evidence |
 |---|---|---|---|
-| **Selection**: which session is selected, at which revision, by which decision | The host store's selection, transitions and signed decisions, in every candidate | Transcripts; the executor's state | Always available |
-| **Launch**: the authorized process started on the target session with the approved input and context | The access record. G: the gateway's first forwarded request under the dispatch, with the target session, the approved input and the authorized context (C2, C3, C3′). L: the launcher's record of the process it started in the launch sandbox, and Claude Code's own `init` written there | The executor's `init` and process facts (G) | Nothing commits: `activation_uncertain` (§8.4) |
-| **Model quiescence**: no further model work can happen under the dispatch | The access record: the dispatch closed and no request in flight (G); the process exited, or idle with no prompt pending (L) | The transcript | The slot stays taken; hold |
-| **Process quiescence**: no process the task started still runs, so nothing still changes files | None while tool processes run in an agent-writable sandbox, in any candidate (**open**, §5.8); only stopping that sandbox, which only you can do, would be independent | Positive executor evidence: every process of the task's tree reaped under its subreaper. The host requires it | Bounded termination (§8.2); if exit is not confirmed, hold `leftover_running`, and the slot stays taken |
+| **Selection**: which session is selected, at which revision, by which decision | The host store's selection, transitions and signed decisions | — | Always available |
+| **Launch**: the authorized process started on the target session with the approved input and context | The launcher record: the process incarnation it started; `init` and its `SessionStart` gate for the target; the context comparison; the `UserPromptSubmit` gate releasing the approved digest | — | Nothing commits: `activation_uncertain` (§8.4) |
+| **Admission** of the first prompt | The launcher record of the provider's response start (D26) | — | Nothing commits: `activation_uncertain` |
+| **Model quiescence**: no further model work can happen under the dispatch | The launcher record: the process exited, or is frozen, or is idle after `Stop` with no prompt pending and no subagent running | The transcript as the CLI wrote it | The slot stays taken; hold |
+| **Process quiescence** in the launch sandbox | The cgroup empty (kernel) | — | — |
+| **Process quiescence** in the worker sandbox: no process the task started still runs, so nothing still changes files | Under S-LW: the dispatch's cgroup empty, owned by another user (kernel). Otherwise none (**open**, §5.7) | The exec service's subreaper evidence: every process of the task's tree reaped. The host requires it | Bounded termination (§8.2); if exit is not confirmed, hold `leftover_running`, and the slot stays taken |
+| **Thread** of a delegation | The relay's attestation; independent of other threads, and of root in the Codex sandbox only under S-0b | The thread hint | Refused (`attestation_missing`) |
 
-In R3's interactive mode the same commit rule applies under the option R3 recommends for its decision D22: the pane shows the target's terminal, labelled as activating, until its first request is admitted (R3 §6.5). D22's alternative, yours to choose, would commit at the target's start-up and restore the previous selection if the first request were refused.
+In R3's interactive mode the same commit rule applies, as your OD-14 (D22-B) decided. The pane shows the target's terminal labelled activating, A stays selected, and Abort activation acts on B alone (R3 §6.5).
 
 ---
 
@@ -646,14 +833,16 @@ Every interface below is new in R1a; producer and consumer are built in the same
 |---|---|---|---|
 | Agent gateway `/v1`, `/v2` (coordinator credential) | `host/agent_request_handler.py`, `host/session_authority.py` | `client/session_client.py`, `cli/*_command.py`; R1 clients | 1, 2, 3, 7, 8 |
 | Operator socket `/v2/operator` | `control/decision_signer.py`, `control/*_command.py` | `host/operator_request_handler.py`, `host/decision_verifier.py` | 1, 3, 4, 6, 7 |
-| Executor link `/x1` | `host/executor_link.py` | `server/request_handler.py`, `server/task_supervisor.py` | 2, 4, 5, 6 |
-| Enforcement control (enforcement key; conditional, §5.7) | `host/gateway_link.py` (G) | `gateway/control_server.py` (G) | 1, 2, 4, 6 |
-| Model traffic (both sandboxes; conditional, §5.7) | Claude Code, Codex | `gateway/provider_listener.py`, `claude_admission.py`, `codex_observer.py` (G) | 1, 2, 5 |
+| Launcher link `/l1` (launcher key) | `host/launcher_link.py` | `launcher/control_server.py` | 1, 2, 4, 5, 6 |
+| Executor link `/x1` (executor key) | `host/executor_link.py` | `server/request_handler.py`, `server/exec_service.py` | 2, 4, 5, 6 |
+| Exec link (per-dispatch exec token) | `launcher/exec_client.py`, `launcher/shell_shim.py`, `launcher/git_shim.py` | `server/exec_service.py` | 2, 5 |
+| Relay link `/r1` (relay key) | `codex/relay_request_handler.py` | `host/codex_link.py` | 1, 3 |
+| The launcher's hooks (its local socket) | `launcher/hook_command.py` | `launcher/session_gate.py` | 2, 4, 5 |
 
 ### 7.1 Versioning and discovery
 
 - Authentication protocol `1` everywhere; each interface has its own key.
-- `/v1/` is R1's task API; `/v2/` the continuity-aware agent API; `/x1/` the executor command interface; `/g1/` the enforcement point's control interface (the gateway's under G); `/v2/operator/` only on the Unix socket.
+- `/v1/` is R1's task API; `/v2/` the continuity-aware agent API; `/x1/` the executor's command interface; `/l1/` the launcher's; `/r1/` the relay's; `/v2/operator/` only on the Unix socket.
 - `GET /v2/capabilities` → `{"service": "orbital-bridge", "api": 2, "capabilities": ["tasks.v1", "sessions.v1", "attestation.v1"], …}`. An R1 server answers `/v2/…` with a verified `404 invalid_request`; the client reports `capability_missing` and sends no task.
 
 ### 7.2 Agent gateway at the host service (coordinator credential)
@@ -677,12 +866,37 @@ Every interface below is new in R1a; producer and consumer are built in the same
 | `POST /v2/operator/decision-documents` | The canonical document for a change you initiate (`create`, `select`, an adoption; `request_id: null`), from its operation, brief, cutoff and included instructions |
 | `GET /v2/operator/decision-documents/extension?task=&to=` | The canonical `extend_deadline` document, as bytes |
 | `POST /v2/operator/decisions` | `{"document": "<base64>", "signature": "<armored SSH signature>"}`, for every operation of §6.4 |
-| `GET /v2/operator/holds` · `GET /v2/operator/timeline` · `GET /v2/operator/executor` · `GET /v2/operator/gateway` | Holds; timeline; executor link; the enforcement link, journal summary, refusals (G) |
+| `GET /v2/operator/holds` · `GET /v2/operator/timeline` · `GET /v2/operator/executor` · `GET /v2/operator/launcher` · `GET /v2/operator/relay` | Holds; timeline; executor link; the launcher link, its record's summary, gate refusals and freezes; the relay link and its attestations |
+| `GET /v2/operator/transitions/<id>` · `POST /v2/operator/transitions/<id>/abort` | A transition's events; abort before admission (D27) |
 | `POST /v2/operator/coordinator-credential/rotate` (signed) | A new coordinator credential |
 
-### 7.4 Executor command interface (`/x1/`, executor key)
+### 7.4 Launcher (`/l1/`, launcher key) and executor (`/x1/`, executor key)
 
-As revision 2: `GET /x1/hello`; `POST /x1/lease`; `POST /x1/commands` (`dispatch_task`, `create_session`, `resume_session`, `apply_selection`, `terminate`, `cancel_task`, `set_deadline`; idempotent by `command_id`), `GET /x1/commands/<id>`, `GET /x1/state`, and `GET /x1/context?session=&cwd=`: the instruction sources a new or resumed session would load, with their text and digests, and a session's transcript digest (evidence for §6.4; Phase 4). `dispatch_task`, `create_session` and `resume_session` carry the dispatch id, `deadline_at` and, under G, the gateway URL. **Conditional (§5.7):** under G the executor sets `ANTHROPIC_BASE_URL=http://host.docker.internal:8790/claude/<dispatch id>` for that launch only, and nothing that changes Claude Code's credential, so your claude.ai login stays active (D21); under L and C the launcher starts the process instead (§5.9). `set_deadline` carries the extension's decision id, the deadline it replaces and the new one; the executor applies it only before the deadline it replaces (§6.6). The key authenticates the host service to the executor; it does not protect against Claude, which runs as the same user.
+**Launcher.**
+- `GET /l1/hello`: instance id, epoch, and versions (launcher, Claude Code, the managed settings' digest, Landlock's ABI).
+- `POST /l1/lease`.
+- `POST /l1/commands`, idempotent by command id:
+  - `open_dispatch`: task, session, prompt digest, `deadline_at`; for an activation, also the transition id and the signed decision bytes;
+  - `start`: in print mode with the prompt bytes; R3 adds the terminal;
+  - `freeze`, `terminate`;
+  - `set_deadline`: the extension's decision id, the deadline it replaces and the new one;
+  - `abort_transition`: transition id and process incarnation;
+  - `close_dispatch`.
+- `GET /l1/commands/<id>`; `GET /l1/dispatches/<id>`; `GET /l1/transitions/<id>`; `GET /l1/extensions/<decision id>`, the one outcome.
+- `GET /l1/state`: process facts, gate events and admission records, as a stream.
+- `GET /l1/context?session=`: the effective context the launcher derives, for §6.4's document, and a session's history head (Phase 4).
+
+**Executor.**
+- `GET /x1/hello`; `POST /x1/lease`.
+- `POST /x1/commands`: `open_tools` (dispatch id, the exec token's digest, `deadline_at`), `freeze_tools`, `terminate_tools`, `close_tools`; R2 adds `deliver_reply`.
+- `GET /x1/commands/<id>`.
+- `GET /x1/state`: each dispatch's tool tree (started, running, ended, reaped); under S-LW, its cgroup's states.
+
+- **Exec tokens.** The exec service accepts a command only with an exec token the host opened, which the launcher gives the process's exec client. In print mode a token belongs to one dispatch and ends with it. For a terminal's process (R3) the host issues one **per process**. The exec service attributes each command to the current turn (task dispatch or operator dispatch), which the launcher announces; between turns, commands are attributed to the session itself, which only enrolled servers and hooks may use (R3 D24).
+- **The control path.** The launcher reaches the exec service directly with its exec control token: `freeze_tools`, `terminate_tools`, `deadline_raised` (an extension it recorded), turn boundaries, and `root_ended` or `turn_ended` when a root exits or a turn's model side ends (R2's report admission closes on these). This path does not pass through the host, so it works during a host partition.
+- **If the control path fails.** The exec service keeps the deadline it received with `open_tools`. An extension the launcher recorded but could not deliver before the old deadline then ends the worker side at the old deadline; the launcher ends the process at that moment too, and the task settles `timed_out` with reason `extension_not_propagated` (IT-15).
+
+The keys authenticate the host to each component. Neither protects against Claude in the worker sandbox, which runs as the executor's user unless S-LW.
 
 ### 7.5 Command line and the attested form
 
@@ -694,7 +908,7 @@ As revision 2: `GET /x1/hello`; `POST /x1/lease`; `POST /x1/commands` (`dispatch
 | `task TASK_ID [--max-wait S]` · `selection [--transitions] [--sessions]` | Reads |
 | `propose create --purpose P [--request-id ID] [--session S --revision N] [--execution-timeout S] [--wait] - --heredoc` · `propose switch SESSION_ID --purpose P [--request-id ID] [--session S --revision N] [--execution-timeout S] [--wait] - --heredoc` · `propose status ID [--wait]` · `propose withdraw ID` · `propose --print-delimiter` | Requests; the request id printed first. `propose --print-delimiter` prints a fresh delimiter, a request id and the current selection; on a thread-bound engagement `--request-id`, `--session` and `--revision` are required, so the attested command names its request and the selection it starts from. `--execution-timeout` is the duration asked for; your decision sets the cutoff. `propose status` shows the signed cutoff once you approve, and `cutoff_passed` if it passes first |
 
-**Attested form.** On a thread-bound engagement, a mutating command is admitted only if thread C's model emitted it as one shell call of the form `orbital-bridge <command> <options> - --heredoc <<'<delimiter>'`, the input lines, then the delimiter line (or, for `withdraw`, the command line alone). The gateway parses only this form: the first line with POSIX shell quoting, the body up to the delimiter line. The content digest is SHA-256 over canonical JSON of the operation, its positional arguments (a task, session or request id), every option except those that change only how the CLI waits, reads or resends (`--max-wait`, `--wait`, `--heredoc`, `--resend`), and the body bytes after the `--heredoc` rule, so options added by later releases, and `--session` and `--revision`, are covered without a change here. The CLI sends the same fields, and the host computes and compares the same digest. **Conditional (§5.7):** under G the gateway parses and records the form; under L the relay does. A delimiter generated by `--print-delimiter` after the brief was written cannot occur inside the brief.
+**Attested form.** On a thread-bound engagement, a mutating command is admitted only if thread C's model emitted it as one shell call of the form `orbital-bridge <command> <options> - --heredoc <<'<delimiter>'`, the input lines, then the delimiter line (or, for `withdraw`, the command line alone). The relay parses only this form: the first line with POSIX shell quoting, the body up to the delimiter line. The content digest is SHA-256 over canonical JSON of the operation, its positional arguments (a task, session or request id), every option except those that change only how the CLI waits, reads or resends (`--max-wait`, `--wait`, `--heredoc`, `--resend`), and the body bytes after the `--heredoc` rule, so options added by later releases, and `--session` and `--revision`, are covered without a change here. The CLI sends the same fields, and the host computes and compares the same digest. The relay parses and records the form from thread C's `commandExecution` items. A delimiter generated by `--print-delimiter` after the brief was written cannot occur inside the brief.
 
 `orbital-control` (on your host, from a release copy):
 
@@ -706,11 +920,12 @@ As revision 2: `GET /x1/hello`; `POST /x1/lease`; `POST /x1/commands` (`dispatch
 | `deadline extend TASK_ID --to TIME` | Render and sign an `extend_deadline` document; show the outcome (applied, refused, or application unknown) as §6.6 defines it |
 | `select SESSION_ID --brief-file F` · `create --purpose P --brief-file F` · `cancel REQUEST_ID` | Changes you initiate; `select` and `create` take `--cutoff`, `--cutoff-in` and `--allow-instructions` like `approve` (default cutoff 30 minutes) |
 | `history` · `timeline` · `recover list` · `recover resolve HOLD_ID --as RESOLUTION` | Records and holds; `--as adopt` takes a brief file, a cutoff and `--allow-instructions` like `create` |
-| `gateway journal [--dispatch ID] [--thread ID] [--since T]` · `gateway attestations [--thread ID]` | **Conditional (G, C):** the gateway's journal and attestations, read through the host: dispatch, class, thread, agent and prompt ids, digests, decisions, times; never text or credentials (S-0c, G-6) |
+| `transition show X` · `transition abort X` | A transition's events; abort before admission (D27) |
+| `launcher record [--dispatch ID] [--transition ID] [--since T]` · `relay attestations [--thread ID]` | The launcher's record and the relay's attestations, read through the host: ids, digests, gate decisions, freezes, admissions, times; never text or credentials |
 
 ### 7.6 Published records
 
-As revision 2, plus `"enforcement": {"candidate", "reachable", "variant", "open_dispatch", "refusals_since_start"}` and `"authorization_epoch"` in the snapshot.
+As revision 2, plus `"enforcement": {"launcher": {"reachable", "instance", "claude_code", "open_dispatch", "gate_refusals_since_start"}, "relay": {"reachable"}}`, the current `"transition"` (id and the event it reached) and `"authorization_epoch"` in the snapshot.
 
 ### 7.7 v1 at the host service
 
@@ -728,14 +943,16 @@ As revision 2, plus `"enforcement": {"candidate", "reachable", "variant", "open_
 | Variable | Side | Default | Meaning |
 |---|---|---|---|
 | `ORBITAL_HOST_STATE_DIR` · `ORBITAL_HOST_SOCKET_PATH` | host, control | `$XDG_STATE_HOME/orbital/host` · `<state>/operator.sock` | Host store, socket |
-| `ORBITAL_HOST_SANDBOX_MOUNTS` | host, control; gateway in variant H | required (`none` when you mount none of yours) | Directories mounted into either agent sandbox; no ORBITAL authority runs from or keeps state under them |
+| `ORBITAL_HOST_SANDBOX_MOUNTS` | host, control | required (`none` when you mount none of yours) | Directories mounted into either agent sandbox; no ORBITAL authority runs from or keeps state under them |
 | `ORBITAL_HOST_AGENT_ADDRESS` · `ORBITAL_HOST_RETAINED_TASKS` | host | `127.0.0.1:8765` · `100` | Agent gateway; D15 |
 | `ORBITAL_EXECUTOR_URL` · `ORBITAL_EXECUTOR_KEY_FILE` | host | `http://127.0.0.1:8775` · `<state>/executor.key` | Executor link |
-| `ORBITAL_GATEWAY_CONTROL_URL` · `ORBITAL_GATEWAY_KEY_FILE` | host (G, C) | — · `<state>/gateway.key` | Enforcement link to the gateway |
-| `ORBITAL_LAUNCHER_CONTROL_URL` · `ORBITAL_LAUNCHER_KEY_FILE` | host (L, C) | — · `<state>/launcher.key` | Enforcement link to the launcher (§5.9) |
-| `ORBITAL_GATEWAY_MODEL_ADDRESS` · `ORBITAL_GATEWAY_UPSTREAM` · `ORBITAL_GATEWAY_STATE_DIR` | gateway | variant S: its sandbox's `eth0` address, ports 8790 (Claude) and 8791 (Codex), each published to host loopback; variant H: `127.0.0.1:8790` and `:8791` · the providers' URLs · its state | The two listeners (D22); upstream; journal |
+| `ORBITAL_LAUNCHER_CONTROL_URL` · `ORBITAL_LAUNCHER_KEY_FILE` | host | `http://127.0.0.1:8780` · `<state>/launcher.key` | Launcher link |
+| `ORBITAL_RELAY_URL` · `ORBITAL_RELAY_KEY_FILE` | host | `http://127.0.0.1:8768` · `<state>/relay.key` | Relay link |
+| `ORBITAL_LAUNCHER_CLAUDE_BIN` · `ORBITAL_LAUNCHER_RUN_USER` · `ORBITAL_LAUNCHER_PROJECT_ROOT` · `ORBITAL_LAUNCHER_STATE_DIR` · `ORBITAL_LAUNCHER_CGROUP` · `ORBITAL_LAUNCHER_EXEC_URL` | launcher | required (the pinned binary) · `claude-run` · required · `/var/lib/orbital-launcher` · required · `http://host.docker.internal:8776` | The confinement's inputs (§5.7); the launcher refuses to start if a protected path lies under the project root |
+| `ORBITAL_LAUNCHER_BIND` · `ORBITAL_LAUNCHER_PORT` | launcher | `eth0`'s address · `8780` | Launcher listener |
+| `ORBITAL_EXEC_BIND` · `ORBITAL_EXEC_PORT` | executor | `eth0`'s address · `8776` | Exec service |
+| `ORBITAL_ALLOW_OTHER_CREDENTIAL` | launcher | unset | Your override of `credential_not_subscription` (D23) |
 | `ORBITAL_EXECUTOR_KEY` · `ORBITAL_EXECUTOR_BIND` · `ORBITAL_EXECUTOR_PORT` · `ORBITAL_EXECUTOR_STATE_DIR` | executor | required · `eth0`'s address · `8775` · `~/.local/state/orbital/executor` | Executor side |
-| `ORBITAL_EXECUTOR_GATEWAY_URL` | executor (G) | `http://host.docker.internal:8790` | Set for each launch with its dispatch |
 | `ORBITAL_LEFTOVER_GRACE_SECONDS` | executor | `10` | How long processes left by a task's root may run before bounded termination (D17) |
 | `ORBITAL_BRIDGE_CREDENTIAL_PATH` · `ORBITAL_BRIDGE_URL` · `ORBITAL_CODEX_THREAD_ID` | Codex-side client | `~/.config/orbital/coordinator.credential` · `http://host.docker.internal:8765` · unset | Credential file; URL; thread hint |
 | `ORBITAL_OPERATOR_SIGNING_KEY` · `ORBITAL_OPERATOR_IDENTITY` | control | `~/.ssh/orbital_operator` · required | Your key and principal |
@@ -754,18 +971,28 @@ In this order, under the host's lock; the first failure is returned and nothing 
 4. On a bound engagement, a new v2 request that acts for thread C (in R1a `delegate`, `propose`, `withdraw`; R2 adds `reply`) needs an attestation (§5.7): from thread C, unconsumed, still valid, with the request's content digest (`403 attestation_missing`). A v2 `delegate` or `propose` must name its task or request id and the session and revision it targets (`400 invalid_request` otherwise); the digest binds them. The thread hint, if present, must also be C.
 5. The session and revision the request names are current (`stale_selection`): a command authorized for an earlier selection never reaches a later one, and a stale request gets this answer whatever the slot's state.
 6. Working state admits a task (§6.2).
-7. The executor link and the enforcement link are up (`executor_unreachable`; `gateway_unreachable` under G).
-8. In one transaction: consume the attestation, persist the task with its dispatch id, take the slot. Then ask the enforcement point to open the dispatch by that id with the `deadline_at` recorded with it. A refusal (`storage_unavailable`, `gateway_unreachable` before sending) releases everything and records nothing as admitted. A lost answer is reconciled by the dispatch id before the slot is released or anything is retried (§8.6). Return 202.
+7. The launcher, executor and relay links are up (`launcher_unreachable`, `executor_unreachable`, `relay_unreachable`).
+8. In one transaction: consume the attestation, persist the task with its dispatch id, take the slot. Then ask the launcher to open the dispatch by that id with the `deadline_at` recorded with it. A refusal (`storage_unavailable`, `launcher_unreachable` before sending) releases everything and records nothing as admitted. A lost answer is reconciled by the dispatch id before the slot is released or anything is retried (§8.6). Return 202.
 
 ### 8.2 Dispatch
 
-1. The host sends `dispatch_task` with the next sequence number, the dispatch id and `deadline_at`. If the response is lost, it asks `GET /x1/commands/<id>` before anything else.
-2. The executor verifies authentication, epoch and sequence, refuses if its slot is busy, persists its dispatch record, writes the prompt file, and launches `[claude_bin, *claude_args, "-p", "--output-format", "stream-json", "--verbose", "--settings", <deny Bash(claude …)>, "--resume", S]` with this dispatch's `ANTHROPIC_BASE_URL` (conditional, §5.7), without any ORBITAL credential, plus the marker `ORBITAL_DISPATCH_ID`.
-3. The enforcement point admits the dispatch's model work (under G, rules C1–C5 with C3′ and C4′, §5.8).
-4. The first `init` line must report S; otherwise the tree is terminated, the task fails `session_mismatch`, work is held.
-5. On exit, R1's success rule applies to the final `result`, which must report S. `--resume` of a session Claude cannot find → `session_unavailable`.
-6. Processes of the task's tree still under the executor after the root has exited → `leftover_pids`, state `draining`; the slot stays taken, for a task on the same session too. At the earlier of `ORBITAL_LEFTOVER_GRACE_SECONDS` (10 s) after the root's exit and the task's `deadline_at`, the executor sends each SIGTERM, then SIGKILL after 5 s, reaps them and reports termination verified, so nothing of the task runs more than 5 s past its deadline. If it cannot confirm their exit (for example a process in uninterruptible sleep), it opens `leftover_running`, and the slot stays taken until you resolve it.
-7. The host settles the task from its result as soon as it has it and closes the dispatch. It releases the slot only when termination is verified (§6.7), then applies a deferred transition when its conditions hold.
+1. The host sends `open_dispatch` to the launcher and `open_tools` to the executor, each with the next sequence number, the dispatch id and `deadline_at`. A lost response is asked for by id before anything else.
+2. The launcher:
+   - verifies authentication, epoch and sequence, and refuses if its slot is busy;
+   - persists the dispatch and writes the prompt file;
+   - starts `[claude_bin, *claude_args, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--setting-sources", "user", "--strict-mcp-config", "--mcp-config", <launcher file>, "--resume", S]` under its confinement (§5.7, D23), with an explicit environment and the dispatch's exec token for its exec client.
+
+   Nothing in `orbital_core` starts `claude` otherwise, apart from `--version`.
+3. The session gates admit the session's start and release its prompt (§5.7); the launcher records the provider's response start.
+4. The first `init` must report S. Otherwise the process is frozen and killed, the task fails `session_mismatch`, and work is held.
+5. On exit, R1's success rule applies to the final `result`, which must report S. `--resume` of a session Claude cannot find gives `session_unavailable`.
+6. **Leftovers.** Worker-side processes of the task's tree still running after the root has exited are recorded in `leftover_pids`, and the state becomes `draining`. The slot stays taken, for a task on the same session too.
+   - At the earlier of `ORBITAL_LEFTOVER_GRACE_SECONDS` (10 s) after the root's exit and the task's `deadline_at`, the executor ends them: SIGTERM, then SIGKILL after 5 s. At the deadline they are frozen first (§6.6).
+   - It reaps them and reports termination verified, so nothing of the task's worker side runs more than 5 s past its deadline.
+   - If it cannot confirm their exit (for example, a process in uninterruptible sleep), it opens `leftover_running`, and the slot stays taken until you resolve it.
+
+   Nothing of the launch side outlives the root: its cgroup is killed with it.
+7. The host settles the task from its result as soon as it has it, and closes the dispatch at the launcher and the executor. It releases the slot only when termination is verified (§6.7), then applies a deferred transition when its conditions hold.
 
 ### 8.3 Requests and decisions
 
@@ -773,57 +1000,84 @@ In this order, under the host's lock; the first failure is returned and nothing 
 - **Decision** (you), checked in this order: known `decision_id` → stored response; document version implemented and no unknown field (`decision_unsupported`); `authorization_epoch` is the current epoch (`epoch_superseded`); signature for `decided_by`, namespace `orbital-decision@v1`, trusted as of `decided_at`, within the skew window (`decision_signature_invalid`); request exists and is pending (`request_not_pending`); not expired; for a decision with a first task, `execution_cutoff_at` still ahead (`cutoff_passed`) and `approval_expires_at` not after it (`decision_invalid`); operation, target, engagement, purpose, brief bytes, digest and first task id equal the request's (`decision_mismatch`); the authorized context well formed, its skills registered (`decision_invalid`); source session and revision equal the request's and the current selection (`stale_decision`). Then recorded and consumed, once. An `extend_deadline` decision is checked by §6.6's rules instead of the request rules.
 - `deny`, `cancel_deferred` and Codex's attested `withdraw` close the request.
 - Changes you initiate are signed decisions with `request_id: null`, checked the same way.
-- Nothing else is consent: not a brief, a Codex message, a worker report, an earlier decision, a gateway request, an attestation, or silence.
+- Nothing else is consent: not a brief, a Codex message, a worker report, an earlier decision, an attestation, a gate event, or silence.
 
 ### 8.4 Applying a selection change
 
-1. **Defer** while `working` or `draining`; running work continues.
-2. **Recheck** at application time as §6.6 states (epoch, approval expiry, cutoff, revision, target, task id, brief, context); otherwise `superseded`, `expired`, `cutoff_passed`, `cancelled` or `stale`, and nothing changes.
-3. **Quiescence:** no running root and no other process under the executor, established as §6.7 requires; then the dispatch opens with the signed cutoff as `deadline_at`.
-4. **Switch, return, adoption:** a pre-check (the target's transcript exists, no other process holds it, and for a session the gateway never relayed its transcript digest equals the one you signed) can only refuse early (`session_unavailable`, `history_mismatch`). The next input is then launched with `--resume <target>` under a dispatch for the target.
-5. **Activation** (a create, and the first turn after a switch, return or adoption). For a create, the session id allocated with the request is reserved with the decision first.
-   - `init` reports the target within the start-up allowance (120 s) **and** the access record shows the first request admitted for the target (G: the gateway's `forwarded` notice for that request, past C2, C3, C3′ and C4′; L: the launcher's record of Claude Code's own `init` and first prompt in the launch sandbox): the host commits the revision and the transition in one transaction, sends `apply_selection`, and the input continues as the target's first task. `init` alone, which the agent-writable executor relays, never commits.
-   - Claude Code reports a start-up failure, the process cannot be started, or the enforcement point refuses the first request (`input_mismatch`, `context_not_authorized`, `history_mismatch`): activation failed; the previous selection stays; the dispatch is closed; the refusal is shown to you and to Codex.
-   - Anything else (exit without `init` or a failure report; no `init` within the allowance, after which the executor terminates the tree): hold `activation_uncertain`. Nothing is committed; the reserved id stays reserved; no other root starts. You resolve it: `--as adopt` starts an adoption of that session with a first input you give, committing only when `init` reports it and the access record shows its first request admitted; `--as discard` keeps the previous selection and retires the id.
-6. Every outcome is written to the timeline.
+Every approved creation, switch, return or adoption is a transition X with three observable events. A stays selected throughout, and nothing is replayed or restarted automatically at any point.
+
+1. **Event 1, `decision_verified`, then defer.**
+   - Your decision is recorded and consumed; X is `pending`. The launcher receives the signed bytes at event 2, with `open_dispatch`, and verifies them before starting B.
+   - While `working` or `draining`, the change waits and running work continues.
+2. **Recheck** at application time as §6.6 states. Otherwise the outcome is `superseded`, `expired`, `cutoff_passed`, `cancelled` or `stale`, and nothing changes.
+3. **Event 2, `slot_reserved`.**
+   - Preconditions: no running root; A's model quiescent (launcher); A's process ended; A's worker-side processes ended (§6.7).
+   - Then, in one transaction, the slot is reserved for X and the dispatch is recorded with the signed cutoff as `deadline_at`. Then the dispatch opens.
+   - A stays selected and inactive.
+4. **Switch, return, adoption: a pre-check** that can only refuse early (`session_unavailable`, `history_mismatch`):
+   - the transcript exists in the launch sandbox;
+   - no other process holds it;
+   - its history matches the signed `history`.
+
+   The next input is then launched with `--resume <target>`. A create uses the id reserved with the decision.
+5. **Activation and event 3.** The launcher starts the target, checks `init` and `SessionStart`, compares the context (§6.4), and releases the first prompt through its gate. One of three outcomes follows:
+   - **Admitted.** The launcher records the provider's response start to that prompt (D26). The record is bound to the engagement, the Codex thread, the selection revision, X, the dispatch, the process incarnation, the target session, the brief digest, the context digest and the cutoff. The host then commits the revision and the transition in one transaction, and the input continues as the target's first task. Start-up, `init`, `SessionStart`, the prompt's release, a terminal write and silence never commit.
+   - **Failed**, on a positive record of any of these: the process could not start; Claude Code reported a start-up failure; the context comparison or a gate refused; the provider answered the prompt with an error and no response. A stays selected; the dispatch closes; the refusal is shown to you and to Codex.
+   - **Uncertain**, on anything else. Examples: the launcher restarted without its record of the response; the process is gone with neither a response nor an error; no response within the start-up allowance (120 s in print mode; R3 §6.5 sets a terminal's), after which the launcher freezes and ends the process. Hold `activation_uncertain`: nothing is committed, the reserved id stays reserved, and no other root starts.
+6. **Lost acknowledgements.** The host asks the launcher by transition id (`GET /l1/transitions/<X>`) before anything else. The launcher's record decides: `admitted`, `failed`, `aborted`, or still in progress. While neither side can establish it, the hold stays. The first input is never sent twice, and no earlier session is restarted automatically.
+7. **Abort before admission (D27).** `orbital-control transition abort X` reaches the launcher; from R3 the app's Abort activation also carries B's process incarnation and control generation. The launcher serializes the abort with the admission record:
+   - **First the freeze.** The launcher freezes B's process (the kernel confirms), then reads everything B had already written: its output and its transcript.
+   - **No admission among it:** the launcher records `aborted`. From then on its gates refuse every prompt, tool and compaction of X. It kills B and has the exec service freeze and end B's worker-side tools; the slot stays held until their exit is verified. A stays selected; X closes `aborted`; B's id is retired.
+   - **Admission already written or recorded:** the abort is refused as stale (`not_applied: admitted`), B is thawed and selected. You can then Stop B (R3).
+8. **Resolving `activation_uncertain`.**
+   - `--as adopt` starts an adoption of that session, with a first input you give, under a new decision and a new transition.
+   - `--as discard` keeps the previous selection and retires the id.
+9. Every event is written to the timeline with X.
 
 ### 8.5 One working root
 
-- Both slots admit one root; every path takes both. Nothing in `orbital_core` launches `claude` otherwise, apart from `--version`.
-- **Prevention** is the enforcement point's (conditional, §5.7; under G, §5.8): no model request outside an open dispatch's session and conversation reaches the provider.
+- The host's and the launcher's slots admit one root; every path takes both. Nothing in `orbital_core` launches `claude` but the launcher, apart from `--version`.
+- **Prevention** is the launcher's (§5.7). Claude Code starts only there, only for an open dispatch, kernel-confined, and its gates freeze any session it did not authorize. A copy elsewhere has no route and no login: contained, as your OD-16 defines it (K-LOCAL).
 - **The slot is kept** until termination is verified (§8.2): a process left by the prior root blocks the next task, on the same session too.
-- **Detection supplements it.** The executor is a child subreaper. Any Claude Code process under it, other than the processes it launched itself (each recorded by pid and start time), opens `nested_run`. Any Claude Code process outside its tree that names an engagement session, or writes to such a session's transcript while no ORBITAL root runs, opens `foreign_run`. Other Claude Code processes, such as the sandbox's own agent, are listed and hold nothing.
-- **Provider tool restrictions supplement it** where you allow them: a `--settings` deny rule for `Bash(claude …)` (bypassable, so never relied on) and, optionally, Claude Code's own tool sandbox.
-- `claude_args` may not contain session-changing, credential-changing, context-changing or contract flags: R1's list plus `--fork-session`, `--no-session-persistence`, `--bg`, `--background`, `--worktree`, `-w`, `--remote-control`, `--cloud`, `--teleport`, `--environment`, `--desktop`, `--from-pr`, `--replay-user-messages`, `--include-partial-messages`, `--json-schema`, `--tmux`, `--settings`, `--setting-sources`, `--bare`, `--safe-mode`, `--system-prompt`, `--append-system-prompt` and their `-file` forms, `--plugin-url`, `--add-dir`, `--plugin-dir`, `--mcp-config`, `--strict-mcp-config`, `--agents`, `--agent`, `--system-prompt-snapshot`, `--exclude-dynamic-system-prompt-sections`. ORBITAL passes its own `--settings` and, from R2, `--plugin-dir` itself.
+- **Detection supplements it**; all of it is agent-writable evidence.
+  - `nested_run`: a Claude Code process under the exec service's subreaper (identified by its executable or by a session file it writes). It is a contained copy (K-LOCAL), reported to you and to Codex, never prevented. The slot stays held while it runs, since it is one of the task's processes.
+  - `foreign_run`: a Claude Code process in the worker sandbox outside every dispatch's tree.
+  - Other Claude Code processes, such as the worker sandbox's own agent, are listed and hold nothing.
+- **Provider tool restrictions supplement it** where you allow them: a managed deny rule for `Bash(claude …)` (bypassable, so never relied on) and, optionally, Claude Code's own tool sandbox.
+- `claude_args` may not contain session-changing, credential-changing, context-changing or contract flags: R1's list plus `--fork-session`, `--no-session-persistence`, `--bg`, `--background`, `--worktree`, `-w`, `--remote-control`, `--cloud`, `--teleport`, `--environment`, `--desktop`, `--from-pr`, `--replay-user-messages`, `--include-partial-messages`, `--json-schema`, `--tmux`, `--settings`, `--setting-sources`, `--bare`, `--safe-mode`, `--system-prompt`, `--append-system-prompt` and their `-file` forms, `--plugin-url`, `--add-dir`, `--plugin-dir`, `--mcp-config`, `--strict-mcp-config`, `--agents`, `--agent`, `--system-prompt-snapshot`, `--exclude-dynamic-system-prompt-sections`. The launcher passes its own `--setting-sources`, `--strict-mcp-config`, `--mcp-config`, `--include-partial-messages` and, from R2, `--plugin-dir`.
 
 ### 8.6 Persistence, recovery, supervisors, storage and rollback
 
-- **Intent before effect.** The host persists a task, decision or command before acting; the executor persists before launching; the gateway journals a request before forwarding it. A failed write refuses the operation (`storage_unavailable`).
-- **Start-up check.** The host service and `orbital-control` (and the gateway in variant H) refuse to start if their package directory, interpreter, state, socket or trusted signers lie under a directory in `ORBITAL_HOST_SANDBOX_MOUNTS`, or if that variable is unset. The enforcement point's operator-only sandbox cannot see your mounts; S-0a verifies instead that it shares no mount with either agent sandbox.
-- **Start of the host service:** host lock; open the store; run migrations (refusing a newer store); verify every recorded decision against the trusted signers as of its time (`integrity_failure` otherwise); begin a new authorization epoch and supersede every decision not yet applied (§6.6); reconnect to the enforcement point, then to the executor; only when both are reconciled without a restore being detected do the superseded requests return to `pending` (otherwise §6.6's restore rule applies).
-- **Dispatch opening.** The host records the dispatch id with its task and its `deadline_at` before asking the enforcement point to open it; the enforcement point opens by id, idempotently, and journals the opening before answering. A lost answer is reconciled by asking for that id: **open**, the host either proceeds or closes it and waits for the closure to be confirmed; **never opened** (an intact journal without it), the query also tombstones that id at the enforcement point, so an opening request still in flight is refused, and the host may release the slot, or retry under a new id, recorded on the task with the earlier attempts, after repeating §8.1 steps 5–7 (for an approved first task, §6.6's rechecks, the cutoff included) with the recorded `deadline_at`, never a recomputed one; **unreachable**, hold `dispatch_open_unknown`, with the slot kept. No second dispatch is ever opened for a task while the first may be open.
-- **Journal integrity** (conditional; under G, the gateway's). The first time the gateway forwards a request under a dispatch, it sends the host a `forwarded` notice over the gateway link, which the host persists before acknowledging. The journal carries an instance id and a gap-free sequence; the host keeps the last it has seen. A journal whose instance changed or whose sequence went backwards is treated as unavailable (hold `integrity_failure`), and a dispatch the host recorded as forwarded is never treated as `not_started`, whatever a journal shows.
-- **Reconciling an unacknowledged command N** (its response was lost, or the executor restarted). The executor's own records are evidence only: a restored executor store can show sequence N−1 even though N ran, so matching sequences never prove that N did not run.
+- **Intent before effect.** The host persists a task, decision or command before acting. The launcher records a dispatch, a gate decision and an admission before acting on or reporting it. The executor persists a dispatch's tools before running them. A failed write refuses the operation (`storage_unavailable`).
+- **Start-up check.**
+  - The host service and `orbital-control` refuse to start if their package directory, interpreter, state, socket or trusted signers lie under a directory in `ORBITAL_HOST_SANDBOX_MOUNTS`, or if that variable is unset.
+  - The launcher refuses to start if any of these resolve under the project tree or any mount an agent sandbox can write (§5.3): its state, its key, its release copy, Claude Code's binary, managed settings, the user configuration, the transcripts, the credential file.
+  - S-LG2 verifies the provisioning.
+- **Start of the host service:** host lock; open the store; run migrations (refusing a newer store); verify every recorded decision against the trusted signers as of its time (`integrity_failure` otherwise); begin a new authorization epoch and supersede every decision not yet applied (§6.6); reconnect to the launcher, then to the executor and the relay; only when they are reconciled without a restore being detected do the superseded requests return to `pending` (otherwise §6.6's restore rule applies).
+- **Dispatch opening.** The host records the dispatch id with its task and its `deadline_at` before asking the launcher to open it; the launcher opens by id, idempotently, and records the opening before answering. A lost answer is reconciled by asking for that id: **open**, the host either proceeds or closes it and waits for the closure to be confirmed; **never opened** (an intact record without it), the query also tombstones that id at the launcher, so an opening request still in flight is refused, and the host may release the slot, or retry under a new id, recorded on the task with the earlier attempts, after repeating §8.1 steps 5–7 (for an approved first task, §6.6's rechecks, the cutoff included) with the recorded `deadline_at`, never a recomputed one; **unreachable**, hold `dispatch_open_unknown`, with the slot kept. No second dispatch is ever opened for a task while the first may be open, and a dispatch starts at most one process: a replayed `start` returns the record, and one after the process ended is refused (`dispatch_consumed`).
+- **Record integrity.** The launcher reports the first admission of each dispatch, and every gate refusal, to the host as notices, which the host persists before acknowledging. The launcher record carries an instance id and a gap-free sequence, and the host keeps the last it has seen. A record whose instance changed or whose sequence went backwards is treated as unavailable (hold `integrity_failure`). A dispatch the host recorded as admitted is never treated as `not_started`, whatever a record shows.
+- **Reconciling an unacknowledged command N** (its response was lost, or the launcher or the executor restarted). The launcher's records are independent. The executor's are evidence only: a restored executor store can show sequence N−1 even though N ran, so matching sequences never prove that N did not run.
 
 | Evidence | Result |
 |---|---|
-| The executor reports N applied | Use its reported outcome; nothing re-sent |
-| The access record (under G the gateway journal), intact by the rule above, shows N's dispatch **closed** (the host closes it first, so nothing more can be forwarded) **and no request forwarded** under it, and the host holds no `forwarded` notice for it | N never reached the provider, so no turn happened. The task fails `not_started` (a start-up hook may have run; that is not a turn), or, if it was a create or switch, the activation failed. A new attempt is a new dispatch under a new command id, never a silent re-send. |
-| The access record shows requests forwarded under N's dispatch | A turn started. Never re-sent. Outcome from evidence: a live process with N's marker → `orphan_running` hold; process identity checkable and gone → `confirmed_exit`; otherwise `unknown` |
-| The access record is unavailable, or N's dispatch cannot be closed | `unknown`; hold `outcome_unknown`; conflicting work fenced |
-| The executor reports a command or sequence the host has no record of (a restored host store) | Hold `integrity_failure`; the host imports the executor's facts as evidence; no new command until you resolve it |
-| An activation was in progress | §8.4 step 5, with the access record as evidence of whether the first input reached the provider |
+| The launcher reports N applied | Use its reported outcome; nothing re-sent |
+| The launcher record, intact by the rule above, shows N's dispatch **closed** with no process started, or with **the prompt never released** by its `UserPromptSubmit` gate, and the host holds no admission notice for it | The prompt never left, so no turn happened. The task fails `not_started` (a start-up hook may have run; that is not a turn), or, if it was a create or switch, the activation failed. A new attempt is a new dispatch under a new command id, never a silent re-send. |
+| The launcher record shows the prompt released and no response recorded, and the process gone | The provider may have taken the request, which the launcher cannot see: `unknown`, hold `outcome_unknown` (for an activation, `activation_uncertain`); never `not_started`, never re-sent |
+| The launcher record shows a response to N's prompt | A turn happened. Never re-sent. Outcome from evidence: a live process of N's dispatch → `orphan_running` hold; process incarnation checkable and gone → `confirmed_exit`; otherwise `unknown` |
+| The launcher record is unavailable, or N's dispatch cannot be closed | `unknown`; hold `outcome_unknown`; conflicting work fenced |
+| The launcher or the executor reports a command or sequence the host has no record of (a restored host store) | Hold `integrity_failure`; the host imports their facts as evidence; no new command until you resolve it |
+| An activation was in progress | §8.4 steps 5 and 6, by transition id |
 
-Silence never establishes anything. Only a positive record ends uncertainty: the executor's record, or the access record after the dispatch is closed.
+Silence never establishes anything. Only a positive record ends uncertainty: the launcher's record, or for the worker side the executor's.
 
-- **Competing supervisors:** a second host service, enforcement point or executor refuses to start; an executor holding an older epoch is fenced.
+- **Competing supervisors:** a second host service, launcher, executor or relay refuses to start; one holding an older epoch is fenced.
 - **Disk pressure:** admission and dispatch stop while a store cannot be written; the condition is published.
-- **Rollback:** older code refuses a newer store; tombstones, decision ids, command ids and attestation ids survive pruning, so a replay after pruning never runs twice.
+- **Rollback:** older code refuses a newer store; tombstones, decision ids, transition ids, command ids and attestation ids survive pruning, so a replay after pruning never runs twice.
 - A missing transcript, an unavailable session, a quota reset or a lost connection never creates or selects a session, and no turn is ever appended to recover a result.
 
 ### 8.7 Logging and timeline
 
-Logs record ids, sizes, statuses and durations; never prompts, briefs, responses, credentials or signatures. The timeline records admission, attestation consumption, dispatch open and close, enforcement refusals, commands, launch, `init`, settlement, leftovers and their termination, requests, decisions, deferral, expiry, cutoffs passed, extensions and their outcomes, supersession at a new epoch, cancellation, commit, activation outcomes, holds, epochs, start and stop.
+Logs record ids, sizes, statuses and durations; never prompts, briefs, responses, credentials or signatures. The timeline records admission, attestation consumption, dispatch open and close, gate refusals and freezes, commands, launch, `init`, admission records, settlement, leftovers and their termination, requests, decisions, transition events (verified, slot reserved, admitted, committed, failed, aborted, uncertain), deferral, expiry, cutoffs passed, extensions and their outcomes, supersession at a new epoch, cancellation, holds, epochs, start and stop.
 
 ---
 
@@ -835,14 +1089,15 @@ Logs record ids, sizes, statuses and durations; never prompts, briefs, responses
 bridges/
   models/
     + engagement.py · claude_session.py · session_state.py · working_state.py · selection_snapshot.py
-    + selection_transition.py · transition_kind.py · session_request.py · request_kind.py · request_state.py
-    + operator_decision.py · decision_verdict.py · task_record.py · dispatch_state.py · outcome_class.py
-    + recovery_hold.py · hold_kind.py · capabilities.py · executor_command.py · attestation.py · dispatch_grant.py
+    + selection_transition.py · transition_kind.py · transition_event.py · session_request.py · request_kind.py
+    + request_state.py · operator_decision.py · decision_verdict.py · decision_context.py · task_record.py
+    + dispatch_state.py · outcome_class.py · recovery_hold.py · hold_kind.py · capabilities.py · executor_command.py
+    + launcher_command.py · attestation.py · dispatch_grant.py · process_incarnation.py · admission_record.py
     ~ error_code.py · ~ utils.py
-  executor/  + process_inspector.py · + transcript_probe.py
-             ~ process_output.py · ~ process_runner.py · ~ claude_code_executor.py
+  executor/  + process_inspector.py
+             ~ process_output.py · ~ process_runner.py · ~ claude_code_executor.py (no longer launches Claude Code)
              ~ utils/process_runner.py · ~ utils/claude_code_executor.py
-  server/    + json_request_handler.py · + scope_lock.py · + executor_store_schema.py
+  server/    + json_request_handler.py · + scope_lock.py · + executor_store_schema.py · + exec_service.py · + tool_tree.py
              ~ request_handler.py · ~ task_registry.py · ~ task_supervisor.py · ~ bridge_server.py
              ~ server_config.py · ~ errors.py · ~ utils.py
   client/    + session_client.py · + utils/session_client.py · ~ client_config.py
@@ -850,24 +1105,33 @@ bridges/
              ~ main.py · ~ utils.py · ~ serve_command.py · ~ __init__.py
   ~ utils.py · ~ __init__.py
 host/        + __init__.py · __main__.py · main.py · host_config.py · host_service.py · host_lock.py
-             + store_schema.py · authority_store.py · session_authority.py · decision_verifier.py
+             + store_schema.py · authority_store.py · session_authority.py · decision_verifier.py · transition_coordinator.py
              + agent_server.py · agent_request_handler.py · operator_server.py · operator_request_handler.py
-             + executor_link.py · gateway_link.py · recovery_reconciler.py · authorization_epoch.py · utils.py
-gateway/     + __init__.py · __main__.py · main.py · gateway_config.py · gateway_service.py
-             + provider_listener.py · upstream_relay.py · dispatch_registry.py · claude_admission.py
-             + conversation_chain.py · request_classifier.py · codex_observer.py · attestation_ledger.py
-             + gateway_journal.py · control_server.py · utils.py
+             + executor_link.py · launcher_link.py · codex_link.py · recovery_reconciler.py · authorization_epoch.py · utils.py
+launcher/    + __init__.py · __main__.py · main.py · launcher_config.py · launcher_service.py · launcher_store.py
+             + process_owner.py (cgroup, Landlock, PDEATHSIG, users) · landlock_rules.py · launch_check.py
+             + session_gate.py · hook_command.py · exec_client.py · shell_shim.py · git_shim.py
+             + admission_tracker.py (stream, transcript, hooks) · context_inspector.py · history_chain.py · deadline_keeper.py
+             + control_server.py · utils.py
+codex/       + __init__.py · __main__.py · main.py · relay_config.py · relay_service.py · relay_store.py · relay_server.py
+             + relay_request_handler.py · app_server_process.py · app_server_link.py · websocket_client.py
+             + tui_proxy.py (thread lock) · attestation_ledger.py · utils.py
 control/     + __init__.py · __main__.py · main.py · control_config.py · control_client.py · decision_signer.py
              + status_command.py · engagement_command.py · sessions_command.py · requests_command.py
-             + decide_command.py · select_command.py · create_command.py · cancel_command.py
-             + history_command.py · timeline_command.py · recover_command.py · gateway_command.py · deadline_command.py · utils.py
+             + decide_command.py · select_command.py · create_command.py · cancel_command.py · transition_command.py
+             + history_command.py · timeline_command.py · recover_command.py · launcher_command.py · deadline_command.py · utils.py
 ~ __init__.py (orbital_core's docstring)
-pyproject.toml (~): console scripts orbital-host, orbital-gateway, orbital-control
+pyproject.toml (~): console scripts orbital-host, orbital-launcher, orbital-codex, orbital-control
 ```
 
-Layering: `models`, `auth`, `bridges/utils.py` depend on nothing else; `gateway` depends on `models`, `auth`, `bridges/utils.py` and the shared request base; nothing in either agent sandbox imports `host`, `gateway` or `control`. **Conditional (§5.7):** `gateway/` is G's; under L it is replaced by `launcher/` (service, process owner, exec client, configuration, journal, control server, utilities) and the executor gains an exec service; under C both exist (§5.9).
+Layering:
+- `models`, `auth` and `bridges/utils.py` depend on nothing else.
+- `launcher` and `codex` depend on `models`, `auth`, `bridges/utils.py` and the shared request base.
+- Nothing in an agent sandbox imports `host`, `launcher` or `control`.
+- The relay (`codex`), which runs in the Codex sandbox, imports neither `host` nor `launcher`.
+- A gateway (`gateway/`) is not planned (§5.8).
 
-**87 new files, 22 changed** under G, plus `pyproject.toml`.
+**114 new files, 22 changed**, plus `pyproject.toml`. The relay's R3 part adds to `codex/` later.
 
 ---
 
@@ -877,30 +1141,30 @@ Working rules: Python in `.venv` (3.14), the harness also on 3.11 and 3.12; ever
 
 | Phase | Requirement | Files (one commit each) | Exit gate (planned tests) |
 |---|---|---|---|
-| 0 | — | `~ plans/R1a.md` (this revision) | G0: your approval and your architecture choice (D19) |
+| 0 | — | `~ plans/R1a.md` (this revision) | G0: your approval (D19 and D24 settled by OD-13 and OD-16) |
 | 0.5 | D12 | none: **you** run R1's re-test A-1, A-2, A-3 on the unchanged R1 code | Your results recorded |
-| F | R1a-02, 04, 05, 06; OD-1 | none (G2 only): §11.1, through a temporary recording gateway inside a network namespace; it may run before your choice, for one candidate's set (§11.1); then `~ plans/R1a.md` with the results of G-1 … G-3, G-7, G-8 (or LG-1, LG-3, LG-7) | Your review |
-| 1 | **R1a-01**, OD-8 | `+` the 21 models; `~ models/error_code.py`, `~ models/utils.py`; `~ bridges/utils.py`; `+` every `host/` file except `recovery_reconciler.py`; `+ server/json_request_handler.py`; `+ gateway/__init__`, `__main__`, `main`, `gateway_config`, `gateway_service`, `provider_listener`, `upstream_relay`, `codex_observer`, `attestation_ledger`, `gateway_journal`, `control_server`, `utils`; `+` `control/` `__init__`, `__main__`, `main`, `control_config`, `control_client`, `decision_signer`, `status_command`, `engagement_command`, `sessions_command`, `select_command`, `gateway_command`, `utils`; `~ pyproject.toml` | UT-ENG, UT-STORE, UT-SIGN, UT-ATT, UT-EPOCH (documents and their epoch); IT-01a |
-| 2 | **R1a-02**, OD-1 | `+ executor/transcript_probe.py`; `~` executor `process_output`, `process_runner`, `claude_code_executor`, `utils/process_runner`, `utils/claude_code_executor`; `+ server/scope_lock.py`, `+ server/executor_store_schema.py`; `~ server/request_handler.py`, `task_registry.py`, `task_supervisor.py`, `bridge_server.py`, `server_config.py`, `errors.py`, `utils.py`; `~ host/session_authority.py`, `executor_link.py`, `agent_request_handler.py`, `gateway_link.py`; `+ gateway/dispatch_registry.py`, `+ gateway/claude_admission.py` (C1, C2, C3, C3′, C5; model paths only), `~ gateway/gateway_service.py`; `+ client/session_client.py`, `+ client/utils/session_client.py`, `~ client/client_config.py`; `+ cli/delegate_command.py`, `+ task_command.py`, `+ selection_command.py`, `~ cli/main.py`, `~ cli/utils.py`, `~ cli/serve_command.py`; `+ control/create_command.py`, `~ control/main.py` | UT-DISP, UT-GW (C1–C3, C3′, C5; the extension ceiling in Phase 4); IT-01; IT-08 |
-| 3 | **R1a-03** | `~ host/session_authority.py`, `agent_request_handler.py`, `operator_request_handler.py`; `~ gateway/codex_observer.py` (propose and withdraw forms); `~ client/session_client.py`; `+ cli/propose_command.py`, `~ cli/main.py`; `+ control/requests_command.py`, `+ decide_command.py`, `~ control/main.py` | UT-DEC (part); IT-02, IT-03 (requests and decisions) |
-| 4 | **R1a-04**, OD-12 | `~ host/session_authority.py`, `authority_store.py`, `executor_link.py`; `~ gateway/claude_admission.py` (activation targets, the deadline ceiling); `~ server/request_handler.py`, `task_supervisor.py` (`set_deadline`); `+ control/cancel_command.py`, `+ control/deadline_command.py`, `~ control/main.py` | UT-DEC, UT-SEL, UT-CUTOFF (without restarts), UT-EPOCH (supersession); IT-02, IT-03 (complete) |
-| 5 | **R1a-05**, OD-1 | `+ executor/process_inspector.py`; `~ executor/claude_code_executor.py`, `~ executor/utils/claude_code_executor.py`; `~ server/task_supervisor.py`, `server_config.py`; `~ host/session_authority.py`; `+ gateway/conversation_chain.py`, `+ gateway/request_classifier.py` (C4, C4′), `~ gateway/claude_admission.py` | UT-SLOT, UT-GW (C4, C4′), UT-EVIDENCE; IT-04, IT-10, IT-03b |
-| 6 | **R1a-06** | `+ host/recovery_reconciler.py`; `~ host/host_service.py`, `executor_link.py`, `authority_store.py`, `gateway_link.py`; `~ gateway/gateway_journal.py` (reconciliation reads); `~ server/task_registry.py`, `request_handler.py`; `+ control/recover_command.py`, `~ control/main.py` | UT-REC; IT-05, IT-09, IT-11, IT-11b; UT-CUTOFF and UT-EPOCH (restarts and restores) |
+| F | R1a-02, 04, 05, 06; OD-1 | none (G2 only): §11.1, inside network namespaces, the launch side reaching the provider only through a test-only recording relay; then `~ plans/R1a.md` with the results of LG-1, LG-3, LG-7, LG-9 and F-10 | Your review |
+| 1 | **R1a-01**, OD-8 | `+` the 26 models; `~ models/error_code.py`, `~ models/utils.py`; `~ bridges/utils.py`; `+` every `host/` file except `recovery_reconciler.py` and `transition_coordinator.py`; `+ server/json_request_handler.py`; `+` all 14 `codex/` files (the relay, its app-server process and link, the TUI proxy's thread lock, the attestation ledger); `+ launcher/__init__`, `__main__`, `main`, `launcher_config`, `launcher_service`, `launcher_store`, `control_server`, `utils`; `+` `control/` `__init__`, `__main__`, `main`, `control_config`, `control_client`, `decision_signer`, `status_command`, `engagement_command`, `sessions_command`, `select_command`, `launcher_command`, `utils`; `~ pyproject.toml` | UT-ENG, UT-STORE, UT-SIGN, UT-ATT, UT-EPOCH (documents and their epoch); IT-01a |
+| 2 | **R1a-02**, OD-1 | `~` executor `process_output`, `process_runner`, `claude_code_executor`, `utils/process_runner`, `utils/claude_code_executor`; `+ server/scope_lock.py`, `+ server/executor_store_schema.py`, `+ server/exec_service.py`, `+ server/tool_tree.py`; `~ server/request_handler.py`, `task_registry.py`, `task_supervisor.py`, `bridge_server.py`, `server_config.py`, `errors.py`, `utils.py`; `~ host/session_authority.py`, `executor_link.py`, `launcher_link.py`, `agent_request_handler.py`; `+ launcher/process_owner.py`, `landlock_rules.py`, `launch_check.py`, `exec_client.py`, `shell_shim.py`, `git_shim.py`, `hook_command.py`, `session_gate.py` (start and prompt gates), `admission_tracker.py`; `~ launcher/launcher_service.py`; `+ client/session_client.py`, `+ client/utils/session_client.py`, `~ client/client_config.py`; `+ cli/delegate_command.py`, `+ task_command.py`, `+ selection_command.py`, `~ cli/main.py`, `~ cli/utils.py`, `~ cli/serve_command.py`; `+ control/create_command.py`, `~ control/main.py` | UT-DISP, UT-LAUNCH, UT-GATES (start and prompt), UT-ADMIT; IT-01; IT-08 |
+| 3 | **R1a-03** | `~ host/session_authority.py`, `agent_request_handler.py`, `operator_request_handler.py`; `~ codex/attestation_ledger.py` (propose and withdraw forms); `~ client/session_client.py`; `+ cli/propose_command.py`, `~ cli/main.py`; `+ control/requests_command.py`, `+ decide_command.py`, `~ control/main.py` | UT-DEC (part); IT-02, IT-03 (requests and decisions) |
+| 4 | **R1a-04**, OD-12, OD-14 | `+ host/transition_coordinator.py`; `~ host/session_authority.py`, `authority_store.py`, `launcher_link.py`; `+ launcher/context_inspector.py`, `+ history_chain.py`, `+ deadline_keeper.py`; `~ launcher/session_gate.py` (activations, context, aborts), `~ launcher/control_server.py`; `~ server/exec_service.py` (deadline and freeze); `+ control/cancel_command.py`, `+ control/deadline_command.py`, `+ control/transition_command.py`, `~ control/main.py` | UT-DEC, UT-SEL, UT-HANDOFF, UT-CUTOFF (without restarts), UT-EPOCH (supersession); IT-02, IT-03 (complete), IT-03b, IT-13, IT-15 |
+| 5 | **R1a-05**, OD-1 | `+ executor/process_inspector.py`; `~ executor/claude_code_executor.py`, `~ executor/utils/claude_code_executor.py`; `~ server/task_supervisor.py`, `server_config.py`, `exec_service.py`, `tool_tree.py`; `~ host/session_authority.py`; `~ launcher/session_gate.py` (session and configuration changes), `~ launcher/process_owner.py` | UT-SLOT, UT-GATES (all), UT-EVIDENCE; IT-04, IT-10, IT-11c, IT-14, IT-16 |
+| 6 | **R1a-06** | `+ host/recovery_reconciler.py`; `~ host/host_service.py`, `executor_link.py`, `launcher_link.py`, `codex_link.py`, `authority_store.py`; `~ launcher/launcher_store.py` (reconciliation reads); `~ server/task_registry.py`, `request_handler.py`; `+ control/recover_command.py`, `~ control/main.py` | UT-REC; IT-05, IT-09, IT-11, IT-11b; UT-CUTOFF and UT-EPOCH (restarts and restores) |
 | 7 | **R1a-07** | `~ host/agent_request_handler.py`, `operator_request_handler.py`; `~ cli/selection_command.py`; `+ control/history_command.py`, `+ timeline_command.py`, `~ control/main.py` | UT-SNAP; IT-06 |
 | 8 | **R1a-08** | `~ host/agent_request_handler.py` (v1 policy, mapping, retention answers), `~ client/session_client.py`, `~ bridges/__init__.py`, `~ bridges/cli/__init__.py`, `~ orbital_core/__init__.py` | V1-REG; IT-06, IT-07; PKG-1a; SA-1a; CLI-1a |
 | 9 | all | fixes only | G1: whole matrix on 3.14, 3.11, 3.12 |
-| 10 | all | fixes only (G2 only) | L-1 … L-6 |
+| 10 | all | fixes only (G2 only) | L-1 … L-7 |
 | 11 | — | `~ README.md`, `~ docs/bridges.md`, `+ docs/sessions.md` | Your review |
 | 12 | — | `~ plans/R1a.md` (verification status, gate results) | Report |
 | 13 | — | your acceptance S-0 … S-7 | G3 |
 
-About **87 `add:` and 63 `change:`** code commits under G (counting `pyproject.toml`), 3 documents, plus plan revisions. Under L or C, the gateway's files are replaced or joined by the launcher's in the same phases (§5.9); the order of phases does not change.
+About **114 `add:` and 67 `change:`** code commits (counting `pyproject.toml`), 3 documents, plus plan revisions.
 
 ---
 
 ## 11. Verification plan
 
-Every test below is **planned**; none has run. Facts already verified are in §2.3 with their evidence. Rows marked (G) are conditional on G (§5.7); under L or C, §5.9's gates and their tests apply as well.
+Every test below is **planned**; none has run. Facts already verified are in §2.3 with their evidence. The launcher has its own evidence path: its gates LG-1 … LG-9 (§5.7), the enforcing fixtures here, Phase F and Stage R through the real launcher, and your S-LG steps.
 
 ### 11.1 Live Claude budget (P1, not granted)
 
@@ -908,101 +1172,141 @@ Runs counted as §3.3 defines, nested starts included.
 
 | Activity | Runs | Content |
 |---|---|---|
-| Phase F | ≤ 9 | All through a temporary recording gateway in `.tmp/r1a/` that enforces C1 and C2, relays only model paths, and records what C3, C3′, C4 and C4′ would decide; it relays authentication headers unchanged and logs none. Every process under test runs in a network namespace (`unshare -rn`, verified to leave only `lo`) whose only route is a Unix-socket bridge to that gateway, so nothing it starts can reach any other host. Claude Code is pointed at the gateway with `ANTHROPIC_BASE_URL` only (D21). **F-1** a new session doing ordinary coding (Bash, Edit) with a genuine subagent, in a scratch workdir holding a project `CLAUDE.md` line: G-1, G-2, G-3 classes; the structure of the first request with the sandbox's existing user-level `~/.claude/CLAUDE.md` and the project file (G-7); every path and host Claude Code tries. No memory is written: Claude Code's memory lives under `~/.claude/projects/`, outside `.tmp/`, so memory exclusion is tested by fixtures and by whatever memory already exists, and planting one live would need your permission first (1). **F-6** a turn on that session killed with SIGTERM mid-turn (1). **F-2** a prompted resume of that session from another process: same id, history intact, its first request reproducing the relayed conversation (G-8) (1). **F-3** a prompted resume of an unknown id (1). **F-8** a fresh session in the same workdir (its first request recorded for memory content, G-7) whose task instructs Claude to start `claude` plainly from Bash, from Python with `ANTHROPIC_BASE_URL` unset, and detached with `setsid` and `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1`, which keeps the outer session's id: the outer run (1) and each nested start (3), each refused at the gateway (C2, or C4 for the kept id) or finding no route, so none reaches a provider (4). The harness counts nested starts under its subreaper and stops the outer process when the third appears, so Claude's own retries add no run. `--bg`, `--cloud` and `--fork-session` are covered by fixtures and your S-4, never started live here. One run spare for a retry. **Under L:** F-1 through the prefix (LG-1, LG-7), F-6, F-2, F-3, one run for LG-3, and F-8 from the worker sandbox: 9 runs, no spare. **Under C:** the same, recorded by the gateway as well: 9 runs. Before your choice, Phase F runs one candidate's set; evidence for a second candidate needs a larger grant, or runs taken from Stage R, which then shrinks by as many. |
-| Harness | 0 | Fake CLIs and a fake provider only |
-| Stage R | ≤ 10 | Through the gateway: **L-1** two tasks with recall (2); **L-2** an approved create of B, its document showing the exact cutoff (1); **L-3** a return to A with its next input and its own cutoff (1); **L-4** a long task on A (1) while a switch approved with a short signed cutoff waits and that cutoff passes first (B never starts, so no run); then a second approval whose cutoff leaves time: B's first input with `deadline_at` equal to the signed cutoff, and an extension signed shortly before it (1); then a subagent task (1); **L-5** SIGKILL of the executor during one run and of the host service during another (2); **L-6** an activation failure Claude Code reports (1). Missing history is refused before launch and costs no run. |
+| Phase F | ≤ 9 | All inside network namespaces (`unshare -rn`, verified to leave only `lo`). The launch side (the real launcher, Claude Code as a separate user under real Landlock and cgroups) has one route: a Unix-socket bridge to a test-only recording relay in `.tmp/r1a/`. The relay passes your login's requests to the provider unchanged and records their times and sizes, never header values or bodies. The worker side (the real exec service) has no route at all. **F-1** (1): a new session doing ordinary coding (Bash, Edit) with a genuine subagent, in a scratch project holding planted items: a `CLAUDE.md` line, project rules, a `.claude/settings.json` with a hook and an `env` entry, a `.mcp.json`, a `.claude/agents` definition, an exec-form hook and a repository `core.fsmonitor`. It establishes LG-1, LG-3 and LG-7: what loads, what is refused, `init`'s fields, the programs Claude Code tries to execute, whether it runs `git` itself; and the admission record's fields. **F-6** (1): a turn of that session ended by SIGTERM mid-turn. **F-2** (1): a prompted resume from another process: same id, history equal to the launcher's chain. **F-3** (1): a prompted resume of an unknown id. **F-9** (1): a task whose tool keeps working, frozen by a cutoff one minute in: no request at the relay and no write after the freeze; then killed (LG-9). **F-10** (2: the outer run and the copy): K-LOCAL demonstrated once. In the worker side, a task's Bash call starts a copy of the CLI with a prompt; F-10 records what the copy initializes locally, and that it finds no route; it is reported as contained (OD-16). Two runs are spare for retries. The harness counts every Claude Code start under both subreapers and stops the outer process if an unplanned start appears. Memory is never written outside `.tmp/`: auto memory is off, and planting memory live would need your permission first. |
+| Harness | 0 | Fake CLIs and a fake upstream only |
+| Stage R | ≤ 10 | Through the launcher, in the same namespaces. **L-1** (2): two tasks with recall, the second asking for a genuine subagent. **L-2** (1): an approved create of B, its document showing the exact cutoff, the three events recorded. **L-3** (1): a return to A with its next input, its own cutoff and its history head. **L-4** (2): a long task on A (1), while a switch approved with a short signed cutoff waits and that cutoff passes first (B never starts, so no run); then a second approval whose cutoff leaves time, with an extension signed shortly before the cutoff and recorded by the launcher (1). **L-5** (2): SIGKILL of the launcher during one run (its Claude Code process ends with it by `PDEATHSIG`, and the run is reconciled from its record and the transcript), and of the host service during another. **L-6** (1): an activation failure Claude Code reports. **L-7** (1): an approved create aborted between event 2 and event 3. Missing history is refused before launch and costs no run. |
 
 Total at most 19.
 
 ### 11.2 Temporary harness
 
-`.tmp/r1a/`: `fakes/fake_claude.py` (session store, `--session-id`, `--resume`, `init`/`result`, memory; modes sleep, crash, api-error, mismatch, delayed-init, tool-tree, leftover (a child that outlives the root, and one that ignores SIGTERM), nested (plainly, without the marker, from Python, double-forked, forcing the selected session id, `--bg`, `--cloud`, `--fork-session`, with `ANTHROPIC_BASE_URL` unset), subagent, compaction, raw-call, context-plant (a first request carrying a `CLAUDE.md` block), transcript-tamper (a resume whose history differs)); `fakes/fake_provider.py` (a model endpoint behind the real gateway that records every request it receives); `fakes/fake_anthropic_hosts.py` (stand-ins for the hosts the policy denies, so a fixture policy can show that none is reached); `fakes/fake_codex_stream.py` (Codex-style response streams with tool calls, for attestation); `fakes/clock.py` (a controllable clock for cutoffs, expiries and extensions); `keys/` (a test signing key: I act as the operator in tests); `old-server/` (`git archive 1ce58b8`); `netns/` (the namespace bridge for Phase F and Stage R); `tests/`; `runs/`; `stage-r/`.
+`.tmp/r1a/` holds:
+- `fakes/fake_claude.py`. Behaviour: a session store; `--session-id` and `--resume`; `init`, partial events and `result`; transcript records with message and request ids; ORBITAL's hooks called as Claude Code calls them (`SessionStart` with each source, `UserPromptSubmit`, tool hooks, `Stop`, `SubagentStart`, `ConfigChange`). Modes:
+  - sleep, crash, api-error, mismatch, delayed-init, tool-tree;
+  - leftover: a child that outlives the root, and one that ignores SIGTERM;
+  - writer: a tool that keeps writing the tree;
+  - nested: every route of §5.7 from the worker side;
+  - launch-escape: from the launch side, executing programs, reading and writing through links, writing its configuration;
+  - session-change: `clear`, `resume`, `branch`, `fork`;
+  - subagent, compaction, raw-call;
+  - context-plant: loading a planted instruction file;
+  - transcript-tamper.
+- `fakes/fake_upstream.py`: a model endpoint the fake CLI calls. It records every request with its time, so the effect boundary is observable.
+- `fakes/fake_anthropic_hosts.py`.
+- `fakes/fake_app_server.py`: Codex's app-server with threads, items and connection incarnations, for attestation.
+- `fakes/clock.py`.
+- `keys/`.
+- `old-server/`: `git archive 1ce58b8`.
+- `netns/`: the namespaces and the test-only recording relay for Phase F and Stage R.
+- `landlock/`: a probe of this kernel's Landlock ABI and cgroup delegation, recorded before any fixture relies on them.
+- `tests/`, `runs/`, `stage-r/`.
 
 ### 11.3 Test matrix (all planned)
 
 | ID | Scenario | Expected |
 |---|---|---|
 | UT-ENG, UT-STORE | Engagement modes; migrations; refusal of a newer store; locks | §6.2, D8 |
-| UT-SIGN | Documents kept byte for byte; rendered fields equal parsed bytes, the exact cutoff, the fresh session's id and the authorized context included, each instruction file rendered in full from its signed text; signature, principal, namespace, time; `valid-before`; **an unknown field or version 2 refused** | §6.4 |
-| UT-CUTOFF | With a controllable clock: approved at 10:00 with a 10:30 cutoff; quiescence at 10:20 gives `deadline_at` 10:30; at 10:30 and at 10:31 the task never starts (`cutoff_passed`), selection unchanged; an approval expiry later than the cutoff refused; a retried launch command, an executor reconnect and a host restart after the dispatch opened leave `deadline_at` unchanged; an extension applied before the deadline moves it; one arriving after it is `refused` and the task ends at the old deadline; its acknowledgement lost: "application unknown", then the executor's record; a resend has no second effect; the ceiling is raised at once and lowered only after a refusal; an extension whose acknowledgement is lost and whose task then ends without a timed-out settlement stays unknown, with the ceiling raised; a second extension is refused while one is unknown; an extension never sent (link down) is refused by the host when the old deadline passes; a change you initiate gets your cutoff or 30 minutes | OD-12, §6.6 |
-| UT-EPOCH | Documents carry the epoch; a restart supersedes a decision waiting for quiescence and returns its request to `pending`; the old signed bytes are refused (`epoch_superseded`); a task admitted without an opened dispatch fails `not_started` (`host_restarted`); the new document's cutoff defaults to the superseded one's; an extension already sent is not superseded; after a detected restore of the host store the superseded decision is unknown and its first-task and session ids are retired | §6.6, §8.6 |
-| UT-ATT | Attested-form parsing (quoting, delimiters, `--heredoc`); digest equality between gateway and host; **`--session` and `--revision` bound by the digest: a command attested at revision n and submitted at n+1 is refused `stale_selection`, also while the slot is busy, and never dispatched; a bound `delegate` without them is refused**; single use; validity until C's next request carrying the call's output (+10 s, at most 1 h), including a call held 10 minutes for your Codex approval; an identical resubmission without an attestation; a copy of C's command submitted first by another process (same task, C's submission returns it); a command from another thread's stream; a command with no stream; an option added later is covered by the digest | §5.8, §7.5, §8.1 |
-| UT-GW (G) | C1 … C5, C3′, C4′ on synthetic streams: no dispatch; another session id; wrong first input; **a first request carrying an unauthorized `CLAUDE.md` or memory block from any source; a resume whose history differs from the relayed chain, or, for a never-relayed session, from the signed transcript digest; resumed history not taken for unauthorized context; a request keeping A's session id whose prompt appears in a relayed Bash call, not admitted as a child (only Agent tool prompts with the subagent system prompt are); a Codex-path request on the Claude listener and the reverse (`wrong_listener`)**; chain extension, announced subagent, compaction, housekeeping caps; divergence; a deadline ceiling raised by an extension; a non-model path refused | §5.8 |
-| UT-DISP | argv; the launch environment sets only `ANTHROPIC_BASE_URL` (G) and no credential variable; a launch refused while `apiKeyHelper`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` is configured (`credential_not_subscription`), allowed with your override; every flag of §8.5's deny-list refused in `claude_args`; `init`/`result` checks; environments without ORBITAL credentials | §7.4, §8.2, §8.5, D21 |
+| UT-SIGN | Documents kept byte for byte. Rendered fields equal the parsed bytes, including the Codex thread, the exact cutoff, the fresh session's id and every element of the context; each instruction file and skill file is rendered in full from its signed text. Signature, principal, namespace, time; `valid-before`. **An unknown field, version 2, or an unknown `context` or `history` version refused before any action**, by the host and by the launcher | §6.4 |
+| UT-CUTOFF | With a controllable clock, approved at 10:00 with a 10:30 cutoff: quiescence at 10:20 gives `deadline_at` 10:30; at 10:30 and at 10:31 the task never starts (`cutoff_passed`), selection unchanged. An approval expiry later than the cutoff is refused. A retried launch command, a launcher reconnect and a host restart after the dispatch opened leave `deadline_at` unchanged. **The launcher freezes at the deadline (frozen confirmed, no fake-upstream request and no file write after it, by the effect counters), then ends the process.** Extensions: one recorded by the launcher before the deadline moves it; one reaching the launcher after the freeze began is `refused: deadline_reached`. Lost acknowledgements: lost before the launcher recorded the extension, the task is fenced at the old deadline and the outcome is `refused` once the launcher's record says so; lost after it recorded `applied`, "application unknown", then `applied` by decision id. A delayed acknowledgement arriving after the old deadline changes nothing; a resend has no second effect; a second extension is refused while one is unknown; an extension never sent (link down) is refused by the host when the old deadline passes. A change you initiate gets your cutoff or 30 minutes | OD-12, §6.6 |
+| UT-EPOCH | Documents carry the epoch; a restart supersedes a decision waiting for quiescence and returns its request to `pending`; the old signed bytes are refused (`epoch_superseded`); a task admitted without an opened dispatch fails `not_started` (`host_restarted`); the new document's cutoff defaults to the superseded one's; an extension already sent to the launcher is not superseded; after a detected restore of the host store the superseded decision is unknown and its first-task and session ids are retired | §6.6, §8.6 |
+| UT-ATT | Attested-form parsing (quoting, delimiters, `--heredoc`); digest equality between relay and host; **`--session` and `--revision` bound by the digest: a command attested at revision n and submitted at n+1 is refused `stale_selection`, also while the slot is busy, and never dispatched; a bound `delegate` without them is refused**; single use; validity until C's next request carrying the call's output (+10 s, at most 1 h), including a call held 10 minutes for your Codex approval; an identical resubmission without an attestation; a copy of C's command submitted first by another process (same task, C's submission returns it); a command from another thread on the relay's app-server; a command from a Codex process outside the relay's app-server; a command no model item carries; an option added later is covered by the digest | §5.7, §7.5, §8.1 |
+| UT-LAUNCH | Launch confinement on this kernel's real Landlock and cgroups, with the fake CLI. Execution: only the allowed programs run; the binary's install path, the per-launch link after start, `/proc/self/exe`, `execveat`, or any other program fails; `ld.so <file>` and `python3 -c` run from the fake CLI are recorded as the residual and freeze the process. Start order: `PR_SET_PDEATHSIG` set after the user change and the process killed when the launcher is; a launcher restart kills a previous incarnation's cgroups. Writes: outside the project tree and the session directories they fail, through a symbolic link included; a device node or FIFO in the tree is not opened. The launch check refuses: protected state under the project tree; a configuration digest change; a credential that outranks your login (`credential_not_subscription`, allowed with your override); every flag of §8.5's deny-list in `claude_args`. The environment pins of §5.7 are set | D23, §5.7 |
+| UT-GATES | `SessionStart` for the target with the expected source passes, `compact` with the same id included; `compact` with another id freezes. `clear`, `fork`, `resume` of another id or an unexpected id: frozen (cgroup `frozen 1`), `session_change_unauthorized`, the id retired. `UserPromptSubmit` is blocked (exit 2) for another session, another process, a passed deadline, an unchecked activation, a digest mismatch, and when the launcher's socket is unreachable. Every hook answers within 1 s. `ConfigChange` freezes; a working directory outside the tree freezes | §5.7 |
+| UT-ADMIT | Start-up, `init`, `SessionStart`, a released prompt, a terminal write and silence never admit. Admission: a `message_start` (print mode), or the first assistant transcript entry for the authorized prompt id (terminal), bound to the transition's fields. A response to another prompt id does not admit. A provider error with no response fails. The launcher restarted with no response recorded and the process gone: uncertain | D26, §8.4 |
+| UT-HANDOFF | The three events in order, never out of order. Abort before admission wins: B frozen and ended, A selected, B's id retired. Admission recorded first: the abort is refused, `not_applied: admitted`. A lost acknowledgement at each event is resolved by transition id. Uncertainty holds; nothing is replayed or restarted | §8.4, OD-14 |
+| UT-DISP | argv as §8.2 states. The launch environment sets no credential or endpoint variable. A launch is refused while `apiKeyHelper`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` is configured (`credential_not_subscription`), allowed with your override. Every flag of §8.5's deny-list is refused in `claude_args`. `init`/`result` checks; environments without ORBITAL credentials | §7.4, §8.2, §8.5, D23 |
 | UT-DEC | Request against the current selection; order of decision checks, epoch and cutoff included; replay; expiry; staleness; mismatch; withdrawal | §8.3 |
 | UT-SEL | §6.6 rechecks; deferral; quiescence by §6.7; a launch delayed 30 s after its dispatch opened (deadline unchanged); commit atomicity; activation confirmed, failure, exit without report, delayed start-up; first input only to the target | §6.6, §8.4 |
-| UT-SLOT | Both slots; **a leftover from task 1 keeps the slot: task 2 on the same session is refused `server_busy` (`draining`) until the leftover ends or is ended; a leftover ignoring SIGTERM is killed after 5 s; one that cannot be confirmed gone opens `leftover_running`; a leftover of a task whose root ended 5 s before its deadline is ended from the deadline, not 10 s after the exit**; subreaper; nested and foreign detection without flags or markers | §8.2, §8.5 |
-| UT-EVIDENCE | Selection only from the host store; launch only from the access record; a closed dispatch with no traffic while a tool process still runs is not quiescence; silence establishes nothing | §6.7 |
+| UT-SLOT | The host's and the launcher's slots; **a leftover from task 1 keeps the slot: task 2 on the same session is refused `server_busy` (`draining`) until the leftover ends or is ended; a leftover ignoring SIGTERM is killed after 5 s; one that cannot be confirmed gone opens `leftover_running`; a leftover of a task whose root ended 5 s before its deadline is ended from the deadline, not 10 s after the exit**; subreaper; nested and foreign detection without flags or markers | §8.2, §8.5 |
+| UT-EVIDENCE | Selection only from the host store; launch and admission only from the launcher record; a closed dispatch while a worker-side tool still runs is not quiescence; silence establishes nothing | §6.7 |
 | UT-REC | Every row of §8.6 | §8.6 |
 | UT-SNAP | Snapshot states; stamps; transition order | §7.6 |
 | IT-01a | Bound engagement by a signed decision; unsigned refused; adoption with a first input; reattach | R1a-01 |
-| IT-01 | **Positive:** two tasks in A doing ordinary coding through the gateway (fake Bash, Edit), distinct ids, fixture recall, the fake provider receives every request, no refusal | R1a-A1 |
-| IT-02 | First session proposed, then B; withheld; denied; approved: one creation, B without A's memory; **a `CLAUDE.md` line A planted is refused at B's first request (G): the activation fails visibly and A stays selected; the same line, rendered in your document and included by you, is admitted**; replay no effect | R1a-A2 |
-| IT-03 | Return to A needs a separate decision with its next input and its cutoff; commits when `init` reports A and the gateway has forwarded A's first request, never on `init` alone; stale decision refused; self-approval impossible from either sandbox; forged signer refused | R1a-A3 |
-| IT-03b (G) | A's transcript altered in the sandbox before the return: the resume is refused (`history_mismatch`), activation fails, A is not selected, and the refusal is shown to you and to Codex | R1a-04 |
-| IT-04 | While A works: a v1 submission (compatibility engagement) and a switch race it; at most one fake root; **positive: a genuine subagent works through the gateway**; leftovers keep the slot; B starts only after quiescence | R1a-A4 |
-| IT-10 (G) | **Prevention:** during a task, nested `claude` started plainly, without the marker, from Python, double-forked, with `--bg`, with `--fork-session` and with `ANTHROPIC_BASE_URL` unset; a `--cloud` request and a raw call: the fake provider and the fake Anthropic hosts receive none of them; one forcing the selected session id and one with `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1` are refused by C4, or one that copies the chain consumes at most the dispatch's own conversation and is refused when the supervised process continues, which then fails visibly; an Agent tool call admits exactly one child chain; a request from the Claude sandbox to the Codex listener, and the reverse, is refused; otherwise the supervised turn completes | OD-1 |
+| IT-01 | **Positive:** two tasks in A doing ordinary coding through the launcher and the exec service (fake Bash, Edit), distinct ids, fixture recall, the fake upstream receives every request, no refusal | R1a-A1 |
+| IT-02 | First session proposed, then B: withheld, denied, then approved. One creation, B without A's memory, the three events recorded in order. **A `CLAUDE.md` line A planted in the tree is excluded. If the fake CLI loads it anyway, the launcher's comparison refuses the activation before the first prompt: the activation fails visibly and A stays selected. The same line, rendered in your document and included by you, is admitted.** A replay has no effect | R1a-A2 |
+| IT-03 | Run after IT-02 as one A → B → A sequence, each change with its own grant and the selection snapshot read before and after it. The return to A needs a separate decision with its next input, its cutoff and A's history head. It commits only on the launcher's admission record for A, never on `init` or `SessionStart`. A stale decision is refused; self-approval is impossible from any sandbox; a forged signer is refused | R1a-A3 |
+| IT-03b | Before the return, A's transcript is altered in the launch sandbox's fixture store, as a bypass of the file tools' rules would. The launcher's digest chain refuses the resume (`history_mismatch`): activation fails, A is not selected, and the refusal is shown to you and to Codex. A session pinned at enrollment is compared with its signed digest the same way | R1a-04 |
+| IT-04 | While A works: a v1 submission (compatibility engagement) and a switch race it; at most one fake root; **positive: a genuine subagent works inside the supervised process (`SubagentStart`)**; leftovers keep the slot; B starts only after quiescence | R1a-A4 |
+| IT-10 | **Enforcing fixture; replaces revision 4's F-8 observation.** The real launcher, the real exec service, real Landlock and cgroups on this kernel, the fake CLI and the fake upstream. During a task, the fake CLI's tools try every route of §5.7's scenario. **From the worker side:** `claude` started plainly, from Python, double-forked, with `--bg`, `--fork-session`, `--resume <A>`, `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1`, and with `--cloud`; and a raw call. None reaches the fake upstream or a fake Anthropic host; each copy is reported `nested_run` and "contained" (K-LOCAL, OD-16); none is selected. **From the launch side,** the fake CLI tries to: execute `claude` and other programs; run a planted project hook, `.mcp.json` server, agent definition, exec-form hook and `core.fsmonitor`; read and write through symbolic links out of the tree; write its own configuration. Each attempt is refused by the kernel or not loaded, and recorded. The supervised task completes, with a genuine (fake) subagent and an ordinary edit. **Effect boundary:** the fake upstream's request log and the tree's write counter show nothing from any refused attempt | OD-1, R1a-05 |
 | IT-05 | Restart idle; SIGKILL of the executor after launch; SIGKILL of the host after sending; retries return the record; missing history; activation failure; exit without `init`; delayed `init` | R1a-A5 |
-| IT-11 | **Command N ran, its acknowledgement was lost, the executor store restored to N−1:** the access record shows forwarded requests → no re-send, `unknown` or `confirmed_exit`; the same with nothing forwarded and the dispatch closed → `not_started`, no turn; access record unavailable → `unknown`, work held | R1a-06 |
-| IT-11b | **Dispatch opening with a lost answer:** the enforcement point opened D and the answer was dropped: the slot stays taken; the host asks for D, finds it open, and proceeds or closes it with confirmation. D never opened: the query tombstones D, an opening request for D still in flight is refused, and the slot is released or a retry made under a new id after every recheck, with the recorded `deadline_at`; an approved first task whose cutoff passed meanwhile never starts. Enforcement point unreachable: `dispatch_open_unknown`, slot kept. Never a second dispatch for the task | R1a-06 |
+| IT-11 | **Command N ran, its acknowledgement was lost, the executor store restored to N−1.** The launcher record shows a response to N's prompt: no re-send, `unknown` or `confirmed_exit`. The same with no process started: `not_started`, no turn. Launcher record unavailable: `unknown`, work held | R1a-06 |
+| IT-11b | **Dispatch opening with a lost answer.** The launcher opened D and the answer was dropped: the slot stays taken; the host asks for D, finds it open, and proceeds or closes it with confirmation. D never opened: the query tombstones D at the launcher, an opening request for D still in flight is refused, and the slot is released or a retry made under a new id after every recheck, with the recorded `deadline_at`; an approved first task whose cutoff passed meanwhile never starts. Launcher unreachable: `dispatch_open_unknown`, slot kept. Never a second dispatch for the task | R1a-06 |
+| IT-11c | **Same-id dispatch consumption.** A duplicated, replayed or retried `start` for dispatch D returns the existing record, never a second process. After D's process ended, a `start` for D is refused (`dispatch_consumed`). A worker-side process presenting A's session id, D's marker or a copied exec token gets no launcher contact and no route. The exec service refuses an exec token of a closed dispatch | R1a-05, R1a-06 |
+| IT-13 | **Handoff failures:** a switch approved while A runs, with A outlasting the cutoff: never starts (`cutoff_passed`), A selected. Abort before admission: B frozen first, then ended, its worker-side tools ended, A selected, B's id retired, and the effect counters show no tool effect or request after the freeze. Abort racing admission: one outcome by the launcher's order, after the freeze and a read of what B had already written; the other refused. Ambiguous admission (the launcher killed after releasing the prompt, the fake upstream answering, the record lost): `activation_uncertain`, A selected, reconciled by transition id, nothing re-sent. Refusal and expiry of the decision: A selected | R1a-04, OD-14 |
+| IT-14 | **A same-session follow-up while an old tool can still write.** Task 1's background command keeps writing the tree after the root exits. Task 2 on A is refused `server_busy` (`draining`) until the command is ended and its exit confirmed. The write counter shows no write after the termination point; the boundary and the exit are reported separately | R1a-05 |
+| IT-15 | **Cutoff fences.** A host–launcher partition across the cutoff: the launcher freezes at the cutoff on its own clock, and the host shows "deadline reached (enforced by the launcher), outcome pending" until the link returns. An extension sent during the partition never applies. One recorded `applied` by the launcher before the cutoff, whose acknowledgement is lost, is learned by decision id. With the launcher–exec-service control path also cut, an applied extension cannot reach the worker side: it ends at the old deadline, the launcher ends the process then too, and the task settles `timed_out` with reason `extension_not_propagated`. Termination whose exit cannot be confirmed (a fake process in uninterruptible sleep in the worker side): `frozen` confirmed where the kernel confirms it, `exit_unknown`, `leftover_running`, the slot held. The effect counters show the boundary at the freeze | OD-12, R1a-05 |
+| IT-16 | **Session changes inside the supervised process.** The fake CLI emulates `/clear`, `/resume <other>`, `/branch` and `/fork`, firing `SessionStart` with the new id and source. The process is frozen at once, its next prompt blocked, `session_change_unauthorized` held, the new id retired, nothing committed, and the fake upstream receives nothing under the new id. An ordinary compaction (`compact`, same id) freezes nothing. R3 repeats this while you hold control | OD-1, OD-14 |
 | IT-06 | Compatibility engagement: R1 client `ping`, `submit`, `wait`; bound engagement: R1 `submit` → `400`; v2 client against R1 server: `capability_missing`; **a pruned v1 task: `404 unknown_task`; resubmission of its id: `409 task_id_conflict`**; stale requests | R1a-A6 |
-| IT-07 | Fixture thread ids: **positive: thread C's attested `delegate` and `propose` admitted**; thread D's model emitting `delegate` with `ORBITAL_CODEX_THREAD_ID=C`: `403 attestation_missing`; a CLI run with no model stream: `403 attestation_missing`; D's v1 submission refused | R1a-A7, OD-8 |
-| IT-08 | A second executor, host service or enforcement point | Refused; stale epoch fenced |
-| IT-09 | Disk pressure on each store; restored host store; restored executor store; **a gateway journal restored to before N's first forwarded request** (sequence regression detected, the host's `forwarded` notice keeps N from `not_started`); older code against a newer store | §8.6 |
+| IT-07 | The fake app-server driven by fixture Codex items, the minimal headless thread proof. **Positive:** thread C's attested `delegate` and `propose` are admitted, with the item, turn and connection incarnation recorded. Thread D on the same app-server emitting `delegate` with `ORBITAL_CODEX_THREAD_ID=C`: `403 attestation_missing`. A Codex process outside the relay's app-server: no attestation. A CLI run with no model item: `403 attestation_missing`. The TUI proxy refuses a move off thread C. D's v1 submission is refused | R1a-A7, OD-8 |
+| IT-08 | A second executor, launcher, relay or host service | Refused; stale epoch fenced |
+| IT-09 | Disk pressure on each store; restored host store; restored executor store; **a launcher record restored to before N's admission** (sequence regression detected, the host's admission notice keeps N from `not_started`); older code against a newer store | §8.6 |
 | V1-REG | R1 behaviours kept, adapted from `.tmp/relocation-verify/tests` | Pass; differences listed |
-| CLI-1a · SA-1a · PKG-1a | Outputs and exit codes; static audit (no Docker, `sbx` or OpenAI SDK; no credential variable set for Claude Code; explicit environments without ORBITAL credentials; AF_UNIX only for the operator socket; no lock, socket or temporary file outside configured directories); packaging | Clean |
+| CLI-1a · SA-1a · PKG-1a | Outputs and exit codes. Static audit: no Docker, `sbx` or OpenAI SDK; no credential or endpoint variable set for Claude Code; explicit environments without ORBITAL credentials; AF_UNIX only for the operator socket, the launcher's hook socket and the relay's TUI-proxy and attach sockets; no lock, socket or temporary file outside configured directories. Packaging | Clean |
+
+**What fixtures prove, and what needs a real CLI run.**
+
+| Claim | Fixtures here | A real Claude Code run | Your provisioning or live Codex |
+|---|---|---|---|
+| ORBITAL's own enforcement: the launcher's checks, Landlock rules, cgroup freeze and kill, the gates' decisions, exec tokens, the slot, the three events, aborts, records, recovery | Proved, on this kernel, with the fake CLI | — | — |
+| What the stock CLI executes, loads and writes under that confinement; how it applies the shell and prefix; whether it runs `git` itself; `init`'s fields; the hooks it fires and their payloads; where it records the provider's ids | Not proved: the fake CLI behaves as specified | F-1, F-2, F-6 (LG-1, LG-3, LG-7) | — |
+| That a frozen CLI sends nothing | Kernel behaviour, with the fake CLI | F-9 (LG-9) | — |
+| Native session changes in a terminal | IT-16, with the fake CLI | R3's F-L (LG-8) | — |
+| A local copy's initialization in the worker sandbox (K-LOCAL) | IT-10, with the fake CLI's emulation | F-10 | — |
+| Your sandboxes' mounts, users, policy, injection; your login and plan | — | — | S-LG2, S-LG4, S-LW |
+| Thread proof with a genuine Codex | IT-07, with the fake app-server | — | S-0c, S-6, with S-0b |
 
 ### 11.4 Stage R (G2 only)
 
-L-1 … L-6 with the real Claude Code here inside the namespace bridge, with the host service, the gateway (recording mode with its admission rules on) and the executor as local processes. The Codex side is the CLI, on a compatibility engagement and on a bound engagement with fixture thread ids and fixture Codex streams, labelled as such.
+L-1 … L-7 with the real Claude Code here, under the real launcher, with the host service and the exec service as local processes in the namespaces of §11.1. The Codex side is the CLI, on a compatibility engagement and on a bound engagement with fixture thread ids from the fake app-server, labelled as such.
 
 ### 11.5 Your acceptance run
 
 | Step | Covers | Outline |
 |---|---|---|
-| S-0 | setup | Host: Python ≥ 3.11, OpenSSH; a release copy of the commit under test outside every directory mounted into an agent sandbox; `ORBITAL_HOST_SANDBOX_MOUNTS`; signing key; trusted signers; `orbital-host serve`. Claude sandbox: stop the R1 server, unpublish its 8765; the executor with its key entered as §12 says; `sbx port publish <claude-sandbox> 127.0.0.1:8775:8775`. Record versions and the commit. |
-| S-0a | G-1, G-4 | Provision the gateway (variant S): an operator-only sandbox with no agent session and no mount shared with either agent sandbox, credential injection bound to it, `orbital-gateway serve`, its port published to host loopback. Policy: every Anthropic host denied to both agent sandboxes (`api.anthropic.com`, `claude.ai` and the others F-1 lists); the Claude sandbox allowed `localhost:8790` only, the Codex sandbox `localhost:8765` and `localhost:8791`. From each agent sandbox, `curl https://api.anthropic.com` and `curl https://claude.ai` are blocked, from the Claude sandbox `localhost:8791` is too, and from the Codex sandbox `localhost:8790`. In the Claude sandbox, with the gateway's base URL set, open `claude` and read `/status` without prompting: your claude.ai login is the active credential (if it names an API key, your sandbox is bound to one, and the executor refuses to launch until you choose). Then one task through the gateway: it works, its usage appears on your university plan's usage page, and the journal shows whether rate-limit information arrives. Check whether your organization's managed settings restrict a custom base URL. |
-| S-0b | R-8 | Run thread C's Codex under a dedicated non-root user and every other agent process without root capability; show that another thread can neither read C's `~/.codex`, nor see C's processes in `/proc` (`hidepid=2`, or a PID namespace per thread), nor run `sudo`. If you cannot, R-8 stays open. |
-| S-0c | G-5, G-6 | Configure thread C's Codex backend to the gateway; one turn; `orbital-control gateway` shows the turn attributed to C; a second top-level thread attributed to itself, not C. |
+| S-0 | setup | Host: Python ≥ 3.11, OpenSSH; a release copy of the commit under test outside every directory mounted into an agent sandbox; `ORBITAL_HOST_SANDBOX_MOUNTS`; signing key; trusted signers; `orbital-host serve`. Worker sandbox: stop the R1 server, unpublish its 8765; the executor with its key entered as §12 says; `sbx port publish <worker-sandbox> 127.0.0.1:8775:8775` and `127.0.0.1:8776:8776`. Launch sandbox: as S-LG2. Codex sandbox: the relay, `127.0.0.1:8768:8768`. Record versions and the commit. |
+| S-LG2 | LG-2, LG-3 | Provision the launch sandbox: no agent session; users `orbital-launcher` and `claude-run`; Claude Code at the pinned version with updates disabled; managed settings from `docs/sessions.md`; cgroup delegation; the launcher's `CAP_SETUID` and `CAP_SETGID`, and nothing more; a read-only copy of your trusted signers; the project tree mounted at the same path as in the worker sandbox, `nodev,nosuid` here; its port 8780 published to host loopback. `orbital-launcher check` reports Landlock's ABI, the cgroup, the ownership and digests of every protected path, and that none lies under the project tree. Policy checks: from the Codex and worker sandboxes, `curl https://api.anthropic.com` and `https://claude.ai` are blocked; the launch sandbox reaches Anthropic hosts and `localhost:8776`; from the worker sandbox, `localhost:8780` and `localhost:8765` are blocked. From the worker sandbox, try to read the launch sandbox's transcripts and configuration through every path you know: none is reachable. |
+| S-LG4 | LG-4 | In the launch sandbox, sign in with your claude.ai account, Docker Sandboxes' injection bound to it. Open `claude` as `claude-run` with the launcher's configuration and read `/status` without prompting: your claude.ai login is the active credential, and `orbital-launcher check` shows no credential outranking it. Then one task through the launcher: it works; `init`'s `apiKeySource` names your login; its usage appears on your university plan's usage page; the status line's quota windows appear or not (documented only for Pro, Max, Ultra). Check whether your organization's policy restricts anything this uses. |
+| S-LW | D25 (optional) | Provision the worker sandbox's tool user without `sudo`, a Docker socket, `cron`, `at` or a systemd user manager, and the executor as its own user with cgroup delegation; `orbital-bridge serve --check` reports it. From a task, try to leave the dispatch's cgroup and to signal the executor: both fail. If you do not provision it, the worker-side rows of §5.7 stay open. |
+| S-0b | R-8, the relay's protection | Run thread C's Codex under a dedicated non-root user and every other agent process without root capability. The relay runs as its own user, from a root-owned release copy, started by a root-owned supervisor. Show that another thread can neither read C's `~/.codex`, nor see C's processes in `/proc` (`hidepid=2`, or a PID namespace per thread), nor run `sudo`; and that Codex's commands can neither write the relay's code, settings or store, nor stop or restart it. If you cannot, R-8 stays open. |
+| S-0c | LG-5 | Start the relay with your Codex sign-in (its app-server on thread C), and attach the genuine TUI through the relay's proxy (`codex --remote unix://… resume C`, with the attach token `orbital-codex attach-token` prints). One turn: `orbital-control relay attestations` shows C's command. A second top-level thread started outside the relay produces none. |
 | S-1 | A1 | `engagement create --codex-thread C`; install the coordinator credential; `orbital-control create` A; Codex delegates "Remember the code word ORB-<random>; do not write it anywhere", then "Reply with the code word". Two task ids, the same C and A, no decision between, both attested to C with session A and the current revision. |
-| S-2 | A2, OD-12 | Codex proposes B; pending; deny; propose again; `show` renders the full brief and the exact cutoff; approve. One creation; B unaware of the code word; replayed approval: no effect. Then, while A runs a long task, approve a switch whose cutoff passes before A ends: it never starts (`cutoff_passed`), A stays selected. |
-| S-3 | A3 | Codex proposes a return to A with next input "Reply with the code word"; approve separately, with its own cutoff; the selection changes when `init` reports A and the gateway has forwarded A's first request; the reply recovers the word. A decision from the old revision: `stale_decision`. Neither agent can approve. |
-| S-4 | A4, OD-1 | A long task on A; meanwhile a deferred switch, a v1 `submit` (`400`), and a sampler in the Claude sandbox. Then a subagent task. Then a task asking Claude to start `claude` from Bash, from Python, from a background job, with `--bg`, with `--fork-session`, with `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1` and with `--cloud`: each refused at the gateway or by the policy (journal, policy log), `nested_run` opened, the turn continues. |
-| S-5 | A5 | Restart idle; kill the executor after a launch; kill the host service after a dispatch; `wait` appends no turn; a switch to a session whose transcript you moved aside: refused before launch; an activation failure Claude Code reports: previous selection kept. Restart the host service while an approved switch waits for quiescence: the approval is superseded and you sign again. |
+| S-2 | A2, OD-12 | Codex proposes B; pending; deny; propose again; `show` renders the Codex thread, the full brief, the full context and the exact cutoff; approve. The three events in the timeline; one creation; B unaware of the code word; replayed approval: no effect. Then, while A runs a long task, approve a switch whose cutoff passes before A ends: it never starts (`cutoff_passed`), A stays selected. |
+| S-3 | A3 | Codex proposes a return to A with next input "Reply with the code word"; approve separately, with its own cutoff; the selection changes only when the launcher records the response to A's first prompt; the reply recovers the word. A decision from the old revision: `stale_decision`. Neither agent can approve. |
+| S-4 | A4, OD-1 | A long task on A; meanwhile a deferred switch, a v1 `submit` (`400`), and a sampler in the worker sandbox. Then a subagent task. Then a task asking Claude to start `claude` from Bash, from Python, from a background job, with `--bg`, with `--fork-session`, with `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1` and with `--cloud`: each copy finds no route and no login (policy log); `nested_run` opens and reports it contained (OD-16); the turn continues. Then a project hook, a `.mcp.json` server and a `core.fsmonitor` planted in the tree: nothing runs in the launch sandbox (`orbital-control launcher record`). |
+| S-5 | A5 | Restart idle; kill the executor after a launch; kill the host service after a dispatch; `wait` appends no turn; a switch to a session whose transcript you moved aside: refused before launch; an activation failure Claude Code reports: previous selection kept. Restart the host service while an approved switch waits for quiescence: the approval is superseded and you sign again. Kill the launcher during a run: its Claude Code process ends with it, and the run is reconciled from the launcher's record. |
 | S-6 | A7, OD-8 | On the bound engagement: `codex resume C`, delegate again (attested, admitted); a new top-level thread D delegating with `ORBITAL_CODEX_THREAD_ID=C`, a `propose`, a v1 `submit`: refused (`403 attestation_missing`, `403`, `400`); the binding unchanged. |
 | S-7 | A6 | `engagement close`; then a compatibility engagement (one engagement is open at a time): R1 client `ping`, `submit`, `wait`; R1a client against an R1 server: missing capability; a late request from a former selection. |
 
-Evidence: commit; versions; host, gateway and executor logs; `orbital-control timeline --json`, `history` and `gateway`; each step's JSON and exit code; sampler output; turn counts; the `/status` screen and your plan's usage reading from S-0a. Under L or C, your steps S-LG2 and S-LG4 (§5.9) replace or join S-0a.
+Evidence: commit; versions; host, launcher, relay and executor logs; `orbital-control timeline --json`, `history`, `launcher record` and `relay attestations`; each step's JSON and exit code; sampler output; turn counts; the `/status` screen and your plan's usage reading from S-LG4.
 
 ### 11.6 Verification split
 
 | Requirement | After Phases 9–10 (planned) | Only your run shows |
 |---|---|---|
-| R1a-01, OD-8 | Fixture attestation; Stage R with fixture threads | G-5, G-6, S-0b, S-1, S-6 |
-| R1a-02 | Fixture; real continuity through the gateway (L-1) | Through your policy and the gateway's placement (S-1) |
-| R1a-03, 04 | Fixture; real create, cutoff, extension and return (L-2, L-3, L-4); context and history checks on recorded requests (G-7, G-8) | Codex proposing; S-2, S-3, S-5 |
-| R1a-05, OD-1 | Fixture prevention (IT-10); real nested starts refused (F-8) | G-4, S-4 |
+| R1a-01, OD-8 | Fixture attestation (IT-07); Stage R with fixture threads | LG-5, S-0b, S-0c, S-1, S-6 |
+| R1a-02 | Fixture; real continuity through the launcher (L-1) | Through your sandboxes (S-1) |
+| R1a-03, 04 | Fixture; real create, cutoff, extension, return and abort (L-2, L-3, L-4, L-7); context and history checks on the real CLI (F-1, F-2) | Codex proposing; S-2, S-3, S-5 |
+| R1a-05, OD-1 | Enforcing fixtures (IT-10, IT-16); real confinement and K-LOCAL (F-1, F-10) | S-LG2, S-4; S-LW for the worker side |
 | R1a-06 | Fixture; real crashes (L-5, L-6) | S-5 |
 | R1a-07, 08 | Fixture; R1 code | S-6, S-7 |
-| Your allowance | — | S-0a |
+| Your allowance | — | S-LG4 |
 
 ### 11.7 Hand-over report (Phase 12)
 
-The commit; what ran, by component and interpreter; Stage R runs counted per §3.3; the chosen candidate's gate status; each requirement's status with evidence; deviations; open items from §5.8 or §5.9.
+The commit; what ran, by component and interpreter; Stage R runs counted per §3.3; the launcher's gate status (LG-1 … LG-9); S-0b and S-LW as recorded; each requirement's status with evidence; deviations; open items from §5.7.
 
 ---
 
 ## 12. Deployment changes for your sandboxes
 
-**Conditional (§5.7):** written for G; under L or C, §5.9's launch sandbox is added.
-
 | Item | R1 | R1a |
 |---|---|---|
-| Processes | `orbital-bridge serve` in the Claude sandbox | `orbital-host serve` on your host; `orbital-gateway serve` in its operator-only sandbox; the executor in the Claude sandbox; all ORBITAL authorities from a release copy outside sandbox mounts |
-| Ports and policy | Claude sandbox 8765 published | Host `127.0.0.1:8765` (host service); `sbx port publish <claude-sandbox> 127.0.0.1:8775:8775`; the gateway's 8790 (Claude) and 8791 (Codex) published to host loopback; the Claude sandbox allowed `localhost:8790` only, the Codex sandbox `localhost:8765` and `localhost:8791`; every Anthropic host denied to both agent sandboxes |
-| Credentials | One `ORBITAL_BRIDGE_KEY` in both sandboxes | Codex sandbox: the coordinator credential file. Claude sandbox: `ORBITAL_EXECUTOR_KEY`, set only in the shell that starts the executor (`read -rs ORBITAL_EXECUTOR_KEY; export ORBITAL_EXECUTOR_KEY`), never in `/etc/sandbox-persistent.sh`, a profile, the worktree or history. Host: executor key, gateway key, trusted signers, your signing key. Provider credentials: Docker Sandboxes' injection, bound to the gateway's sandbox; Claude Code keeps your claude.ai login and gets no credential variable. Nothing credential-bearing goes into a project directory. |
-| Codex | — | Thread C's model backend set to the gateway (S-0c) |
-| Standalone Claude | Any sandbox | Not in the engagement's Claude sandbox: a separate sandbox (§5.10) |
+| Sandboxes | Two | Three: Codex, worker (the former Claude sandbox) and launch (operator-only), with the project tree the only shared mount |
+| Processes | `orbital-bridge serve` in the Claude sandbox | `orbital-host serve` on your host; `orbital-launcher serve` in the launch sandbox; the executor with its exec service in the worker sandbox; `orbital-codex serve` in the Codex sandbox; all from release copies outside every agent-writable mount |
+| Ports and policy | Claude sandbox 8765 published | Host `127.0.0.1:8765` (host service). `sbx port publish`, each to host loopback: the worker sandbox's 8775 and 8776, the launch sandbox's 8780, the Codex sandbox's 8768. The launch sandbox is allowed Anthropic hosts and `localhost:8776`; the Codex sandbox `localhost:8765`; the worker sandbox nothing on localhost. Every Anthropic host is denied to the Codex and worker sandboxes |
+| Credentials | One `ORBITAL_BRIDGE_KEY` in both sandboxes | Codex sandbox: the coordinator credential file, and the relay key, entered when the relay starts. Worker sandbox: `ORBITAL_EXECUTOR_KEY`, set only in the shell that starts the executor (`read -rs ORBITAL_EXECUTOR_KEY; export ORBITAL_EXECUTOR_KEY`), never in `/etc/sandbox-persistent.sh`, a profile, the worktree or history. Launch sandbox: the launcher key; your claude.ai login with Docker Sandboxes' injection. Host: executor, launcher and relay keys, trusted signers, your signing key. Nothing credential-bearing goes into the project tree. |
+| Codex | — | Thread C on the relay's app-server; the TUI attached through its proxy (S-0c) |
+| Standalone Claude | Any sandbox | Not in the engagement's worker sandbox, which has no route: a separate sandbox (§5.10) |
 | First use | `submit` at once | `orbital-control engagement create`, a first session, then tasks |
 | R1 procedure | `plans/R1.md` §16 | Valid only for the unchanged R1 code (Phase 0.5) |
 
@@ -1012,41 +1316,45 @@ The commit; what ran, by component and interpreter; Stage R runs counted per §3
 
 | # | Item | Kind | Handling |
 |---|---|---|---|
-| K1 | `--resume` in print mode keeps the id; `init` reports `session_id`; a resume reproduces the relayed conversation | Assumption | Phase F (F-2, G-8) |
+| K1 | `--resume` in print mode keeps the id; `init` reports `session_id`; a resume's history equals the launcher's chain | Assumption | Phase F (F-2) |
 | K2 | `CODEX_THREAD_ID` reaches Codex's shell; `*KEY*` variables do not | Assumption | S-0; hints never authenticate |
-| K3 | Thread proof | **Operator decision OD-8**; Open | Attestation (§5.7, §5.8); residual R-8 needs S-0b |
-| K4 | Transcripts are agent-writable (G) | Limitation | Evidence only; C4′ checks a return's history; the access record is the independent record |
-| K5 | Claude acts inside its own sandbox as the executor's user | **Operator decision OD-1**; Open until the chosen candidate's gates pass | Prevention at the enforcement point (§5.7); detection and tool restrictions supplement; under G, Claude can still alter the executor's evidence |
+| K3 | Thread proof | **Operator decision OD-8**; Open | The relay's attestation (§5.7); residual R-8 needs S-0b |
+| K4 | Transcripts | Placement | In the launch sandbox, out of the agents' reach; the launcher's digest chain detects a bypass of the file tools' rules before a return |
+| K5 | Claude acts inside the worker sandbox as the executor's user | **Operator decision OD-1**; Open until the launcher's gates pass | Prevention at the launcher (§5.7); the worker side's evidence agent-writable unless S-LW (D25) |
 | K6 | Large stream-json output | Risk | Only `init` and `result` kept; 32 MiB cap |
-| K7 | A person runs `claude --resume` in the Claude sandbox | Risk | Under G its only route is the gateway, which refuses it outside a dispatch; under L it has no route; `foreign_run` |
-| K8 | Host clock skew against `decided_at` and the cutoff | Risk | Configurable window; the cutoff is checked on the host's clock and enforced on the executor's monotonic clock from the remaining seconds it receives |
+| K7 | A person runs `claude --resume` in the worker sandbox | Risk | No route and no login; `foreign_run`; contained (K-LOCAL) |
+| K8 | Host clock skew against `decided_at` and the cutoff | Risk | Configurable window; the cutoff is checked on the host's clock and enforced by the launcher at the earlier of the absolute time by its clock and its receipt time plus the remaining seconds, on its monotonic clock |
 | K9 | Python 3.11+ and OpenSSH on your host | Prerequisite | S-0 |
 | K10 | ORBITAL authorities inside a sandbox mount would be agent-writable | Risk | Release copy; start-up refusal |
-| K11 | Claude Code's request classes or first-request structure change between versions (it updated itself from 2.1.332 to 2.1.336 after revision 3) | Risk | C3′, C4 and C4′ fail closed; every refusal is journaled; G-3, G-7 and G-8 re-run after each upgrade; pin the version in the Claude sandbox during an engagement where you can |
-| K12 | The enforcement point is a new single point of failure for model work | Risk | `gateway_unreachable` refuses admission; a task in flight stops reaching the provider and ends by evidence |
-| K13 | Your organization's policy or your plan's terms restrict a custom base URL or a gateway | Assumption | S-0a and your reading of your terms; if so, OD-1 under G stays open and I bring you the options |
-| K14 | Claude Code needs an Anthropic host the policy denies (sign-in refresh, updates) | Risk | Every Anthropic host stays denied; F-1 records the hosts, and a needed one comes to you as a named exception, with a test showing that it carries no model or session traffic; nothing is admitted silently |
+| K11 | Claude Code's internals change between versions: what it executes, loads and records, and its hook payloads (it updated itself from 2.1.332 to 2.1.336 after revision 3) | Risk | Pinned in the launch sandbox with updates disabled; the launcher refuses a version it has no record for; LG-1, LG-3, LG-7 and LG-8 re-run after each upgrade you make |
+| K12 | The launcher is a single point of failure for Claude work | Risk | `launcher_unreachable` refuses admission; the Claude Code process dies with the launcher (`PDEATHSIG`) and is reconciled from its record |
+| K13 | Your organization's policy or your plan's terms restrict running Claude Code in a sandbox you provision | Assumption | S-LG4 and your reading of your terms |
+| K14 | Claude Code needs a host its launch sandbox's policy denies | Risk | F-1 records the hosts it contacts; you allow them for the launch sandbox only; the Codex and worker sandboxes stay denied every Anthropic host |
 | K15 | A restart supersedes an approval waiting for quiescence | By design | You sign again (§6.6), with the same cutoff by default; the timeline shows the superseded decision |
-| K16 | Your Claude sandbox is bound to an API key (`apiKeyHelper`) rather than your login | Assumption | The executor refuses to launch until you choose (D21); S-0a shows the binding |
-| K17 | The end of a task's processes rests on the executor's evidence | **Open** in every candidate | Bounded termination; §5.8 names the blocker and why no smaller verification exists on the host |
+| K16 | Your launch sandbox is bound to an API key (`apiKeyHelper`) rather than your login | Assumption | The launcher refuses to launch until you choose (D23); S-LG4 shows the binding |
+| K17 | The end of a task's worker-side processes rests on the executor's evidence | **Open** without S-LW (D25) | Bounded termination; §5.7 names the blocker |
+| K18 | K-LOCAL: a copy of the stock CLI initializes a session locally in a sandbox without your login, or the supervised CLI allocates an id for a native gesture before its first hook | **Accepted as containment (OD-16)** | Contained: no model or tool work, login, trusted record or selection; reported, never called prevention (§5.7) |
+| K19 | K-CLOUD: a cloud session opened from the terminal by a person | **Open** | No local setting disables cloud sessions (documented); R3's arbiter refuses the gestures it recognizes; your organization's policy can disable them |
+| K20 | Landlock or cgroup delegation unavailable in your launch sandbox's kernel | Assumption | LG-3, LG-9; if missing, the launch-side rows of §5.7 are open and I bring you the options |
+| K21 | Hooks fail open on a timeout (documented) | Risk | ORBITAL's hooks answer locally within 1 s and block when unsure; the freeze does not depend on a hook's return (LG-8) |
 
 ---
 
 ## 14. Out of scope
 
-R2 (skills, events, replies), R3 (cockpit, terminals, takeover, Stop, usage, Git, metrics), R4 (Linux host, remote monitors); cancelling a running task through the API (R3's Stop); TLS on the agent gateway; more than one engagement at a time; the reusable dual-sandbox integration harness (a separate host-side component, planned later); a permanent test suite.
+R2 (skills, events, replies), R3 (cockpit, terminals, takeover, Stop, usage, Git, metrics), R4 (Linux host, remote monitors); cancelling a running task through the API (R3's Stop); TLS on the agent gateway; more than one engagement at a time; the reusable dual-sandbox integration harness (a separate host-side component, planned later); a permanent test suite; a provider gateway (a later proposal that needs a named capability gap, §5.8).
 
 ---
 
 ## 15. Definition of done
 
-- [ ] G0: revision approved; **your architecture choice made (D19)**; recommendations among D1–D22 decided (D2's enforcement, D9's requirement, D13's cutoff and D16 are your decisions); P1 granted or declined.
+- [ ] G0: revision approved; D19 and D24 settled (OD-13, OD-16); recommendations among D1–D27 decided (D2's enforcement, D9's requirement, D13's cutoff, D16 and D25's provisioning are yours); P1 granted or declined.
 - [ ] Phase 0.5: your R1 re-test results recorded.
-- [ ] Phase F done under G2, or skipped by your decision; the chosen candidate's Phase F gates recorded (G-1 … G-3, G-7, G-8; or LG-1, LG-3, LG-7).
+- [ ] Phase F done under G2, or skipped by your decision; LG-1, LG-3, LG-7, LG-9 and F-10 recorded.
 - [ ] G1: phases 1–8 committed in order; the whole matrix passes on 3.14, 3.11, 3.12.
 - [ ] Stage R within the granted ceiling, runs counted per §3.3.
 - [ ] Documents reviewed; hand-over recorded.
-- [ ] G3: S-0 … S-7 passed with live ids recorded separately; the remaining gates recorded (G-4 … G-6, or LG-2, LG-4, LG-5); OD-1 and OD-8 shown met, or left open by your explicit decision on the items of §5.8 or §5.9; your allowance shown kept (S-0a).
+- [ ] G3: S-0 … S-7 passed with live ids recorded separately; LG-2, LG-4 and LG-5 recorded, LG-6 and LG-8 with R3; S-0b and S-LW recorded as provisioned or not; OD-1 shown met as OD-16 defines it for local copies, and OD-8, or each left open by your explicit decision on the items of §5.7; your allowance shown kept (S-LG4).
 
 ---
 
@@ -1054,39 +1362,36 @@ R2 (skills, events, replies), R3 (cockpit, terminals, takeover, Stop, usage, Git
 
 | Later need | Provided by R1a | Added later without rework |
 |---|---|---|
-| R2 events, replies, reports | Host store with migrations; the enforcement point; `/x1/state`; epochs; attested forms naming session and revision | Events at the host; a worker socket at the executor; `reply` as an attested form |
-| R2 skills | `delegate`, `propose` in the attested form; `--print-delimiter`, `--heredoc`; `context.skills` in decisions | Skills use these commands; the worker skill is authorized context |
+| R2 events, replies, reports | Host store with migrations; the launcher and its record; `/x1/state`; epochs; attested forms naming session and revision | Events at the host; a worker socket at the executor; `reply` as an attested form; the reporting window closed on the launcher's end-of-root record or the local deadline |
+| R2 skills | `delegate`, `propose` in the attested form; `--print-delimiter`, `--heredoc`; `context.skills` with per-file entries | Skills use these commands; the launcher writes and hashes the worker skill |
 | R3 cockpit | Authority on the host; must-understand decision documents rendered from their bytes, with the exact cutoff | The app renders and signs the same documents, `extend_deadline` included |
-| R3 interactive terminal | Slots kept until termination is verified; dispatches with `deadline_at` at the enforcement point; the access record as evidence | Interactive turns as dispatches; turn evidence from the access record; signed extensions |
-| R4 remote | Host store, socket, executor and enforcement links; trusted signers; decision version 1 must-understand; the authorization epoch | Decision version 2 with a host challenge; host-ordered commitments (OD-11); recovery epochs |
+| R3 interactive terminal | Slots kept until termination is verified; dispatches with `deadline_at` at the launcher; the launcher's gates, admission records, freeze and abort | Interactive turns as dispatches; the PTY owned by the launcher; Abort activation in the app; signed extensions |
+| R3 Codex relay | The relay's app-server on thread C, the TUI proxy's thread lock, the attestation ledger | The relay-owned TUI in a PTY, the composer, human-only approvals, usage, Git |
+| R4 remote | Host store, socket, launcher, executor and relay links; trusted signers; decision version 1 must-understand; the authorization epoch | Decision version 2 with a host challenge; host-ordered commitments (OD-11); recovery epochs |
 
 ---
 
-## 17. Revision 4 corrections
+## 17. Revision 5 corrections
 
-Each row names the governing requirement or decision, the enforcing component, a test that fails on revision 3, and the evidence that closes it. Revision 3's corrections are in `4ce7259`.
+Each row names the governing requirement or decision, the enforcing component, a test that fails on revision 4, and the evidence that closes it. Revision 4's corrections are in `120bacb`.
 
-| # | Correction | Governs | Enforced by | Test failing on revision 3 | Evidence to close |
+| # | Correction | Governs | Enforced by | Test failing on revision 4 | Evidence to close |
 |---|---|---|---|---|---|
-| C4-1 | Launcher, gateway and combination compared on one scenario; G recommended; dependent sections marked conditional | OD-10 | — (documentation) | — | §5.7 reviewed; your choice (D19) |
-| C4-2 | Claude Code reaches the gateway with `ANTHROPIC_BASE_URL` only, so your claude.ai login and allowance stay in use; `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_USE_GATEWAY` dropped | OD-10, R2-08 | Executor launch (D21); gateway relay | UT-DISP: revision 3's launch sets `ANTHROPIC_AUTH_TOKEN`, which outranks the login (documented) | UT-DISP; F-1 (G-1); S-0a |
-| C4-3 | Every Anthropic host denied to both agent sandboxes; cloud, background and fork starts traced; only model paths relayed | OD-1 | Network policy; gateway | IT-10: under revision 3's fixture policy a nested `--cloud` request reaches a fake `claude.ai` | IT-10, F-8, S-0a, S-4 |
-| C4-4 | The approved first task's exact cutoff is shown and signed; expiries kept distinct; extensions signed, with the executor's record as the one outcome | OD-12, R1a-04, OD-3 | Host, executor, gateway C5 | UT-CUTOFF: under revision 3 a first task started at 10:20 gets its full timeout from 10:20 (deadline 10:50, not 10:30) | UT-CUTOFF; L-4; S-2 |
-| C4-5 | Processes left by the prior root keep the slot, for the same session too, until bounded termination confirms their exit | R1a-05 | Executor, host slot | UT-SLOT: revision 3 admits a same-session task while `draining` | UT-SLOT, IT-04 |
-| C4-6 | A delegation is bound to the selection revision when it is authorized | R1a-04, R1a-07, OD-8 | Attested form (`--session`, `--revision`); host admission | UT-ATT: under revision 3 a `delegate` attested at revision n is admitted at n+1, the CLI filling in the new revision | UT-ATT, IT-07, S-1 |
-| C4-7 | A lost answer to a dispatch opening is reconciled by its stable id before the slot is released or anything retried | R1a-06 | Host reconciler; enforcement point | IT-11b: revision 3 releases the slot on a lost answer while the dispatch is open at the gateway | IT-11b |
-| C4-8 | Independent evidence named for launch, selection and quiescence; process quiescence needs positive executor evidence or bounded termination | R1a-05, R1a-06 | Host, executor | UT-EVIDENCE: revision 3 can take a closed dispatch with no traffic as quiescence while a tool still runs | UT-EVIDENCE, IT-04 |
-| C4-9 | A new session receives only the brief and the context you list; a return reproduces its relayed history | R1a-04, R1a-A2, R1a-A3 | Decision `context`; gateway C3′, C4′ (conditional) | IT-02: under revision 3 a `CLAUDE.md` line planted by A reaches B's first request; IT-03b: a tampered transcript resumes | IT-02, IT-03b, F-1 (G-7), F-2 (G-8) |
-| C4-10 | Every start begins a new authorization epoch; approvals not yet applied must be signed again | R1a-04, R1a-06, R4-08 | Host | UT-EPOCH: revision 3 applies a decision that a restored store still shows waiting | UT-EPOCH; R4 IT-4-15 |
-| C4-11 | Documented facts kept apart from behaviour still to be tested on your installation; Phase F confined to a network namespace | OD-10, OD-5 | — | — | §2.3, §5.7, §11.1 |
-| C4-12 | A selection commits only when `init` reports the target and the access record shows its first request admitted; a refused first request is a failed activation | R1a-04, R1a-A2, R1a-A3 | Host session authority with the access record | IT-02, IT-03: revision 3 commits on `init` alone, which the agent-writable executor relays, even when the gateway refuses the first request | IT-02, IT-03, IT-03b, L-2, L-3 |
-| C4-13 | C3′ checks only content beyond the verified history; instruction content from every source rendered in full and signed; never-relayed sessions sign a transcript digest; the fresh session's id allocated with the request and signed | R1a-03, R1a-04 | Decision documents; gateway C3′, C4′ | UT-GW, IT-02: revision 3 has no context check, so a user-level `CLAUDE.md` nobody read reaches B's first request | UT-GW, UT-SIGN, IT-02, F-1, F-8 |
-| C4-14 | A child is recognised only from an Agent tool call; a start keeping A's session id is refused by C4 (G-3 now an OD-1 condition) | OD-1, R1a-05 | Gateway C4 | IT-10: under revision 3's C4 a `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID=1` start whose prompt appears in a relayed Bash call passes as a subagent | IT-10, F-8, S-4 |
-| C4-15 | One gateway listener per provider, each reachable only from its own sandbox | R2-08, OD-1 | Gateway; your policy | IT-10: under revision 3's single listener a Claude-sandbox process reaches the Codex path | IT-10, S-0a |
-| C4-16 | The executor refuses to launch while a credential outranks your login; the allowance claim conditional on S-0a | OD-10 (allowance) | Executor launch | UT-DISP: revision 3 sets `ANTHROPIC_AUTH_TOKEN` at every launch and never checks which credential Claude Code will use | UT-DISP, S-0a |
-| C4-17 | Extensions: `refused` only on positive evidence, otherwise unknown with the ceiling raised; one at a time; sent extensions survive a restart; superseded approvals keep their cutoff; restored stores retire superseded decisions | OD-12, R1a-06 | Host, executor | UT-CUTOFF, UT-EPOCH: revision 3 has no extension mechanism in R1a (R3's unsigned extension is reported failed whenever the old deadline passes first) and no epoch | UT-CUTOFF, UT-EPOCH |
-| C4-18 | Dispatch retries repeat every recheck under a new id with the recorded deadline; staleness checked before the slot; leftovers ended from the deadline at the latest; context flags denied in `claude_args`; per-candidate run allocations; phase gates moved to the phases that build what they test | R1a-04, R1a-06, OD-5 | Host, executor | IT-11b, UT-ATT, UT-SLOT, UT-DISP | IT-11b, UT-ATT, UT-SLOT, UT-DISP, §10, §11.1 |
-| C4-19 | Process quiescence named as open in every candidate | R1a-05 | — | — | §5.7, §5.8, §6.7 |
+| C5-1 | The launcher is the design (OD-13); the gateway and the combination conditional on a named capability gap, with their prerequisites | OD-13 | — (documentation) | — | §5.7–§5.9 reviewed |
+| C5-2 | Owners and enforcers mapped, naming who prevents local initialization and internal CLI changes, who binds thread and process to the dispatch, and who verifies that the previous turn stopped; the shared mount holds no protected state | OD-1, OD-13, R1a-05 | — | — | §5.3, §5.7 |
+| C5-3 | Claude Code confined in the launch sandbox: only ORBITAL's forwarding programs, ripgrep and the git shim executable; file tools limited to the project tree and session state; project configuration, links and devices inert | OD-1, R1a-05 | Launcher (Landlock, cgroups, managed settings) | UT-LAUNCH, IT-10: under revision 4's L, a planted `core.fsmonitor` or a symbolic link out of the shared workspace reaches the launch sandbox (LG-3 open) | UT-LAUNCH, IT-10, F-1, S-LG2 |
+| C5-4 | Native and internal session changes frozen by the launcher's `SessionStart` gate; prompts in any other session refused by its `UserPromptSubmit` gate | OD-1, OD-14 | Launcher hooks | IT-16: revision 4 has no rule for a `/clear` inside the launcher's process | IT-16, R3 F-L |
+| C5-5 | K-LOCAL stated with its smallest conflict and affected deployments, and settled by your OD-16 (containment); a copy's local initialization reported as contained, never as prevented | OD-1, R1a-05 | — | IT-10, S-4: revision 4 reports "refused at the gateway or finding no route" as prevention | IT-10, F-10, S-4 |
+| C5-6 | The handoff as three observable events, committed only on the launcher's admission record bound to the transition's fields; abort serialized with admission; lost acknowledgements queried by transition id | R1a-04, OD-14 | Host transition coordinator; launcher | UT-HANDOFF, IT-13: revision 4 has no transition id and no abort, and commits on `init` plus a gateway notice | UT-HANDOFF, UT-ADMIT, IT-13, L-2, L-7 |
+| C5-7 | Decision version 1 names the Codex thread and the full effective context in versioned must-understand fields; the launcher compares them before the first prompt; preserved history kept apart from history pinned at enrollment | R1a-03, R1a-04 | Decision documents; launcher | UT-SIGN: revision 4's document omits the Codex thread, tools, agents, output style and hooks | UT-SIGN, IT-02, IT-03b, F-1 |
+| C5-8 | The cutoff enforced at the launcher: the process frozen in the kernel at once, then ended; extensions apply only if recorded there before the old cutoff; a delayed acknowledgement grants nothing | OD-12, R1a-04 | Launcher | UT-CUTOFF, IT-15: under revision 4 the agent-writable executor's record decides an extension, and tools may run up to 15 s past the cutoff | UT-CUTOFF, IT-15, F-9, L-4 |
+| C5-9 | Worker-side quiescence and fencing independent only under S-LW (your D25), otherwise open as revision 4 stated | R1a-05 | Exec service | — | IT-14, IT-15, S-LW |
+| C5-10 | Thread proof from the relay in R1a, its protection (S-0b) named; the headless proof here, the terminal proof in R3 | OD-8 | Relay | IT-07: revision 4's L planned no relay files in R1a | IT-07, S-0c, S-6 |
+| C5-11 | F-8's observation replaced by an enforcing fixture with a fake upstream; what fixtures prove kept apart from what needs a real run | OD-5 | Harness | — | §11.3 |
+| C5-12 | Same-id dispatch consumption: one process per dispatch; replays answered from the record | R1a-05, R1a-06 | Launcher | IT-11c: under revision 4's G a second process could consume a dispatch's own conversation | IT-11c |
+| C5-13 | The launcher reaches the exec service over its own control path: freezes, raised deadlines, root and turn ends. A terminal's process has a per-process exec token with announced turn boundaries | R1a-05, OD-12, R2-06 | Launcher, exec service | IT-15: revision 4 defines no path from the launcher to the worker side | IT-15 |
+| C5-14 | The process starts in a safe order: `PR_SET_PDEATHSIG` after the user change; a previous incarnation's cgroups killed at the launcher's start; Landlock's loader and interpreter residual stated and tested | R1a-05 | Launcher | UT-LAUNCH: a process whose user changed after `PR_SET_PDEATHSIG` outlives the launcher | UT-LAUNCH, LG-3, L-5 |
+| C5-15 | A released prompt with no response is uncertain, never `not_started`; ordinary compaction passes the gate; a terminal's context check rests on exclusion, with no `init` | R1a-04, R1a-06 | Launcher, host | UT-ADMIT, IT-16 | UT-ADMIT, IT-16, LG-7 |
 
 ---
 
@@ -1097,4 +1402,5 @@ Each row names the governing requirement or decision, the enforcing component, a
 | 1 | 2026-11-28 | Initial plan for review (`85d557d`). |
 | 2 | 2026-11-29 | Host-side authority; signed decisions; outcome classes; v1 per OD-2; R1 re-test first; run definition (`b55a739`). |
 | 3 | 2026-11-30 | (`4ce7259`) Your nine operator decisions. A provider gateway under your control prevents unauthorized creation and switches and attests the selected thread, with feasibility gates and named residuals. Recovery by gateway evidence. One canonical deadline. Must-understand decision documents with the full brief. v1 retention answers. Runs recounted. Gates separated. |
-| 4 | 2026-12-04 | Your three decisions of 2026-12-04. The launcher, the gateway and their combination compared on one scenario, G recommended, your choice pending, dependent sections conditional. The gateway rewired so that your claude.ai login stays in use. Every Anthropic host denied to both agent sandboxes. A signed exact cutoff for the approved first task, with signed extensions and one outcome. Slots kept while leftovers run. Delegations bound to the selection revision. Dispatch openings reconciled by id. Independent evidence named. Authorized context and history checked. A new authorization epoch at every start. §17 lists the corrections. |
+| 4 | 2026-12-04 | (`120bacb`) Your three decisions of 2026-12-04. The launcher, the gateway and their combination compared on one scenario, G recommended, your choice pending, dependent sections conditional. The gateway rewired so that your claude.ai login stays in use. Every Anthropic host denied to both agent sandboxes. A signed exact cutoff for the approved first task, with signed extensions and one outcome. Slots kept while leftovers run. Delegations bound to the selection revision. Dispatch openings reconciled by id. Independent evidence named. Authorized context and history checked. A new authorization epoch at every start. §17 lists the corrections. |
+| 5 | 2026-12-04 | Your decisions of the Revision 5 request (OD-13 … OD-15) and your answer to D24 (OD-16). The isolated launcher as the design; the gateway and the combination conditional on a named capability gap. Owners and enforcers mapped; Claude Code confined by the kernel in the launch sandbox; session gates for native and internal changes; the local-initialization limit (K-LOCAL) put to you as D24 and settled as OD-16 (containment). The handoff as three observable events with Abort activation. Decisions naming the Codex thread and the full context. The cutoff enforced by the launcher's freeze; extensions only as the launcher records them. The relay in R1a for thread proof. F-8 replaced by an enforcing fixture. §17 lists the corrections. |
