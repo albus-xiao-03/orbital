@@ -1,0 +1,168 @@
+"""The agent gateway's routes: R1's ``/v1/`` and the continuity-aware ``/v2/`` (R1a section 7.2).
+
+Every request is authenticated with the open engagement's coordinator credential under R1's
+scheme. ``/v1/`` documents keep R1's exact shape: an error carries an R1 code (the v2 code's
+:attr:`~orbital_core.bridges.models.error_code.ErrorCode.v1_equivalent`) and nothing else, and a
+record is R1's. ``/v2/`` errors add ``reason`` where a state refines the code.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
+
+from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.task_request import TaskRequest
+from orbital_core.bridges.models.utils import format_time, is_task_id
+from orbital_core.bridges.server.json_request_handler import (
+    JsonRequestHandler,
+    Reply,
+    Request,
+    RequestError,
+)
+from orbital_core.bridges.server.utils import health_document
+from orbital_core.bridges.utils import (
+    CAPABILITIES_PATH,
+    HEALTH_PATH,
+    SELECTION_PATH,
+    SESSIONS_PATH,
+    TASKS_PATH,
+    TRANSITIONS_PATH,
+    V2_TASKS_PATH,
+    path_segments,
+    task_id_from_path,
+)
+from orbital_core.host.session_authority import (
+    MAX_EXECUTION_TIMEOUT_SECONDS,
+    AuthorityError,
+    SessionAuthority,
+    TaskSubmission,
+)
+
+if TYPE_CHECKING:
+    from orbital_core.host.agent_server import AgentServer
+
+MAX_PAGE = 500
+
+
+class AgentRequestHandler(JsonRequestHandler):
+    """Routes of the agent gateway."""
+
+    @property
+    def authority(self) -> SessionAuthority:
+        return cast("AgentServer", self.server).authority
+
+    def route(self, request: Request) -> Reply:
+        # R1's routes match the whole target, query included, exactly as R1 does.
+        target = request.target
+        if target == HEALTH_PATH:
+            self.require_method(request, "GET")
+            return Reply(200, health_document())
+        if target == TASKS_PATH:
+            self.require_method(request, "POST")
+            return self._submit_v1(request)
+        v1_task = task_id_from_path(target)
+        if v1_task is not None:
+            self.require_method(request, "GET")
+            return self._status_v1(v1_task)
+        try:
+            return self._route_v2(request)
+        except AuthorityError as exc:
+            extra = {"reason": exc.reason} if exc.reason is not None else None
+            raise RequestError.of(exc.code, exc.message, task_id=exc.task_id, extra=extra) from None
+
+    def _route_v2(self, request: Request) -> Reply:
+        path = request.path
+        authority = self.authority
+        if path == CAPABILITIES_PATH:
+            self.require_method(request, "GET")
+            return Reply(200, authority.capabilities())
+        if path == SELECTION_PATH:
+            self.require_method(request, "GET")
+            return Reply(200, authority.snapshot().to_dict())
+        if path == SESSIONS_PATH:
+            self.require_method(request, "GET")
+            return Reply(200, authority.sessions_document())
+        if path == TRANSITIONS_PATH:
+            self.require_method(request, "GET")
+            after = request.query_int("after", 0, minimum=0, maximum=2**53)
+            limit = request.query_int("limit", 100, minimum=1, maximum=MAX_PAGE)
+            return Reply(200, authority.transitions_document(after, limit))
+        if path == V2_TASKS_PATH:
+            self.require_method(request, "POST")
+            try:
+                submission = TaskSubmission.from_dict(request.json())
+            except ValueError as exc:
+                raise RequestError(
+                    400, ErrorCode.INVALID_REQUEST, f"Invalid task request: {exc}."
+                ) from None
+            record, created = authority.submit_task(submission, request.key)
+            return Reply(202 if created else 200, record.to_dict())
+        task = path_segments(path, V2_TASKS_PATH + "/")
+        if task is not None and len(task) == 1:
+            self.require_method(request, "GET")
+            if not is_task_id(task[0]):
+                raise RequestError(
+                    400,
+                    ErrorCode.INVALID_REQUEST,
+                    "The task id in the path is not a canonical, lowercase UUID version 4.",
+                )
+            return Reply(200, authority.task(task[0]).to_dict())
+        raise self.unknown_route(request)
+
+    # --- R1's routes ----------------------------------------------------------------------
+
+    def _submit_v1(self, request: Request) -> Reply:
+        try:
+            task = TaskRequest.from_dict(request.json())
+        except RequestError:
+            raise
+        except ValueError as exc:
+            raise RequestError(
+                400, ErrorCode.INVALID_REQUEST, f"Invalid task request: {exc}."
+            ) from None
+        if task.execution_timeout_seconds > MAX_EXECUTION_TIMEOUT_SECONDS:
+            raise RequestError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "execution_timeout_seconds exceeds this server's maximum of "
+                f"{MAX_EXECUTION_TIMEOUT_SECONDS} s.",
+                task_id=task.task_id,
+            )
+        submission = TaskSubmission(
+            task_id=task.task_id,
+            prompt=task.prompt,
+            execution_timeout_seconds=task.execution_timeout_seconds,
+            api=1,
+        )
+        try:
+            record, created = self.authority.submit_task(submission, request.key)
+        except AuthorityError as exc:
+            raise _v1_error(exc) from None
+        return Reply(202 if created else 200, record.to_v1_result().to_dict())
+
+    def _status_v1(self, task_id: str) -> Reply:
+        if not is_task_id(task_id):
+            raise RequestError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "The task id in the path is not a canonical, lowercase UUID version 4.",
+            )
+        record = self.authority.store.task(task_id)
+        if record is None:
+            started = format_time(self.authority.epoch.started_at)
+            raise RequestError(
+                404,
+                ErrorCode.UNKNOWN_TASK,
+                f"This server instance, started at {started}, has no record of task "
+                f"{task_id}. If the task was submitted before then, the server has restarted "
+                f"since and the bridge does not know its outcome.",
+                task_id=task_id,
+            )
+        return Reply(200, record.to_v1_result().to_dict())
+
+
+def _v1_error(exc: AuthorityError) -> RequestError:
+    """A refusal in R1's terms: its R1 code, that code's status, and no v2 fields."""
+    code = exc.code.v1_equivalent
+    status = code.http_status
+    return RequestError(500 if status is None else status, code, exc.message, task_id=exc.task_id)
