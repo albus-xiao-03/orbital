@@ -1,186 +1,216 @@
-"""Supervision of one child process: stdin, bounded capture, deadline and confirmed termination."""
+"""The process runner: how the exec service starts one tool command (plan R1a 5.3, D17, D18).
+
+Every command starts through the pre-exec helper (:mod:`.utils.process_runner`) in a session
+of its own, with an explicit environment, standard input from ``/dev/null``, its output on two
+pipes the exec service reads, and the umask ``002`` (what it creates in the project stays
+writable to the project's group). The helper reads its spec from a pipe and reports on another
+whether the program was executed; :meth:`ProcessRunner.start` returns once it knows.
+
+The runner keeps the pids of the children it started until their status was collected, so the
+reaper of inherited orphans (:mod:`orbital_core.bridges.server.tool_tree`) never takes one.
+"""
 
 from __future__ import annotations
 
-import signal
+import contextlib
+import json
+import os
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
-from orbital_core.bridges.executor.process_output import ProcessOutput
 from orbital_core.bridges.executor.utils.process_runner import (
-    descendants,
-    drain_bounded,
-    drain_tail,
-    feed_stdin,
-    has_exited,
-    is_alive,
-    kill_tracked,
+    STATUS_READY,
+    HelperFailure,
+    bootstrap,
+    helper_failure,
+    read_status,
     signal_group,
+    start_ticks,
 )
+
+CHILD_UMASK = 0o002
+START_TIMEOUT_SECONDS = 30.0
+REAP_TIMEOUT_SECONDS = 5.0
+# A spec this small fits the pipe's buffer and is written at once; a larger one by a thread.
+DIRECT_SPEC_BYTES = 32 * 1024
+
+
+class StartError(Exception):
+    """The command's program did not run; :attr:`failure` names the helper's step."""
+
+    def __init__(self, failure: HelperFailure) -> None:
+        super().__init__(f"{failure.step}: {failure.error}")
+        self.failure = failure
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """One command: its program and arguments, environment, working directories (the first
+    the tool user may enter), its user and its cgroup leaf."""
+
+    argv: tuple[str, ...]
+    environment: Mapping[str, str]
+    directories: tuple[Path, ...]
+    uid: int
+    gid: int
+    groups: tuple[int, ...]
+    change_user: bool
+    cgroup: Path | None = None
+
+
+class RunningTool:
+    """A command whose program the helper executed."""
+
+    def __init__(
+        self, process: subprocess.Popen[bytes], ticks: int | None, started_monotonic: float
+    ) -> None:
+        self.process = process
+        self.start_ticks = ticks
+        self.started_monotonic = started_monotonic
+
+    @property
+    def pid(self) -> int:
+        return self.process.pid
+
+    @property
+    def stdout(self) -> IO[bytes]:
+        return _stream(self.process.stdout)
+
+    @property
+    def stderr(self) -> IO[bytes]:
+        return _stream(self.process.stderr)
+
+    def poll(self) -> int | None:
+        return self.process.poll()
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        """The exit status once collected, ``None`` if *timeout* passed first."""
+        try:
+            return self.process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def signal_group(self, signal_number: int) -> str:
+        """Signal the command's session (its process group, which its pid names)."""
+        return signal_group(self.pid, signal_number)
+
+
+def _stream(stream: IO[bytes] | None) -> IO[bytes]:
+    if stream is None:  # pragma: no cover - both pipes are always requested
+        raise ValueError("the command has no such pipe")
+    return stream
 
 
 class ProcessRunner:
-    """Runs one child process and guarantees it is gone before :meth:`run` returns.
+    """Starts tool commands through the pre-exec helper (one at a time per call; thread-safe)."""
 
-    The child gets its own session (``start_new_session``), its stdin is fed by a writer
-    thread, and stdout and stderr are drained by reader threads (stdout bounded, stderr keeping
-    its tail). While it runs, its descendants are tracked through ``/proc`` because Claude Code
-    runs tool processes in their own sessions, outside its process group.
+    def __init__(self, *, python: str, release_dir: Path, umask: int = CHILD_UMASK) -> None:
+        self.python = python
+        self.release_dir = release_dir
+        self.umask = umask
+        self._children: set[int] = set()
+        self._lock = threading.Lock()
 
-    On the deadline or on :meth:`cancel` the whole tree is terminated (plan section 10):
-    snapshot the descendants, ``SIGTERM`` the process group, wait a grace period, then
-    ``SIGKILL`` the group and every tracked descendant still alive, reap the process and
-    re-check the descendants. Only then are ``timed_out`` / ``cancelled`` reported.
+    @property
+    def lock(self) -> threading.Lock:
+        """Held while a child is created and registered; the orphan reaper takes it too."""
+        return self._lock
 
-    This relies on Linux ``/proc``. A runner serves a single :meth:`run`.
-    """
+    def children(self) -> frozenset[int]:
+        """The pids of the children whose status is still to be collected (take :attr:`lock`
+        first)."""
+        return frozenset(self._children)
 
-    def __init__(
-        self,
-        *,
-        stdout_limit: int = 32 * 1024 * 1024,
-        stderr_limit: int = 64 * 1024,
-        grace_seconds: float = 5.0,
-        poll_seconds: float = 0.2,
-        scan_seconds: float = 1.0,
-        pipe_grace_seconds: float = 2.0,
-        confirm_seconds: float = 2.0,
-    ) -> None:
-        self._stdout_limit = stdout_limit
-        self._stderr_limit = stderr_limit
-        self._grace = grace_seconds
-        self._poll = poll_seconds
-        self._scan = scan_seconds
-        self._pipe_grace = pipe_grace_seconds
-        self._confirm = confirm_seconds
-        self._cancel = threading.Event()
+    def release(self, tool: RunningTool) -> None:
+        """Forget a child whose status was collected."""
+        with self._lock:
+            self._children.discard(tool.pid)
 
-    def cancel(self) -> None:
-        """Ask the current (or imminent) :meth:`run` to terminate the process tree."""
-        self._cancel.set()
-
-    def run(
-        self,
-        argv: Sequence[str],
-        *,
-        stdin: bytes,
-        cwd: Path,
-        env: Mapping[str, str],
-        timeout_seconds: float,
-    ) -> ProcessOutput:
-        """Run *argv* to completion, the deadline, or cancellation; never leave it running."""
-        started = time.monotonic()
-        if self._cancel.is_set():
-            return ProcessOutput(None, b"", b"", 0.0, cancelled=True)
+    def start(self, spec: ToolSpec) -> RunningTool:
+        """Start *spec*'s program; raises :class:`StartError` naming the step that failed."""
+        status_read, status_write = os.pipe()
+        spec_read, spec_write = os.pipe()
+        document = {
+            "status_fd": status_write,
+            "cgroup": None if spec.cgroup is None else str(spec.cgroup),
+            "change_user": spec.change_user,
+            "uid": spec.uid,
+            "gid": spec.gid,
+            "groups": list(spec.groups),
+            "parent_pid": os.getpid(),
+            "cwd": [str(directory) for directory in spec.directories],
+            "argv": list(spec.argv),
+        }
+        data = json.dumps(document, ensure_ascii=False).encode("utf-8")
+        argv = [self.python, "-I", "-c", bootstrap(self.release_dir), str(spec_read)]
         try:
-            # argv comes from the server configuration, never from a shell string or a prompt.
-            process = subprocess.Popen(  # noqa: S603
-                list(argv),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=cwd,
-                env=dict(env),
-                start_new_session=True,
-                bufsize=0,
-            )
+            with self._lock:
+                process = subprocess.Popen(  # noqa: S603 - the executor's own interpreter and helper
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=dict(spec.environment),
+                    cwd="/",
+                    pass_fds=(status_write, spec_read),
+                    start_new_session=True,
+                    umask=self.umask,
+                )
+                self._children.add(process.pid)
         except OSError as exc:
-            elapsed = time.monotonic() - started
-            return ProcessOutput(
-                None, b"", b"", elapsed, start_error=f"{type(exc).__name__}: {exc}"
-            )
-        if process.stdin is None or process.stdout is None or process.stderr is None:
-            raise RuntimeError("the child process pipes were not created")
-
-        stdout = bytearray()
-        stderr = bytearray()
-        overflowed = threading.Event()
-        writer = threading.Thread(target=feed_stdin, args=(process.stdin, stdin), daemon=True)
-        readers = [
-            threading.Thread(
-                target=drain_bounded,
-                args=(process.stdout, self._stdout_limit, stdout, overflowed),
-                daemon=True,
-            ),
-            threading.Thread(
-                target=drain_tail, args=(process.stderr, self._stderr_limit, stderr), daemon=True
-            ),
-        ]
-        for thread in (writer, *readers):
-            thread.start()
-
-        tracked: dict[int, int] = {}
-        timed_out = False
-        cancelled = False
-        unconfirmed: tuple[int, ...] = ()
-        deadline = started + timeout_seconds
-        next_scan = started
+            for fd in (status_read, status_write, spec_read, spec_write):
+                os.close(fd)
+            raise StartError(
+                HelperFailure("helper", f"cannot start the pre-exec helper: {exc}")
+            ) from None
+        os.close(status_write)
+        os.close(spec_read)
+        _send_spec(spec_write, data)
+        started = time.monotonic()
         try:
-            while True:
-                if time.monotonic() >= next_scan:
-                    tracked.update(descendants(process.pid))
-                    next_scan = time.monotonic() + self._scan
-                try:
-                    process.wait(timeout=self._poll)
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-                if self._cancel.is_set():
-                    cancelled = True
-                elif time.monotonic() >= deadline:
-                    timed_out = True
-                else:
-                    continue
-                unconfirmed = self._terminate(process, tracked)
-                break
-        except BaseException:
-            # Never leave the child running behind an unexpected error.
-            self._terminate(process, tracked)
-            raise
+            status = read_status(status_read, START_TIMEOUT_SECONDS)
+        finally:
+            os.close(status_read)
+        if status != STATUS_READY:
+            self._reap(process)
+            raise StartError(helper_failure(status, process.returncode))
+        return RunningTool(process, start_ticks(process.pid), started)
 
-        pipe_deadline = time.monotonic() + self._pipe_grace
-        for reader in readers:
-            reader.join(max(0.0, pipe_deadline - time.monotonic()))
-        return ProcessOutput(
-            process.returncode,
-            bytes(stdout),
-            bytes(stderr),
-            time.monotonic() - started,
-            stdout_truncated=overflowed.is_set(),
-            timed_out=timed_out,
-            cancelled=cancelled,
-            unconfirmed_pids=unconfirmed,
-            pipes_held_open=any(reader.is_alive() for reader in readers),
-        )
+    def _reap(self, process: subprocess.Popen[bytes]) -> None:
+        try:
+            process.wait(timeout=REAP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+        with self._lock:
+            self._children.discard(process.pid)
 
-    def _terminate(
-        self, process: subprocess.Popen[bytes], tracked: dict[int, int]
-    ) -> tuple[int, ...]:
-        """Terminate the whole tree and reap the process; return descendants still alive.
 
-        The process is reaped only after every signal has been sent, so its process-group id
-        stays reserved for the whole sequence. If it was already reaped, group signals are
-        skipped and only tracked descendants (identified by start time) are signalled.
-        """
-        pid = process.pid
-        reaped = process.returncode is not None
-        tracked.update(descendants(pid))
-        if not reaped:
-            signal_group(pid, signal.SIGTERM)
-            grace_deadline = time.monotonic() + self._grace
-            while not has_exited(pid) and time.monotonic() < grace_deadline:
-                time.sleep(0.05)
-            tracked.update(descendants(pid))
-            signal_group(pid, signal.SIGKILL)
-        kill_tracked(tracked, signal.SIGKILL)
-        process.wait()
-        confirm_deadline = time.monotonic() + self._confirm
-        while True:
-            survivors = {pid: start for pid, start in tracked.items() if is_alive(pid, start)}
-            if not survivors or time.monotonic() >= confirm_deadline:
-                return tuple(sorted(survivors))
-            kill_tracked(survivors, signal.SIGKILL)
-            time.sleep(0.05)
+def _send_spec(fd: int, data: bytes) -> None:
+    """Write the spec and close the pipe; a large spec is written by a thread, so a helper
+    that dies before reading it cannot block the caller."""
+
+    def write() -> None:
+        try:
+            # A helper gone before reading its spec reports why on its status pipe.
+            with contextlib.suppress(OSError):
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    view = view[written:]
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    if len(data) <= DIRECT_SPEC_BYTES:
+        write()
+        return
+    threading.Thread(target=write, name="executor-spec", daemon=True).start()
