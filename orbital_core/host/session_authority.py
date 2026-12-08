@@ -9,17 +9,24 @@ state checks that need the lock (section 8.3). A refusal is an :class:`Authority
 carries its HTTP status; a refused request records nothing.
 
 Decisions applied here: ``engagement_create``, ``engagement_close``, ``credential_rotate`` and the
-consumption of an approved ``select_existing`` (its event 1: the transition is recorded at
-``decision_verified`` and waits; the selection stays as it is). A task is validated and taken in
-(its attestation consumed and bound to it) and waits ``accepted`` for its commitment.
+consumption of an approved ``select_existing`` or ``create`` (its event 1: the transition is
+recorded at ``decision_verified`` and waits, a ``create`` reserving the fresh session's id; the
+selection stays as it is). A task is validated and taken in
+(its attestation consumed and bound to it); its dispatcher then carries it through its capacity
+step, its commitment, the executor's ``open_tools`` and the launcher's ``open_dispatch`` and
+``start``, follows the launcher's record to its settlement, closes the dispatch at both and
+releases the slot once termination is verified (sections 8.1 and 8.2).
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import secrets
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, Self
 
@@ -32,17 +39,26 @@ from orbital_core.bridges.models.attestation import (
     AttestedContent,
 )
 from orbital_core.bridges.models.capabilities import Capabilities
+from orbital_core.bridges.models.claude_session import ClaudeSession, SessionOrigin
 from orbital_core.bridges.models.decision_context import (
     DecisionContext,
     HistoryHead,
     InstructionPiece,
 )
 from orbital_core.bridges.models.decision_verdict import DecisionVerdict
+from orbital_core.bridges.models.delivery_outcome import DeliveryOutcome
+from orbital_core.bridges.models.dispatch_grant import DispatchGrant, LaunchMode
 from orbital_core.bridges.models.dispatch_state import DispatchState
 from orbital_core.bridges.models.engagement import Engagement, EngagementMode
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
+from orbital_core.bridges.models.executor_command import ExecutorCommandKind
 from orbital_core.bridges.models.hold_kind import HoldKind
+from orbital_core.bridges.models.launcher_command import (
+    CommandReceipt,
+    LauncherCommandKind,
+    ReceiptState,
+)
 from orbital_core.bridges.models.operator_decision import (
     PRINCIPAL_PATTERN,
     DecisionOperation,
@@ -52,6 +68,7 @@ from orbital_core.bridges.models.operator_decision import (
     FirstTask,
     OperatorDecision,
 )
+from orbital_core.bridges.models.outcome_class import OutcomeClass
 from orbital_core.bridges.models.recovery_hold import RecoveryHold
 from orbital_core.bridges.models.request_state import RequestState
 from orbital_core.bridges.models.selection_snapshot import (
@@ -62,7 +79,12 @@ from orbital_core.bridges.models.selection_snapshot import (
 )
 from orbital_core.bridges.models.selection_transition import SelectionTransition
 from orbital_core.bridges.models.session_state import SessionState
-from orbital_core.bridges.models.task_record import TaskOrigin, TaskRecord
+from orbital_core.bridges.models.task_record import (
+    TaskOrigin,
+    TaskRecord,
+    Termination,
+    TerminationState,
+)
 from orbital_core.bridges.models.task_status import TaskStatus
 from orbital_core.bridges.models.transition_event import TransitionClosure, TransitionEvent
 from orbital_core.bridges.models.transition_kind import TransitionKind
@@ -88,6 +110,7 @@ from orbital_core.host.authority_store import (
     DecisionRow,
     IssuedDocument,
     SelectionRow,
+    StorageUnavailableError,
 )
 from orbital_core.host.authorization_epoch import AuthorizationEpoch
 from orbital_core.host.codex_link import ATTESTATION_WAIT_SECONDS, CodexLink
@@ -118,6 +141,20 @@ DELEGATE = "delegate"
 ATTESTED_ARGUMENTS = ("-",)
 # The relay's answers to a consumption report that a retry cannot change (404, 409).
 FINAL_REPORT_REFUSALS = frozenset({404, 409})
+# A prompt's first line the pinned CLI would interpret locally, refused at admission
+# (input_reserved_prefix; section 8.2 step 3). The launcher's release check applies the same
+# rule; Phase F's F-1 lists any other prefix.
+RESERVED_PREFIXES = ("/",)
+# The dispatcher (sections 8.1 and 8.2): how often it asks, how long it waits for a link at the
+# commitment, how long it asks for a command's lost answer; tokens of 32 random bytes.
+DISPATCH_POLL_SECONDS = 0.5
+LINK_WAIT_SECONDS = 5.0
+COMMAND_BUDGET_SECONDS = 30.0
+TOKEN_BYTES = 32
+WAITING_STATES = frozenset({DispatchState.ACCEPTED, DispatchState.DEFERRED})
+# The launcher's records that end a dispatch's process, its launch, or (at a launcher's
+# restart) the dispatch a previous incarnation ran.
+ENDED_RECORDS = frozenset({"process_ended", "launch_failed", "dispatch_lost"})
 # A transition closed with one of these closures is an activation that failed (section 7.6).
 FAILED_CLOSURES = frozenset(
     {
@@ -287,6 +324,39 @@ class _Applied:
     key_changed: bool = False
 
 
+class _StoppingError(Exception):
+    """The host stops dispatching: the dispatch stays as recorded."""
+
+
+class _HeldError(Exception):
+    """A hold was opened: the dispatch waits for reconciliation (section 8.6)."""
+
+
+@dataclass(slots=True)
+class _Run:
+    """One dispatch as its dispatcher carries it. The prompt and both tokens live only here,
+    from the commitment until the launcher answered ``start``; the host never stores a token."""
+
+    task_id: str
+    dispatch_id: str
+    grant: DispatchGrant
+    prompt: bytes | None
+    exec_token: str | None
+    control_token: str | None
+    exec_digest: str
+    control_digest: str
+    tools_maybe_open: bool = False
+    dispatch_maybe_open: bool = False
+    process_possible: bool = False
+    start_unconfirmed: bool = False
+    launch_empty: bool = True
+    launcher_seq: int = 0
+    running: bool = False
+    admitted: bool = False
+    leftovers_noted: bool = False
+    holds: set[str] = field(default_factory=set)
+
+
 class SessionAuthority:
     """The host's authority: one lock over the store's engagements, selections and tasks."""
 
@@ -314,6 +384,14 @@ class SessionAuthority:
         self._nonces = NonceCache(ttl_seconds=2 * clock_skew_seconds)
         self._key: CoordinatorKey | None = None
         self._listeners: list[Callable[[MessageAuthenticator | None], None]] = []
+        # The slot: the task whose dispatch holds it, from its commitment until its termination
+        # is verified (in memory in R1a-02; a later phase makes it durable).
+        self._slot: str | None = None
+        self._dispatch_lock = threading.Lock()
+        self._dispatchers: dict[str, threading.Thread] = {}
+        self._closing = threading.Event()
+        # R2's capacity step (section 8.1 step 2), empty in R1a; fixtures hold it.
+        self.capacity_step: Callable[[TaskRecord], None] = _no_capacity
         self._reload_key()
 
     @property
@@ -573,6 +651,8 @@ class SessionAuthority:
             now = self._now()
             with self._store.transaction():
                 record, created = self._intake(submission, key, fetched, now)
+        if created and record.dispatch_state is DispatchState.ACCEPTED:
+            self._begin_dispatch(record.task_id)
         if created and record.attestation_id is not None:
             self.report_attestations()
         return record, created
@@ -642,6 +722,13 @@ class SessionAuthority:
         if self._store.is_retired(task_id):
             raise AuthorityError(
                 ErrorCode.TASK_ID_CONFLICT, f"Task id {task_id} is retired.", task_id=task_id
+            )
+        if reserved_prefix(submission.prompt):
+            raise AuthorityError(
+                ErrorCode.INPUT_RESERVED_PREFIX,
+                "The prompt's first line starts with a prefix Claude Code interprets locally "
+                f"({', '.join(RESERVED_PREFIXES)}); reword it.",
+                task_id=task_id,
             )
         # 4. Thread C's attestation, on a bound engagement.
         attestation = None
@@ -880,6 +967,8 @@ class SessionAuthority:
                 return self._issue_engagement_change(operation, order, decision_id, decided_by)
             case DecisionOperation.SELECT_EXISTING:
                 return self._issue_select(order, decision_id, decided_by)
+            case DecisionOperation.CREATE:
+                return self._issue_create(order, decision_id, decided_by)
         raise AuthorityError(
             ErrorCode.DECISION_UNSUPPORTED,
             f"A {operation} document is not available from this host service yet.",
@@ -1013,6 +1102,7 @@ class SessionAuthority:
                 )
             if purpose is None:
                 purpose = known.purpose if known is not None and known.purpose else DEFAULT_PURPOSE
+            self._require_synchronized()
             cutoff = _cutoff_time(order, now)
             approval = _approval_time(order, now, cutoff)
             decision = OperatorDecision(
@@ -1041,6 +1131,75 @@ class SessionAuthority:
             rendered = self._render(decision, now)
         rendered["instruction_sources"] = sources
         return rendered
+
+    def _issue_create(
+        self, order: Mapping[str, Any], decision_id: str, decided_by: str
+    ) -> dict[str, Any]:
+        """A ``create`` you initiate: a fresh session, its id allocated here, selected with the
+        brief as its first task (section 6.4); the context is what a new session would load."""
+        brief = _order_text(order, "brief")
+        brief_bytes = encode_text(brief)
+        if len(brief_bytes) > MAX_BRIEF_BYTES:
+            raise AuthorityError(
+                ErrorCode.PAYLOAD_TOO_LARGE, f"The brief exceeds {MAX_BRIEF_BYTES} bytes."
+            )
+        purpose = _order_optional_text(order, "purpose")
+        if purpose is None or not purpose.strip():
+            raise AuthorityError(
+                ErrorCode.INVALID_REQUEST, "A new session needs its purpose (--purpose)."
+            )
+        included = _included_instructions(order.get("instructions"))
+        # The launcher's account of a new session's context, before the lock.
+        try:
+            answer = self._launcher.context(None)
+        except LinkError as exc:
+            raise AuthorityError(
+                ErrorCode.LAUNCHER_UNREACHABLE,
+                f"The launcher could not describe a new session's context: {exc}.",
+            ) from None
+        context, sources = context_from_launcher(answer, None, included)
+        with self._lock:
+            now = self._now()
+            engagement = self._require_engagement(_order_optional_text(order, "engagement_id"))
+            eid = engagement.engagement_id
+            self._require_quiet(engagement)
+            selection = self._store.current_selection(eid)
+            self._require_synchronized()
+            cutoff = _cutoff_time(order, now)
+            approval = _approval_time(order, now, cutoff)
+            decision = OperatorDecision(
+                decision_id=decision_id,
+                operation=DecisionOperation.CREATE,
+                verdict=DecisionVerdict.APPROVE,
+                engagement_id=eid,
+                authorization_epoch=self._epoch.value,
+                approval_expires_at=approval,
+                decided_by=decided_by,
+                decided_at=now,
+                transition_id=self._fresh_transition_id(),
+                source=DecisionSource(
+                    engagement.codex_thread_id,
+                    None if selection is None else selection.session_id,
+                    0 if selection is None else selection.revision,
+                ),
+                target=DecisionTarget(True, self._fresh_session_id()),
+                purpose=purpose,
+                brief=brief,
+                brief_sha256=sha256_hex(brief_bytes),
+                brief_bytes=len(brief_bytes),
+                context=context,
+                first_task=FirstTask(new_task_id(), cutoff),
+            )
+            rendered = self._render(decision, now)
+        rendered["instruction_sources"] = sources
+        return rendered
+
+    def _fresh_session_id(self) -> str:
+        """An id no session of this store has had (B, allocated with the document)."""
+        while True:
+            candidate = new_id()
+            if self._store.session(candidate) is None and not self._store.is_retired(candidate):
+                return candidate
 
     def _render(self, decision: OperatorDecision, now: datetime) -> dict[str, Any]:
         """Record *decision*'s canonical bytes as issued and return them for signing."""
@@ -1201,6 +1360,8 @@ class SessionAuthority:
                 return self._apply_credential_rotate(decision, now)
             case DecisionOperation.SELECT_EXISTING:
                 return self._apply_select(decision, now)
+            case DecisionOperation.CREATE:
+                return self._apply_create(decision, now)
         raise AuthorityError(
             ErrorCode.DECISION_UNSUPPORTED,
             f"A {decision.operation} decision is not applied by this host service yet.",
@@ -1398,6 +1559,92 @@ class SessionAuthority:
         stored["first_task"] = first_task.to_dict()
         return _Applied(stored, stored, "verified")
 
+    def _apply_create(self, decision: OperatorDecision, now: datetime) -> _Applied:
+        """Event 1 of a ``create`` you initiated: the decision is consumed, the new session's
+        id reserved and the transition recorded at ``decision_verified``; the selection does
+        not change here."""
+        target = decision.target
+        first_task = decision.first_task
+        transition_id = decision.transition_id
+        if target is None or first_task is None or transition_id is None or not target.fresh:
+            raise AuthorityError(ErrorCode.DECISION_INVALID, "The document names no new session.")
+        engagement = self._require_engagement(decision.engagement_id)
+        eid = engagement.engagement_id
+        self._require_quiet(engagement)
+        if self._store.transition(transition_id) is not None or self._store.is_retired(
+            transition_id
+        ):
+            raise AuthorityError(
+                ErrorCode.DECISION_INVALID, f"Transition id {transition_id} was already used."
+            )
+        if self._store.task(first_task.task_id) is not None:
+            raise AuthorityError(
+                ErrorCode.TASK_ID_CONFLICT,
+                f"Task id {first_task.task_id} was already used.",
+                task_id=first_task.task_id,
+            )
+        session_id = target.session_id
+        if self._store.session(session_id) is not None or self._store.is_retired(session_id):
+            raise AuthorityError(
+                ErrorCode.DECISION_INVALID, f"Session id {session_id} was already used."
+            )
+        selection = self._store.current_selection(eid)
+        self._store.put_session(
+            ClaudeSession(
+                session_id,
+                eid,
+                SessionOrigin.CREATED,
+                decision.purpose or DEFAULT_PURPOSE,
+                SessionState.RESERVED,
+                now,
+            )
+        )
+        transition = SelectionTransition(
+            transition_id=transition_id,
+            engagement_id=eid,
+            kind=TransitionKind.INITIAL_CREATE if selection is None else TransitionKind.CREATE,
+            decision_id=decision.decision_id,
+            request_id=None,
+            from_session_id=None if selection is None else selection.session_id,
+            from_revision=0 if selection is None else selection.revision,
+            to_session_id=session_id,
+            fresh=True,
+            first_task_id=first_task.task_id,
+            event=TransitionEvent.DECISION_VERIFIED,
+            created_at=now,
+            updated_at=now,
+        )
+        self._store.insert_transition(
+            transition,
+            {
+                "decision_id": decision.decision_id,
+                "execution_cutoff_at": format_time(first_task.execution_cutoff_at),
+            },
+        )
+        self._store.record(
+            "session_reserved",
+            now,
+            epoch=self._epoch.value,
+            subject=session_id,
+            detail={"transition_id": transition_id, "decision_id": decision.decision_id},
+        )
+        self._store.record(
+            "transition_verified",
+            now,
+            epoch=self._epoch.value,
+            subject=transition_id,
+            detail={
+                "kind": transition.kind.value,
+                "to_session_id": session_id,
+                "first_task_id": first_task.task_id,
+                "decision_id": decision.decision_id,
+            },
+        )
+        stored = _decision_answer(decision, "verified")
+        stored["transition"] = transition.to_dict()
+        stored["first_task"] = first_task.to_dict()
+        return _Applied(stored, stored, "verified")
+
     def _selection_kind(
         self, engagement_id: str, selection: SelectionRow | None, session_id: str
     ) -> TransitionKind:
@@ -1470,6 +1717,9 @@ class SessionAuthority:
         self._store.retire(transition.transition_id, "transition", reason, now)
         if transition.fresh:
             self._store.retire(transition.to_session_id, "session", reason, now)
+            reserved = self._store.session(transition.to_session_id)
+            if reserved is not None and reserved.state is SessionState.RESERVED:
+                self._store.put_session(reserved.with_state(SessionState.RETIRED))
         self._store.record(
             "transition_closed",
             now,
@@ -1532,6 +1782,729 @@ class SessionAuthority:
                     detail={"kind": kind.value, "engagement_id": engagement_id},
                 )
             return hold
+
+    # --- dispatch (sections 8.1 steps 2 and 3, 8.2; trace 5.5) ---------------------------------
+
+    def close(self, timeout: float = 10.0) -> None:
+        """Stop dispatching: every dispatcher ends at its next step, and a dispatch it carried
+        stays as recorded, for the next start to reconcile (section 8.6)."""
+        self._closing.set()
+        with self._dispatch_lock:
+            threads = list(self._dispatchers.values())
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout)
+
+    def _begin_dispatch(self, task_id: str) -> None:
+        """Carry a task taken in from its capacity step to its slot's release, on a thread of
+        its own: the host's lock is never held while it waits on another component."""
+        with self._dispatch_lock:
+            if self._closing.is_set() or task_id in self._dispatchers:
+                return
+            thread = threading.Thread(
+                target=self._dispatch,
+                args=(task_id,),
+                name=f"orbital-host-dispatch-{task_id[:8]}",
+                daemon=True,
+            )
+            self._dispatchers[task_id] = thread
+        thread.start()
+
+    def _dispatch(self, task_id: str) -> None:
+        try:
+            self._carry(task_id)
+        except _StoppingError:
+            LOG.info("dispatching stopped; task %s stays as recorded", task_id)
+        except _HeldError:
+            LOG.warning("task %s is held; its dispatch waits for reconciliation", task_id)
+        except StorageUnavailableError as exc:
+            LOG.warning("the store failed while task %s was dispatched: %s", task_id, exc)
+        except Exception:
+            LOG.exception("the dispatch of task %s failed", task_id)
+        finally:
+            with self._dispatch_lock:
+                self._dispatchers.pop(task_id, None)
+
+    def _carry(self, task_id: str) -> None:
+        task = self._store.task(task_id)
+        if task is None or task.dispatch_state not in WAITING_STATES:
+            return
+        self.capacity_step(task)  # R2's capacity, outside the lock (section 8.1 step 2)
+        run = self._commit(task_id)
+        if run is None:
+            return
+        if self._announce(run) and self._open(run) and self._start(run):
+            self._settle(run, self._follow(run))
+        self._close_both(run)
+        self._await_termination(run)
+
+    def _commit(self, task_id: str) -> _Run | None:
+        """Section 8.1 step 3: revalidate from the stored authorization, then record the
+        dispatch id with ``deadline_at`` and take the slot, in one transaction under the
+        lock. A failed revalidation closes the task before dispatch with its reason; a busy
+        slot or an open transition keeps it waiting (``deferred``)."""
+        links_until = time.monotonic() + LINK_WAIT_SECONDS
+        deferred = False
+        while True:
+            self._check_closing()
+            with self._lock:
+                task = self._store.task(task_id)
+                if task is None or task.dispatch_state not in WAITING_STATES:
+                    return None
+                now = self._now()
+                refusal = self._revalidate(task)
+                if refusal is not None:
+                    with self._store.transaction():
+                        self._close_before_dispatch(task, refusal[0], refusal[1], now)
+                    return None
+                wait = self._commit_wait(task)
+                if wait is None:
+                    return self._record_commitment(task, now)
+                if wait in {"launcher", "executor"} and time.monotonic() > links_until:
+                    with self._store.transaction():
+                        self._close_before_dispatch(
+                            task,
+                            ErrorCode.NOT_STARTED,
+                            f"The {wait} became unreachable before the dispatch was opened "
+                            f"({wait}_unreachable); nothing was started.",
+                            now,
+                        )
+                    return None
+                if wait in {"slot", "transition"} and not deferred:
+                    deferred = True
+                    with self._store.transaction():
+                        self._store.put_task(
+                            task.with_changes(dispatch_state=DispatchState.DEFERRED)
+                        )
+                        self._store.record(
+                            "task_deferred",
+                            now,
+                            epoch=self._epoch.value,
+                            subject=task_id,
+                            detail={"waiting_for": wait},
+                        )
+            self._sleep(DISPATCH_POLL_SECONDS)
+
+    def _synchronized(self) -> bool:
+        """Whether the host's clock reports itself synchronized. An unsynchronized clock
+        issues no cutoff and starts nothing (section 6.6, UT-TIME): its readings bound no
+        component's time."""
+        return self._launcher.clock.read().synchronized
+
+    def _require_synchronized(self) -> None:
+        """Refuse a decision's cutoff on an unsynchronized clock."""
+        if not self._synchronized():
+            raise AuthorityError(
+                ErrorCode.TIME_BOUND_UNAVAILABLE,
+                "The host's clock is not synchronized, so it issues no cutoff; nothing was issued.",
+            )
+
+    def _revalidate(self, task: TaskRecord) -> tuple[ErrorCode, str] | None:
+        """The stored authorization still holds (section 8.1 step 3): the engagement open, the
+        coordinator credential not rotated since intake, no hold, the selection current; and
+        the host's clock synchronized, without which no deadline is enforced."""
+        engagement = self._store.open_engagement()
+        if engagement is None or engagement.engagement_id != task.engagement_id:
+            return ErrorCode.AUTHORITY_REVOKED, "The task's engagement is no longer open."
+        if task.credential_generation != engagement.credential_generation:
+            return (
+                ErrorCode.AUTHORITY_REVOKED,
+                "The coordinator credential was rotated after the task was taken in.",
+            )
+        if self._open_holds(engagement.engagement_id):
+            return ErrorCode.SELECTION_HELD, "A hold is open; the task was not dispatched."
+        selection = self._store.current_selection(engagement.engagement_id)
+        current = None if selection is None else (selection.session_id, selection.revision)
+        if current != (task.claude_session_id, task.selection_revision):
+            return (
+                ErrorCode.STALE_SELECTION,
+                f"The task targets session {task.claude_session_id} at revision "
+                f"{task.selection_revision}; the selection changed before its dispatch.",
+            )
+        if not self._synchronized():
+            return (
+                ErrorCode.TIME_BOUND_UNAVAILABLE,
+                "The host's clock is not synchronized, so no deadline can be enforced "
+                "(time_bound_unavailable); nothing was started.",
+            )
+        return None
+
+    def _commit_wait(self, task: TaskRecord) -> str | None:
+        """What the commitment still waits for: the slot, a transition's outcome, a link."""
+        if self._slot is not None and self._slot != task.task_id:
+            return "slot"
+        if self._store.open_transition(task.engagement_id) is not None:
+            return "transition"
+        if not self._launcher.up:
+            return "launcher"
+        if not self._executor.up:
+            return "executor"
+        return None
+
+    def _record_commitment(self, task: TaskRecord, now: datetime) -> _Run | None:
+        prompt = self._store.task_prompt(task.task_id)
+        engagement = self._store.open_engagement()
+        if prompt is None or engagement is None:
+            with self._store.transaction():
+                self._close_before_dispatch(
+                    task, ErrorCode.NOT_STARTED, "The task's prompt is no longer kept.", now
+                )
+            return None
+        data = encode_text(prompt)
+        dispatch_id = new_id()
+        deadline = (now + timedelta(seconds=task.execution_timeout_seconds)).replace(microsecond=0)
+        exec_token = secrets.token_urlsafe(TOKEN_BYTES)
+        control_token = secrets.token_urlsafe(TOKEN_BYTES)
+        grant = DispatchGrant(
+            dispatch_id=dispatch_id,
+            task_id=task.task_id,
+            engagement_id=task.engagement_id,
+            codex_thread_id=engagement.codex_thread_id,
+            session_id=task.claude_session_id,
+            fresh_session=False,
+            selection_revision=task.selection_revision,
+            prompt_sha256=task.prompt_sha256,
+            prompt_bytes=len(data),
+            deadline_at=deadline,
+            exec_token_sha256=_token_digest(exec_token),
+            mode=LaunchMode.PRINT,
+        )
+        committed = task.with_changes(
+            dispatch_state=DispatchState.COMMITTED, dispatch_id=dispatch_id, deadline_at=deadline
+        )
+        with self._store.transaction():
+            self._store.put_task(committed)
+            self._store.record(
+                "task_committed",
+                now,
+                epoch=self._epoch.value,
+                subject=task.task_id,
+                detail={"dispatch_id": dispatch_id, "deadline_at": format_time(deadline)},
+            )
+        self._slot = task.task_id
+        return _Run(
+            task.task_id,
+            dispatch_id,
+            grant,
+            data,
+            exec_token,
+            control_token,
+            exec_digest=grant.exec_token_sha256,
+            control_digest=_token_digest(control_token),
+        )
+
+    def _announce(self, run: _Run) -> bool:
+        """``open_tools``: the executor learns the dispatch's token digests and deadline
+        before the launcher hears of the dispatch (trace 5.5 step 3)."""
+        payload = {
+            "dispatch_id": run.dispatch_id,
+            "task_id": run.task_id,
+            "session_id": run.grant.session_id,
+            "exec_token_sha256": run.exec_digest,
+            "control_token_sha256": run.control_digest,
+            "deadline_at": format_time(run.grant.deadline_at),
+        }
+        executor = self._executor
+        run.tools_maybe_open = True
+        receipt = self._deliver(
+            lambda: executor.send(ExecutorCommandKind.OPEN_TOOLS, payload),
+            executor.resend,
+            executor.command_status,
+            COMMAND_BUDGET_SECONDS,
+        )
+        if receipt is not None and receipt.state is ReceiptState.APPLIED:
+            self._note(run, "tools_opened", {})
+            return True
+        reason = "executor_unreachable" if receipt is None else _reason(receipt)
+        if receipt is not None:
+            run.tools_maybe_open = False
+        self._not_started(
+            run, ErrorCode.NOT_STARTED, f"The executor did not open the tools ({reason}).", reason
+        )
+        return False
+
+    def _open(self, run: _Run) -> bool:
+        """``open_dispatch``: the launcher records the dispatch (section 8.2 step 1)."""
+        launcher = self._launcher
+        run.dispatch_maybe_open = True
+        receipt = self._deliver(
+            lambda: launcher.send(LauncherCommandKind.OPEN_DISPATCH, run.grant.to_dict()),
+            launcher.resend,
+            launcher.command_status,
+            COMMAND_BUDGET_SECONDS,
+        )
+        if receipt is None or not receipt.state.is_final:
+            # The launcher may hold the dispatch: reconciled by its id (section 8.6), the
+            # slot kept until then.
+            self.open_hold(
+                HoldKind.DISPATCH_OPEN_UNKNOWN,
+                f"the launcher's answer to opening dispatch {run.dispatch_id} was not obtained",
+                engagement_id=run.grant.engagement_id,
+                task_id=run.task_id,
+                session_id=run.grant.session_id,
+            )
+            raise _HeldError
+        if receipt.state is ReceiptState.APPLIED:
+            self._update_task(run, dispatch_state=DispatchState.OPENED)
+            self._note(run, "dispatch_opened", {"deadline_at": format_time(run.grant.deadline_at)})
+            return True
+        run.dispatch_maybe_open = False
+        reason = _reason(receipt)
+        self._not_started(
+            run,
+            ErrorCode.NOT_STARTED,
+            f"The launcher did not open the dispatch ({reason}).",
+            reason,
+        )
+        return False
+
+    def _start(self, run: _Run) -> bool:
+        """``start``: the prompt and both tokens go to the launcher, and only there; the host
+        forgets the tokens and its copy of the prompt once the launcher answered."""
+        if run.prompt is None or run.exec_token is None or run.control_token is None:
+            raise RuntimeError(f"dispatch {run.dispatch_id} was already handed over")
+        payload = {
+            "dispatch_id": run.dispatch_id,
+            "prompt": encode_base64(run.prompt),
+            "exec_token": run.exec_token,
+            "control_token": run.control_token,
+        }
+        launcher = self._launcher
+        run.process_possible = True
+        left = (run.grant.deadline_at - self._now()).total_seconds()
+        receipt = self._deliver(
+            lambda: launcher.send(LauncherCommandKind.START, payload),
+            launcher.resend,
+            launcher.command_status,
+            max(COMMAND_BUDGET_SECONDS, left + COMMAND_BUDGET_SECONDS),
+        )
+        run.prompt = run.exec_token = run.control_token = None
+        with self._lock, self._store.transaction():
+            self._store.clear_task_prompt(run.task_id)
+        if receipt is not None and receipt.state is ReceiptState.APPLIED:
+            self._update_task(run, dispatch_state=DispatchState.LAUNCHED)
+            process = receipt.detail.get("process")
+            self._note(run, "dispatch_started", {"process": process})
+            return True
+        if receipt is None or not receipt.state.is_final:
+            # The process may run: its outcome comes from the launcher's record.
+            run.start_unconfirmed = True
+            self._note(run, "start_unconfirmed", {})
+            return True
+        run.process_possible = False
+        reason = _reason(receipt)
+        code = _start_failure(reason)
+        self._not_started(run, code, f"The launcher did not start the task ({reason}).", reason)
+        return False
+
+    def _follow(self, run: _Run) -> dict[str, Any] | None:
+        """The launcher's record of the dispatch, until its process ended: the release, the
+        admission, then the outcome (``GET /l1/dispatches/<id>``). Never inferred from
+        silence: an unreachable launcher is asked again. A ``start`` whose answer was never
+        obtained is settled from the record once the deadline passed (section 8.6): closed
+        with no start recorded, the prompt never left."""
+        launcher = self._launcher
+        ended = False
+        while True:
+            self._check_closing()
+            try:
+                answer = launcher.state(dispatch_id=run.dispatch_id, after=run.launcher_seq)
+            except LinkError:
+                self._sleep(DISPATCH_POLL_SECONDS)
+                continue
+            for record in answer.get("records") or []:
+                if not isinstance(record, dict):
+                    continue
+                sequence = record.get("sequence")
+                if isinstance(sequence, int) and sequence > run.launcher_seq:
+                    run.launcher_seq = sequence
+                kind = record.get("kind")
+                found_detail = record.get("detail")
+                detail: dict[str, Any] = found_detail if isinstance(found_detail, dict) else {}
+                if kind == "prompt_released" and not run.running:
+                    run.running = True
+                    self._update_task(run, dispatch_state=DispatchState.RUNNING)
+                    self._note(run, "task_running", {"prompt_id": detail.get("prompt_id")})
+                elif kind == "admission" and not run.admitted:
+                    run.admitted = True
+                    self._update_task(run, delivery=DeliveryOutcome.ADMITTED)
+                    self._note(
+                        run,
+                        "task_admitted",
+                        {"provider_message_id": detail.get("provider_message_id")},
+                    )
+                elif kind == "session_change_unauthorized":
+                    self._retire_session_change(run, detail)
+                elif kind in ENDED_RECORDS:
+                    ended = True
+            if ended:
+                try:
+                    found = launcher.dispatch(run.dispatch_id)
+                except LinkError:
+                    self._sleep(DISPATCH_POLL_SECONDS)
+                    continue
+                document = found.get("document") if isinstance(found, dict) else None
+                outcome = document.get("outcome") if isinstance(document, dict) else None
+                if isinstance(outcome, dict):
+                    return outcome
+                if found is None or found.get("state") in {"ended", "closed"}:
+                    return None
+            elif run.start_unconfirmed and self._now() >= run.grant.deadline_at:
+                proven = self._never_started(run)
+                if proven is not None:
+                    return proven
+            self._sleep(DISPATCH_POLL_SECONDS)
+
+    def _retire_session_change(self, run: _Run, detail: Mapping[str, Any]) -> None:
+        """Section 5.7's start gate: the launcher froze an unauthorized session change. An
+        id the CLI allocated for it is recorded and retired, so it is never selected,
+        created or adopted; an existing session the host knows keeps its id (its transcript's
+        additions are D31's, from Phase 5)."""
+        found = detail.get("retired_id")
+        if not is_uuid(found) or found == run.grant.session_id:
+            return
+        session_id = str(found)
+        now = self._now()
+        with self._lock, self._store.transaction():
+            if self._store.session(session_id) is not None or self._store.is_retired(session_id):
+                return
+            self._store.retire(session_id, "session", "session_change_unauthorized", now)
+            self._store.record(
+                "session_id_retired",
+                now,
+                epoch=self._epoch.value,
+                subject=run.task_id,
+                detail={
+                    "dispatch_id": run.dispatch_id,
+                    "session_id": session_id,
+                    "reason": "session_change_unauthorized",
+                    "source": detail.get("source"),
+                },
+            )
+
+    def _never_started(self, run: _Run) -> dict[str, Any] | None:
+        """Section 8.6's first case for a ``start`` left unanswered past the deadline: the
+        dispatch closed (so a ``start`` still in flight is refused, ``dispatch_closed``) and
+        its record holding no start: no process ran and the prompt never left. ``None``
+        while that is not established; the next poll asks again."""
+        launcher = self._launcher
+        try:
+            found = launcher.dispatch(run.dispatch_id)
+        except LinkError:
+            return None
+        document = found.get("document") if isinstance(found, dict) else None
+        if found is None or not isinstance(document, dict):
+            return None
+        if isinstance(document.get("start"), dict):
+            return None  # it started: the record says how it ends
+        if found.get("state") != "closed":
+            self._deliver(
+                lambda: launcher.send(
+                    LauncherCommandKind.CLOSE_DISPATCH, {"dispatch_id": run.dispatch_id}
+                ),
+                launcher.resend,
+                launcher.command_status,
+                COMMAND_BUDGET_SECONDS,
+            )
+            return None  # read once more, closed
+        run.dispatch_maybe_open = False
+        run.process_possible = False
+        return {
+            "state": "not_started",
+            "error_code": ErrorCode.NOT_STARTED.value,
+            "message": "The launcher never took the start; its dispatch closed after the "
+            "deadline with no process started.",
+            "response": None,
+            "delivery": DeliveryOutcome.NOT_RELEASED.value,
+            "exit_code": None,
+            "cgroup_empty": True,
+        }
+
+    def _settle(self, run: _Run, outcome: dict[str, Any] | None) -> None:
+        """Section 8.2 steps 5 and 7: R1's success rule on the final ``result``, which must
+        report the target session, as the launcher states the outcome; the delivery as its
+        record establishes it."""
+        if outcome is None:
+            # An ended dispatch without its outcome: the record is not intact, so the outcome
+            # is unknown (section 8.6's last case), never ``not_started``.
+            outcome = {
+                "error_code": ErrorCode.OUTCOME_UNKNOWN.value,
+                "message": "The launcher's record of the dispatch ended without its outcome.",
+                "delivery": DeliveryOutcome.UNKNOWN.value,
+            }
+        run.launch_empty = outcome.get("cgroup_empty") is True
+        try:
+            delivery = DeliveryOutcome(str(outcome.get("delivery")))
+        except ValueError:
+            delivery = DeliveryOutcome.UNKNOWN
+        if run.admitted:
+            delivery = DeliveryOutcome.ADMITTED
+        found_result = outcome.get("result")
+        result: dict[str, Any] = found_result if isinstance(found_result, dict) else {}
+        reported = result.get("session_id") == run.grant.session_id
+        code_text = outcome.get("error_code")
+        response = outcome.get("response")
+        message = outcome.get("message")
+        changes: dict[str, Any]
+        if code_text is None and isinstance(response, str) and reported:
+            changes = {
+                "status": TaskStatus.SUCCEEDED,
+                "response": response,
+                "error": None,
+                "outcome_class": OutcomeClass.SUCCEEDED,
+                "session_verified": True,
+            }
+        else:
+            if code_text is None and isinstance(response, str):
+                code = ErrorCode.SESSION_MISMATCH
+                message = f"The final result did not report session {run.grant.session_id}."
+            else:
+                try:
+                    code = ErrorCode(str(code_text))
+                except ValueError:
+                    code = ErrorCode.EXECUTOR_FAILED
+            if run.admitted and code is ErrorCode.NOT_STARTED:
+                # A dispatch the host recorded as admitted is never not_started (section 8.6).
+                code = ErrorCode.OUTCOME_UNKNOWN
+                message = "The launcher's record contradicts the admission the host recorded."
+            text = message if isinstance(message, str) and message.strip() else code.value
+            changes = {
+                "status": code.category,
+                "response": None,
+                "error": ErrorDetail(code, text),
+                "outcome_class": _outcome_class(code),
+                "session_verified": reported,
+            }
+        now = self._now()
+        with self._lock:
+            task = self._require_task(run.task_id)
+            settled = task.with_changes(
+                **changes,
+                delivery=delivery,
+                dispatch_state=DispatchState.SETTLED,
+                settled_at=now,
+            )
+            with self._store.transaction():
+                self._store.put_task(settled)
+                self._store.record(
+                    "task_settled",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=run.task_id,
+                    detail={
+                        "dispatch_id": run.dispatch_id,
+                        "status": settled.status.value,
+                        "code": None if settled.error is None else settled.error.code.value,
+                        "outcome_class": changes["outcome_class"].value,
+                        "delivery": delivery.value,
+                        "exit_code": outcome.get("exit_code"),
+                    },
+                )
+        if changes["outcome_class"] is OutcomeClass.UNKNOWN:
+            self._hold_once(run, HoldKind.OUTCOME_UNKNOWN, "the task's outcome is unknown")
+
+    def _not_started(self, run: _Run, code: ErrorCode, message: str, reason: str) -> None:
+        """Settle a dispatched task whose prompt never left: the record proves it (section
+        6.5, ``confirmed_failure``; delivery ``not_released``)."""
+        now = self._now()
+        with self._lock:
+            task = self._require_task(run.task_id)
+            if task.is_settled:
+                return
+            settled = task.with_changes(
+                status=code.category,
+                error=ErrorDetail(code, message),
+                outcome_class=OutcomeClass.CONFIRMED_FAILURE,
+                delivery=DeliveryOutcome.NOT_RELEASED,
+                dispatch_state=DispatchState.SETTLED,
+                settled_at=now,
+            )
+            with self._store.transaction():
+                self._store.put_task(settled)
+                self._store.clear_task_prompt(run.task_id)
+                self._store.record(
+                    "task_settled",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=run.task_id,
+                    detail={
+                        "dispatch_id": run.dispatch_id,
+                        "status": settled.status.value,
+                        "code": code.value,
+                        "reason": reason,
+                        "outcome_class": OutcomeClass.CONFIRMED_FAILURE.value,
+                        "delivery": DeliveryOutcome.NOT_RELEASED.value,
+                    },
+                )
+
+    def _close_both(self, run: _Run) -> None:
+        """Section 8.2 step 7: the dispatch closes at the launcher and at the executor."""
+        launcher = self._launcher
+        executor = self._executor
+        payload = {"dispatch_id": run.dispatch_id}
+        closed: dict[str, str | None] = {"launcher": None, "executor": None}
+        if run.dispatch_maybe_open:
+            receipt = self._deliver(
+                lambda: launcher.send(LauncherCommandKind.CLOSE_DISPATCH, payload),
+                launcher.resend,
+                launcher.command_status,
+                COMMAND_BUDGET_SECONDS,
+            )
+            closed["launcher"] = None if receipt is None else receipt.state.value
+        if run.tools_maybe_open:
+            receipt = self._deliver(
+                lambda: executor.send(ExecutorCommandKind.CLOSE_TOOLS, payload),
+                executor.resend,
+                executor.command_status,
+                COMMAND_BUDGET_SECONDS,
+            )
+            closed["executor"] = None if receipt is None else receipt.state.value
+        self._note(run, "dispatch_closed", closed)
+
+    def _await_termination(self, run: _Run) -> None:
+        """Release the slot only when termination is verified (sections 6.7, 8.2 step 6): the
+        launch side's cgroup empty, and the executor's tool tree ended."""
+        if not run.process_possible:
+            self._terminated(run, 0)
+            return
+        if not run.launch_empty:
+            self._hold_once(
+                run,
+                HoldKind.ORPHAN_RUNNING,
+                f"the launcher did not confirm dispatch {run.dispatch_id}'s cgroup empty",
+            )
+            return
+        executor = self._executor
+        while True:
+            self._check_closing()
+            try:
+                found = executor.dispatch(run.dispatch_id)
+            except LinkError:
+                self._sleep(DISPATCH_POLL_SECONDS)
+                continue
+            if found is None:
+                if run.tools_maybe_open:
+                    # It opened the tools, yet has no record of them: nothing proves they ended.
+                    self._hold_once(
+                        run,
+                        HoldKind.LEFTOVER_RUNNING,
+                        f"the executor has no record of dispatch {run.dispatch_id}",
+                    )
+                    return
+                self._terminated(run, 0)
+                return
+            termination = found.get("termination")
+            state = found.get("state")
+            if isinstance(termination, dict) and termination.get("state") == "verified":
+                ended = termination.get("leftovers_ended")
+                self._terminated(run, ended if isinstance(ended, int) else 0)
+                return
+            pids = found.get("leftover_pids")
+            if state == "draining" and isinstance(pids, list) and not run.leftovers_noted:
+                run.leftovers_noted = True
+                leftover = tuple(pid for pid in pids if isinstance(pid, int) and pid > 0)
+                self._update_task(run, leftover_pids=leftover)
+                self._note(run, "task_draining", {"leftover_pids": len(leftover)})
+            if (
+                state in {"leftover_running", "lost"}
+                and isinstance(termination, dict)
+                and termination.get("state") == "unverified"
+            ):
+                self._hold_once(
+                    run,
+                    HoldKind.LEFTOVER_RUNNING,
+                    f"the executor could not confirm dispatch {run.dispatch_id}'s leftovers ended",
+                )
+            self._sleep(DISPATCH_POLL_SECONDS)
+
+    def _terminated(self, run: _Run, leftovers_ended: int) -> None:
+        now = self._now()
+        with self._lock:
+            task = self._require_task(run.task_id)
+            ended = task.with_changes(
+                termination=Termination(TerminationState.VERIFIED, now, leftovers_ended),
+                leftover_pids=(),
+            )
+            with self._store.transaction():
+                self._store.put_task(ended)
+                self._store.record(
+                    "termination_verified",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=run.task_id,
+                    detail={"dispatch_id": run.dispatch_id, "leftovers_ended": leftovers_ended},
+                )
+            if self._slot == run.task_id:
+                self._slot = None
+
+    def _deliver(
+        self,
+        send: Callable[[], tuple[Any, CommandReceipt | None]],
+        resend: Callable[[Any], CommandReceipt | None],
+        status: Callable[[str], CommandReceipt | None],
+        budget_seconds: float,
+    ) -> CommandReceipt | None:
+        """Send one command and obtain its final receipt: a lost answer is asked for by the
+        command's id before anything else (section 8.2 step 1), and the same command (same
+        id and sequence) is sent again only when it was never received; until the budget or
+        the host's stop. ``None`` (or an ``applying`` receipt): not obtained."""
+        try:
+            command, receipt = send()
+        except LinkError:
+            return None
+        until = time.monotonic() + budget_seconds
+        while receipt is None or not receipt.state.is_final:
+            if time.monotonic() > until:
+                return receipt
+            self._sleep(DISPATCH_POLL_SECONDS)
+            try:
+                found = status(command.command_id)
+            except LinkError:
+                continue
+            receipt = resend(command) if found is None else found
+        return receipt
+
+    def _update_task(self, run: _Run, **changes: Any) -> None:
+        with self._lock:
+            task = self._require_task(run.task_id)
+            with self._store.transaction():
+                self._store.put_task(task.with_changes(**changes))
+
+    def _note(self, run: _Run, kind: str, detail: Mapping[str, Any]) -> None:
+        with self._lock, self._store.transaction():
+            self._store.record(
+                kind,
+                self._now(),
+                epoch=self._epoch.value,
+                subject=run.task_id,
+                detail={"dispatch_id": run.dispatch_id, **detail},
+            )
+
+    def _hold_once(self, run: _Run, kind: HoldKind, detail: str) -> None:
+        if kind.value in run.holds:
+            return
+        run.holds.add(kind.value)
+        self.open_hold(
+            kind,
+            detail,
+            engagement_id=run.grant.engagement_id,
+            task_id=run.task_id,
+            session_id=run.grant.session_id,
+        )
+
+    def _require_task(self, task_id: str) -> TaskRecord:
+        task = self._store.task(task_id)
+        if task is None:
+            raise StorageUnavailableError(f"task {task_id} is missing from the store")
+        return task
+
+    def _check_closing(self) -> None:
+        if self._closing.is_set():
+            raise _StoppingError
+
+    def _sleep(self, seconds: float) -> None:
+        if self._closing.wait(seconds):
+            raise _StoppingError
 
     # --- state ---------------------------------------------------------------------------
 
@@ -1606,6 +2579,17 @@ class SessionAuthority:
                 task_id=running,
                 reason=WorkingState.WORKING.value,
             )
+        holder = self._slot
+        held = None if holder is None else self._store.task(holder)
+        if held is not None and held.engagement_id == eid:
+            # Settled, its termination not yet verified: the slot stays taken (section 8.2).
+            return WorkingSummary(
+                WorkingState.DRAINING,
+                held.settled_at or held.accepted_at,
+                task_id=held.task_id,
+                reason=WorkingState.DRAINING.value,
+                leftover_pids=held.leftover_pids,
+            )
         return WorkingSummary(WorkingState.IDLE, selection.committed_at)
 
     def _history_entry(self, row: SelectionRow) -> dict[str, Any]:
@@ -1638,14 +2622,61 @@ class SessionAuthority:
                 "reachable": self._launcher.up,
                 "instance": None if facts is None else facts.instance_id,
                 "claude_code": self._launcher.claude_code,
-                "open_dispatch": None,
+                "open_dispatch": self._open_dispatch_id(),
                 "gate_refusals_since_start": 0,
             },
             "relay": {"reachable": self._relay.up},
         }
 
+    def _open_dispatch_id(self) -> str | None:
+        """The dispatch that holds the slot, if any."""
+        holder = self._slot
+        task = None if holder is None else self._store.task(holder)
+        return None if task is None else task.dispatch_id
+
 
 # --- helpers ---------------------------------------------------------------------------------
+
+
+def reserved_prefix(prompt: str) -> bool:
+    """``True`` when the prompt's first line is something the pinned CLI interprets locally."""
+    first = prompt.split("\n", 1)[0].lstrip(" \t\r\ufeff")
+    return first.startswith(RESERVED_PREFIXES)
+
+
+def _no_capacity(task: TaskRecord) -> None:
+    """R1a's capacity step: nothing to obtain (R2 obtains the executor's reservation)."""
+
+
+def _token_digest(token: str) -> str:
+    """SHA-256 of a token's ASCII text: what the launcher and the executor compare."""
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def _reason(receipt: CommandReceipt) -> str:
+    return receipt.reason or receipt.state.value
+
+
+def _start_failure(reason: str) -> ErrorCode:
+    """The code of a refused ``start``: a failure the launcher names by its code
+    (``session_unavailable``, ``config_changed``, ...), otherwise ``not_started``."""
+    try:
+        code = ErrorCode(reason)
+    except ValueError:
+        return ErrorCode.NOT_STARTED
+    return code if code.category is TaskStatus.FAILED else ErrorCode.NOT_STARTED
+
+
+def _outcome_class(code: ErrorCode) -> OutcomeClass:
+    """Section 6.5's class of a failed outcome, from its code."""
+    status = code.category
+    if status is TaskStatus.TIMED_OUT:
+        return OutcomeClass.TIMED_OUT
+    if code is ErrorCode.EXECUTION_INTERRUPTED:
+        return OutcomeClass.CONFIRMED_EXIT
+    if status is TaskStatus.COMMUNICATION_ERROR:
+        return OutcomeClass.UNKNOWN
+    return OutcomeClass.CONFIRMED_FAILURE
 
 
 def attested_problems(attested: AttestedContent, submission: TaskSubmission) -> list[str]:
@@ -1678,11 +2709,12 @@ def attested_problems(attested: AttestedContent, submission: TaskSubmission) -> 
 
 
 def context_from_launcher(
-    answer: Mapping[str, Any], session_id: str, included: Sequence[str] | None
+    answer: Mapping[str, Any], session_id: str | None, included: Sequence[str] | None
 ) -> tuple[DecisionContext, list[dict[str, Any]]]:
-    """The ``context`` of a document selecting an existing session, from the launcher's
-    ``/l1/context`` answer, and every instruction source the session would load, marked
-    included or not. *included* is the paths you allow (``None``: all of them).
+    """The ``context`` of a document selecting an existing session (*session_id*) or a new
+    one (``None``: no history), from the launcher's ``/l1/context`` answer, and every
+    instruction source the session would load, marked included or not. *included* is the
+    paths you allow (``None``: all of them).
 
     Only instructions you include are authorized; by default nothing beyond the brief is (no
     instructions, skills, MCP servers, agents or added context), so a session that would load
@@ -1701,7 +2733,12 @@ def context_from_launcher(
         raise AuthorityError(
             ErrorCode.LAUNCHER_UNREACHABLE, f"The launcher's context answer is invalid: {exc}."
         ) from None
-    if history is None:
+    if session_id is None and history is not None:
+        raise AuthorityError(
+            ErrorCode.LAUNCHER_UNREACHABLE,
+            "The launcher's context answer for a new session carries a history.",
+        )
+    if session_id is not None and history is None:
         raise AuthorityError(
             ErrorCode.SESSION_NOT_FOUND,
             f"The launch sandbox holds no enrolled transcript for session {session_id}.",
