@@ -8,22 +8,27 @@
   the context in full, and each time in your time zone and in UTC, a cutoff with the time
   left if the task started now (section 6.4).
 - Parsing of the times and durations you give (``--cutoff``, ``--cutoff-in``,
-  ``--approval-expires``, ``--since``).
+  ``--approval-expires``, ``--since``), and the options of the commands that order a document
+  with a first task: the brief (``--brief-file``, ``--purpose``), its cutoff, the approval
+  expiry and the instruction sources you include.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, tzinfo
+from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
 from orbital_core.bridges.models.decision_context import DecisionContext, HistoryKind
 from orbital_core.bridges.models.operator_decision import OperatorDecision
 from orbital_core.bridges.models.utils import format_time, sha256_hex, utc_now
+from orbital_core.control.control_client import ControlError
 
 if TYPE_CHECKING:
     from orbital_core.control.control_client import ControlClient
@@ -34,6 +39,7 @@ EXIT_SUCCEEDED = 0
 EXIT_FAILED = 1
 EXIT_USAGE = 2
 CONFIRM_LENGTH = 8
+MAX_BRIEF_FILE_BYTES = 1024 * 1024
 DURATION_PATTERN = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
 TIME_WITH_OFFSET = re.compile(
     r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})"
@@ -116,6 +122,76 @@ def parse_duration(text: str, what: str) -> int:
 def order_time(moment: datetime) -> str:
     """A time as the host's documents take it (UTC, at most millisecond precision)."""
     return format_time(moment.replace(microsecond=moment.microsecond - moment.microsecond % 1000))
+
+
+# --- the options of a document with a first task -----------------------------------------------
+
+
+def add_cutoff_options(parser: argparse.ArgumentParser) -> None:
+    """The cutoff (``--cutoff`` or ``--cutoff-in``), the approval expiry and the instruction
+    sources you include."""
+    cutoff = parser.add_mutually_exclusive_group()
+    cutoff.add_argument("--cutoff", metavar="TIME", help="the absolute cutoff, with its offset")
+    cutoff.add_argument("--cutoff-in", metavar="DURATION", help="such as 45m or 1h30m")
+    parser.add_argument("--approval-expires", metavar="TIME")
+    parser.add_argument(
+        "--allow-instructions",
+        metavar="PATH|all",
+        action="append",
+        default=[],
+        help="include an instruction source the session would load (repeatable)",
+    )
+
+
+def cutoff_order(args: argparse.Namespace) -> dict[str, Any]:
+    """The order fields of the cutoff options. Raises ``ControlError``."""
+    order: dict[str, Any] = {}
+    try:
+        if args.cutoff:
+            order["cutoff"] = order_time(parse_moment(args.cutoff, "--cutoff"))
+        if args.cutoff_in:
+            order["cutoff_in_seconds"] = parse_duration(args.cutoff_in, "--cutoff-in")
+        if args.approval_expires:
+            order["approval_expires"] = order_time(
+                parse_moment(args.approval_expires, "--approval-expires")
+            )
+    except ValueError as exc:
+        raise ControlError(str(exc)) from None
+    allowed = list(dict.fromkeys(args.allow_instructions))
+    if "all" in allowed:
+        order["instructions"] = "all"
+    elif allowed:
+        order["instructions"] = allowed
+    return order
+
+
+def add_brief_options(parser: argparse.ArgumentParser) -> None:
+    """``--brief-file``, ``--purpose``, the cutoff, the approval expiry, the instructions."""
+    parser.add_argument("--brief-file", metavar="F", type=Path, required=True)
+    parser.add_argument("--purpose", metavar="P")
+    add_cutoff_options(parser)
+
+
+def brief_order(args: argparse.Namespace) -> dict[str, Any]:
+    """The order fields of the brief options. Raises ``ControlError``."""
+    path: Path = args.brief_file
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ControlError(f"the brief file {path} cannot be read ({exc.strerror})") from None
+    if len(raw) > MAX_BRIEF_FILE_BYTES:
+        raise ControlError(f"the brief file {path} is larger than {MAX_BRIEF_FILE_BYTES} bytes")
+    try:
+        brief = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ControlError(f"the brief file {path} is not UTF-8") from None
+    if not brief.strip():
+        raise ControlError(f"the brief file {path} is empty")
+    order: dict[str, Any] = {"brief": brief}
+    if args.purpose:
+        order["purpose"] = args.purpose
+    order.update(cutoff_order(args))
+    return order
 
 
 # --- rendering ---------------------------------------------------------------------------------
