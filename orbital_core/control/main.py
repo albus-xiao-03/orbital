@@ -13,8 +13,10 @@ from collections.abc import Sequence
 
 from orbital_core.control import (
     create_command,
+    decide_command,
     engagement_command,
     launcher_command,
+    requests_command,
     select_command,
     sessions_command,
     status_command,
@@ -31,8 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orbital-control",
         description=(
-            "ORBITAL's operator command line: the engagement, the sessions and your signed "
-            "decisions, through the host service's operator socket."
+            "ORBITAL's operator command line: the engagement, the sessions, Codex's requests "
+            "and your signed decisions, through the host service's operator socket."
         ),
     )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
@@ -41,6 +43,8 @@ def build_parser() -> argparse.ArgumentParser:
     sessions_command.register(commands)
     select_command.register(commands)
     create_command.register(commands)
+    requests_command.register(commands)
+    decide_command.register(commands)
     launcher_command.register(commands)
     return parser
 
