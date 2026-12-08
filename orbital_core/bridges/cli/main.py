@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 
 from orbital_core.bridges.cli.delegate_command import DelegateCommand
 from orbital_core.bridges.cli.ping_command import PingCommand
+from orbital_core.bridges.cli.propose_command import ProposeCommand
 from orbital_core.bridges.cli.selection_command import SelectionCommand
 from orbital_core.bridges.cli.serve_command import ServeCommand
 from orbital_core.bridges.cli.submit_command import SubmitCommand
@@ -22,8 +23,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="orbital-bridge",
         description=(
             "Network bridge that delegates tasks to Claude Code: R1's submit and wait, and "
-            "the Codex-side delegate, task and selection. Results are printed as JSON on "
-            "stdout (delegate prints NDJSON, the task id first); logs go to stderr."
+            "the Codex-side delegate, task, selection and propose. Results are printed as "
+            "JSON on stdout (delegate and propose print NDJSON, the task or request id "
+            "first); logs go to stderr."
         ),
         epilog=EXIT_CODES_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -36,10 +38,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     DelegateCommand().configure(commands)
     TaskCommand().configure(commands)
     SelectionCommand().configure(commands)
+    ProposeCommand().configure(commands)
     tokens = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(tokens)
-    # The tokens after the program's name, as the shell passed them: delegate rebuilds its
-    # attested content from them (section 7.5).
+    # The tokens after the program's name, as the shell passed them: delegate and propose
+    # rebuild their attested content from them (section 7.5).
     args.argv = tokens
     handler: Callable[[argparse.Namespace], int] = args.handler
     return handler(args)
