@@ -1,0 +1,227 @@
+"""The operator interface's routes on the host's Unix socket (R1a section 7.3).
+
+Nothing here is signed with a shared key: the socket's mode and the peer's user id are the
+access, and your decisions carry your own SSH signatures, which the authority verifies.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, cast
+
+from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.operator_decision import DecisionOperation
+from orbital_core.bridges.models.utils import is_task_id, is_uuid, parse_time
+from orbital_core.bridges.server.json_request_handler import (
+    JsonRequestHandler,
+    Reply,
+    Request,
+    RequestError,
+)
+from orbital_core.bridges.utils import (
+    ABORT,
+    CAPABILITIES_PATH,
+    CREDENTIAL_ROTATE_PATH,
+    DECISION_DOCUMENTS_PATH,
+    DECISIONS_PATH,
+    EXTENSION_DOCUMENT_PATH,
+    HOLDS_PATH,
+    MAX_SIGNATURE_BYTES,
+    OPERATOR_EXECUTOR_PATH,
+    OPERATOR_LAUNCHER_PATH,
+    OPERATOR_RELAY_PATH,
+    OPERATOR_REQUESTS_PATH,
+    OPERATOR_TRANSITIONS_PATH,
+    SELECTION_PATH,
+    SESSIONS_PATH,
+    TIMELINE_PATH,
+    TRANSITIONS_PATH,
+    V2_TASKS_PATH,
+    decode_base64,
+    path_segments,
+)
+from orbital_core.host.decision_verifier import MAX_DOCUMENT_BYTES
+from orbital_core.host.session_authority import AuthorityError, SessionAuthority
+from orbital_core.host.utils import unix_peer_uid
+
+if TYPE_CHECKING:
+    from orbital_core.host.operator_server import OperatorServer
+
+MAX_PAGE = 500
+
+
+class OperatorRequestHandler(JsonRequestHandler):
+    """Routes of the operator socket."""
+
+    authenticated = False
+    failure_message = "The host service failed unexpectedly while handling the request."
+
+    @property
+    def authority(self) -> SessionAuthority:
+        return cast("OperatorServer", self.server).authority
+
+    def admit(self, request: Request) -> None:
+        uid = unix_peer_uid(self.connection)
+        if uid != os.geteuid():
+            raise RequestError(
+                403, ErrorCode.UNAUTHORIZED, "This socket answers only the user who runs the host."
+            )
+
+    def route(self, request: Request) -> Reply:
+        try:
+            return self._route(request)
+        except AuthorityError as exc:
+            extra = {"reason": exc.reason} if exc.reason is not None else None
+            raise RequestError.of(exc.code, exc.message, task_id=exc.task_id, extra=extra) from None
+
+    def _route(self, request: Request) -> Reply:
+        path = request.path
+        authority = self.authority
+        reads: dict[str, Callable[[], dict[str, Any]]] = {
+            CAPABILITIES_PATH: authority.capabilities,
+            SELECTION_PATH: lambda: authority.snapshot().to_dict(),
+            SESSIONS_PATH: authority.sessions_document,
+            HOLDS_PATH: authority.holds_document,
+            OPERATOR_EXECUTOR_PATH: lambda: authority.link_document("executor"),
+        }
+        if path in reads:
+            self.require_method(request, "GET")
+            return Reply(200, reads[path]())
+        if path == OPERATOR_LAUNCHER_PATH:
+            self.require_method(request, "GET")
+            return Reply(200, self._launcher(request))
+        if path == OPERATOR_RELAY_PATH:
+            self.require_method(request, "GET")
+            return Reply(200, self._relay(request))
+        if path == TRANSITIONS_PATH:
+            self.require_method(request, "GET")
+            after = request.query_int("after", 0, minimum=0, maximum=2**53)
+            limit = request.query_int("limit", 100, minimum=1, maximum=MAX_PAGE)
+            return Reply(200, authority.transitions_document(after, limit))
+        if path == TIMELINE_PATH:
+            self.require_method(request, "GET")
+            after = request.query_int("after", 0, minimum=0, maximum=2**53)
+            limit = request.query_int("limit", 100, minimum=1, maximum=MAX_PAGE)
+            return Reply(200, authority.timeline_document(after, limit))
+        if path == OPERATOR_REQUESTS_PATH:
+            self.require_method(request, "GET")
+            limit = request.query_int("limit", 100, minimum=1, maximum=MAX_PAGE)
+            return Reply(200, authority.requests_document(request.query_value("state"), limit))
+        if path == EXTENSION_DOCUMENT_PATH:
+            self.require_method(request, "GET")
+            task = request.query_value("task")
+            if not is_task_id(task) or task is None:
+                raise RequestError(400, ErrorCode.INVALID_REQUEST, "task must be a task id.")
+            return Reply(200, authority.extension_document(task))
+        if path == DECISION_DOCUMENTS_PATH:
+            self.require_method(request, "POST")
+            return Reply(200, authority.issue_document(request.json()))
+        if path == DECISIONS_PATH:
+            self.require_method(request, "POST")
+            raw, signature = _signed(request)
+            return Reply(200, authority.apply_decision(raw, signature))
+        if path == CREDENTIAL_ROTATE_PATH:
+            self.require_method(request, "POST")
+            raw, signature = _signed(request)
+            return Reply(
+                200,
+                authority.apply_decision(raw, signature, only=DecisionOperation.CREDENTIAL_ROTATE),
+            )
+        return self._route_by_id(request)
+
+    def _route_by_id(self, request: Request) -> Reply:
+        path = request.path
+        authority = self.authority
+        task = path_segments(path, V2_TASKS_PATH + "/")
+        if task is not None and len(task) == 1:
+            self.require_method(request, "GET")
+            return Reply(200, authority.task(_id(task[0], "task")).to_dict())
+        found = path_segments(path, OPERATOR_REQUESTS_PATH + "/")
+        if found is not None and len(found) == 1:
+            self.require_method(request, "GET")
+            return Reply(200, authority.request_document(_id(found[0], "request")))
+        found = path_segments(path, DECISION_DOCUMENTS_PATH + "/")
+        if found is not None and len(found) == 1:
+            self.require_method(request, "GET")
+            return Reply(200, authority.answer_document(_id(found[0], "request")))
+        found = path_segments(path, OPERATOR_TRANSITIONS_PATH + "/")
+        if found is not None and len(found) == 1:
+            self.require_method(request, "GET")
+            return Reply(200, authority.transition_document(_id(found[0], "transition")))
+        if found is not None and len(found) == 2 and found[1] == ABORT:
+            self.require_method(request, "POST")
+            return Reply(200, authority.abort_transition(_id(found[0], "transition")))
+        raise self.unknown_route(request)
+
+    def _launcher(self, request: Request) -> dict[str, Any]:
+        """The launcher link and the launcher's record, filtered by ``dispatch``,
+        ``transition``, ``since``, ``after`` and ``limit``."""
+        since = request.query_value("since")
+        if since is not None:
+            try:
+                parse_time(since, "since")
+            except ValueError as exc:
+                raise RequestError(400, ErrorCode.INVALID_REQUEST, f"{exc}.") from None
+        after = request.query_int("after", 0, minimum=0, maximum=2**53)
+        limit = request.query_int("limit", 100, minimum=1, maximum=MAX_PAGE)
+        dispatch_id = _optional_id(request, "dispatch")
+        transition_id = _optional_id(request, "transition")
+        document = self.authority.link_document("launcher")
+        try:
+            document["record"] = self.authority.launcher_record(
+                after=after,
+                limit=limit,
+                dispatch_id=dispatch_id,
+                transition_id=transition_id,
+                since=since,
+            )
+        except AuthorityError as exc:
+            document["record"] = None
+            document["record_error"] = exc.message
+        return document
+
+    def _relay(self, request: Request) -> dict[str, Any]:
+        document = self.authority.link_document("relay")
+        try:
+            document["attestations"] = self.authority.relay_attestations(
+                _optional_id(request, "thread")
+            )
+        except AuthorityError as exc:
+            document["attestations"] = None
+            document["attestations_error"] = exc.message
+        return document
+
+
+def _optional_id(request: Request, name: str) -> str | None:
+    value = request.query_value(name)
+    if value is not None and not is_uuid(value):
+        raise RequestError(400, ErrorCode.INVALID_REQUEST, f"{name} must be an id.")
+    return value
+
+
+def _id(value: str, what: str) -> str:
+    if not is_uuid(value):
+        raise RequestError(
+            400, ErrorCode.INVALID_REQUEST, f"The {what} id in the path is not a canonical UUID."
+        )
+    return value
+
+
+def _signed(request: Request) -> tuple[bytes, str]:
+    """``{"document": "<base64>", "signature": "<armored SSH signature>"}``."""
+    body = request.json()
+    signature = body.get("signature")
+    try:
+        raw = decode_base64(body.get("document"), "document", limit=MAX_DOCUMENT_BYTES)
+    except ValueError as exc:
+        raise RequestError(400, ErrorCode.INVALID_REQUEST, f"{exc}.") from None
+    if (
+        not isinstance(signature, str)
+        or not signature
+        or len(signature.encode("utf-8")) > MAX_SIGNATURE_BYTES
+    ):
+        raise RequestError(
+            400, ErrorCode.INVALID_REQUEST, "signature must be an armored SSH signature."
+        )
+    return raw, signature
