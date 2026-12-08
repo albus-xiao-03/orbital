@@ -1,0 +1,156 @@
+"""Settings of the host service (plan R1a section 7.8)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import ClassVar, Self
+
+import orbital_core
+from orbital_core.bridges.utils import (
+    env_float,
+    env_int,
+    env_path,
+    env_text,
+    http_base_url,
+    parse_address,
+)
+from orbital_core.host.utils import check_outside_mounts, parse_mounts
+
+
+@dataclass(frozen=True, slots=True)
+class HostConfig:
+    """Where the host service keeps its state, where it listens, and how it reaches the
+    launcher, the executor and the relay.
+
+    :meth:`from_env` refuses settings that would put an ORBITAL authority under a directory
+    mounted into an agent sandbox (section 8.6): the package, the interpreter, the state, the
+    socket and the trusted signers.
+    """
+
+    state_dir: Path
+    socket_path: Path
+    sandbox_mounts: tuple[Path, ...]
+    agent_host: str = "127.0.0.1"
+    agent_port: int = 8765
+    retained_tasks: int = 100
+    executor_url: str = "http://127.0.0.1:8775"
+    executor_key_file: Path | None = None
+    launcher_url: str = "http://127.0.0.1:8780"
+    launcher_key_file: Path | None = None
+    relay_url: str = "http://127.0.0.1:8768"
+    relay_key_file: Path | None = None
+    clock_error_bound_ns: int | None = None
+    ssh_keygen: str = "ssh-keygen"
+    max_request_bytes: int = 1048576
+    socket_timeout_seconds: float = 30.0
+    clock_skew_seconds: int = 300
+    link_timeout_seconds: float = 5.0
+
+    STORE_NAME: ClassVar[str] = "authority.sqlite3"
+    LOCK_NAME: ClassVar[str] = "host.lock"
+    TRUSTED_SIGNERS_NAME: ClassVar[str] = "trusted_signers"
+
+    def __post_init__(self) -> None:
+        for name in ("state_dir", "socket_path"):
+            path = getattr(self, name)
+            if not isinstance(path, Path) or not path.is_absolute():
+                raise ValueError(f"{name} must be an absolute path")
+        for name, value in (
+            ("retained_tasks", self.retained_tasks),
+            ("agent_port", self.agent_port),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.agent_port > 65535:
+            raise ValueError("agent_port must be a port number")
+        for name in ("executor_url", "launcher_url", "relay_url"):
+            object.__setattr__(self, name, http_base_url(getattr(self, name), name))
+        defaults = {
+            "executor_key_file": "executor.key",
+            "launcher_key_file": "launcher.key",
+            "relay_key_file": "relay.key",
+        }
+        for name, file_name in defaults.items():
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, self.state_dir / file_name)
+
+    @property
+    def store_path(self) -> Path:
+        """The authoritative store, ``<state>/authority.sqlite3`` (D1)."""
+        return self.state_dir / self.STORE_NAME
+
+    @property
+    def lock_path(self) -> Path:
+        """The host lock, ``<state>/host.lock`` (D8)."""
+        return self.state_dir / self.LOCK_NAME
+
+    @property
+    def trusted_signers_path(self) -> Path:
+        """Your trusted signers (OpenSSH ``allowed_signers``): ``<state>/trusted_signers``."""
+        return self.state_dir / self.TRUSTED_SIGNERS_NAME
+
+    def key_files(self) -> dict[str, Path]:
+        """The three link keys' files, by link."""
+        files = {
+            "executor": self.executor_key_file,
+            "launcher": self.launcher_key_file,
+            "relay": self.relay_key_file,
+        }
+        return {name: path for name, path in files.items() if path is not None}
+
+    def check_placement(self) -> None:
+        """Refuse when the package, the interpreter, the state, the socket or the trusted
+        signers lie under a directory mounted into an agent sandbox (section 8.6)."""
+        package = Path(orbital_core.__file__).resolve().parent
+        check_outside_mounts(
+            {
+                "the orbital_core package": package,
+                "the Python interpreter": Path(sys.executable),
+                "the state directory": self.state_dir,
+                "the operator socket": self.socket_path,
+                "the trusted signers": self.trusted_signers_path,
+            },
+            self.sandbox_mounts,
+        )
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
+        """Build the settings from the ``ORBITAL_HOST_*`` and link variables (section 7.8)."""
+        source = os.environ if env is None else env
+        mounts = parse_mounts(source.get("ORBITAL_HOST_SANDBOX_MOUNTS", ""))
+        xdg = env_path(source, "XDG_STATE_HOME", None) or Path("~/.local/state").expanduser()
+        state = env_path(source, "ORBITAL_HOST_STATE_DIR", None) or xdg / "orbital" / "host"
+        socket_path = env_path(source, "ORBITAL_HOST_SOCKET_PATH", None) or state / "operator.sock"
+        host, port = parse_address(
+            env_text(source, "ORBITAL_HOST_AGENT_ADDRESS", "127.0.0.1:8765"),
+            "ORBITAL_HOST_AGENT_ADDRESS",
+        )
+        bound = env_float(source, "ORBITAL_CLOCK_ERROR_BOUND", None)
+        if bound is not None and bound < 0:
+            raise ValueError("ORBITAL_CLOCK_ERROR_BOUND cannot be negative")
+        ssh_keygen = shutil.which("ssh-keygen", path=source.get("PATH", os.defpath))
+        if ssh_keygen is None:
+            raise ValueError("ssh-keygen (OpenSSH) is not on PATH; decisions cannot be verified")
+        config = cls(
+            state_dir=state,
+            socket_path=socket_path,
+            sandbox_mounts=mounts,
+            agent_host=host,
+            agent_port=port,
+            retained_tasks=env_int(source, "ORBITAL_HOST_RETAINED_TASKS", 100),
+            executor_url=env_text(source, "ORBITAL_EXECUTOR_URL", "http://127.0.0.1:8775"),
+            executor_key_file=env_path(source, "ORBITAL_EXECUTOR_KEY_FILE", None),
+            launcher_url=env_text(source, "ORBITAL_LAUNCHER_CONTROL_URL", "http://127.0.0.1:8780"),
+            launcher_key_file=env_path(source, "ORBITAL_LAUNCHER_KEY_FILE", None),
+            relay_url=env_text(source, "ORBITAL_RELAY_URL", "http://127.0.0.1:8768"),
+            relay_key_file=env_path(source, "ORBITAL_RELAY_KEY_FILE", None),
+            clock_error_bound_ns=None if bound is None else round(bound * 1_000_000_000),
+            ssh_keygen=str(Path(ssh_keygen).resolve()),
+        )
+        config.check_placement()
+        return config
