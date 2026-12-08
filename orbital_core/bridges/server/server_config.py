@@ -1,141 +1,193 @@
-"""Settings of the Claude-side bridge server."""
+"""Settings of the executor, ``orbital-bridge serve`` in the worker sandbox (plan R1a 5.3, 7.4,
+7.8; D8, D17, D18, D25, D29).
+
+Plan section 7.8 names these, with their defaults:
+
+- ``ORBITAL_EXECUTOR_KEY`` (required): the executor key, entered in the shell that starts the
+  executor (``read -rs ORBITAL_EXECUTOR_KEY; export ORBITAL_EXECUTOR_KEY``) and removed from
+  the process environment at once (D18); the host holds the same key in
+  ``<state>/executor.key``.
+- ``ORBITAL_EXECUTOR_BIND`` (``eth0``'s address) and ``ORBITAL_EXECUTOR_PORT`` (``8775``): the
+  ``/x1/`` listener for the host's executor link, which you publish as ``127.0.0.1:8775:8775``.
+- ``ORBITAL_EXEC_BIND`` (``eth0``'s address) and ``ORBITAL_EXEC_PORT`` (``8776``): the exec
+  service, ``/e1/``, which the launcher's exec client reaches.
+- ``ORBITAL_EXECUTOR_STATE_DIR`` (``~/.local/state/orbital/executor``): the executor's record,
+  lock and owner file.
+- ``ORBITAL_LEFTOVER_GRACE_SECONDS`` (``10``): how long processes a task's root left may run
+  before bounded termination (D17).
+- ``ORBITAL_FREEZE_MARGIN_SECONDS`` (``1``) and ``ORBITAL_CLOCK_DRIFT_PPM`` (``100``): the freeze
+  margin m and the drift allowance rho of the time bound (D29).
+- ``ORBITAL_EXEC_USER`` (``orbital-exec``) and ``ORBITAL_TOOL_USER`` (``orbital-tool``): the
+  protected worker's two users (OD-17); ``serve --check`` reports the profile, and the executor
+  refuses dispatches (``profile_violation``) when what it can see of it does not hold.
+
+Two settings section 7.8 does not name:
+
+- ``ORBITAL_EXECUTOR_CGROUP``: the cgroup the sandbox's root-owned supervisor delegates to the
+  executor, under which it creates each dispatch's cgroup. Without it the executor follows each
+  dispatch's processes by session only, an unsupported profile whose facts are evidence only.
+- R1's ``ORBITAL_BRIDGE_WORKDIR``, kept as the project root on the worker side (default: the
+  current directory): a command runs there when the directory the exec client names cannot be
+  entered here.
+
+The test profile is set only by ``serve --test-profile``, never from the environment or the
+host link: under it the executor serves dispatches where the worker profile does not hold, and
+its ``hello`` says so.
+"""
 
 from __future__ import annotations
 
 import os
-import re
-import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import Self
 
 from orbital_core.bridges.auth.shared_key import SharedKey
-from orbital_core.bridges.utils import env_int, env_text
+from orbital_core.bridges.models.time_bound import DEFAULT_DRIFT_PPM, NS_PER_SECOND
+from orbital_core.bridges.utils import (
+    env_float,
+    env_int,
+    env_path,
+    env_text,
+    interface_address,
+    state_home,
+)
+
+KEY_VARIABLE = "ORBITAL_EXECUTOR_KEY"
+DEFAULT_PORT = 8775
+DEFAULT_EXEC_PORT = 8776
+DEFAULT_INTERFACE = "eth0"
+DEFAULT_EXEC_USER = "orbital-exec"
+DEFAULT_TOOL_USER = "orbital-tool"
+DEFAULT_LEFTOVER_GRACE_SECONDS = 10.0
+# The tool user's PATH: the system's programs only (nothing from the executor's environment).
+TOOL_PATH = "/usr/local/bin:/usr/bin:/bin"
+WORKER_SHELL = "bash"
 
 
 @dataclass(frozen=True, slots=True)
 class ServerConfig:
-    """Settings of the bridge server (plan section 13).
+    """Where the executor keeps its record, which users and cgroup it runs tools with, where
+    it listens."""
 
-    ``claude_args`` must not contain flags that would change the output contract the bridge
-    relies on (``-p``/``--print``, ``--output-format``, ``--input-format``, ``--session-id``,
-    ``-r``/``--resume``, ``-c``/``--continue``, ``--verbose``).
-    """
-
-    key: SharedKey
-    # The server listens on every interface by default so that a sandbox can publish its port.
-    host: str = "0.0.0.0"  # noqa: S104
-    port: int = 8765
-    workdir: Path = field(default_factory=Path.cwd)
-    claude_bin: str = "claude"
-    claude_args: tuple[str, ...] = ("--permission-prompts", "none")
-    max_execution_timeout_seconds: int = 14400
-    max_request_bytes: int = 1048576
-    retained_tasks: int = 100
-    clock_skew_seconds: int = 300
+    key: SharedKey = field(repr=False)
+    bind: str
+    exec_bind: str
+    state_dir: Path
+    workdir: Path
+    port: int = DEFAULT_PORT
+    exec_port: int = DEFAULT_EXEC_PORT
+    cgroup: Path | None = None
+    exec_user: str = DEFAULT_EXEC_USER
+    tool_user: str = DEFAULT_TOOL_USER
+    leftover_grace_seconds: float = DEFAULT_LEFTOVER_GRACE_SECONDS
+    freeze_margin_ns: int = NS_PER_SECOND
+    drift_ppm: int = DEFAULT_DRIFT_PPM
+    test_profile: bool = False
+    tool_path: str = TOOL_PATH
+    worker_shell: str = WORKER_SHELL
+    max_request_bytes: int = 16 * 1024 * 1024
     socket_timeout_seconds: float = 30.0
-    grace_seconds: float = 5.0
-
-    FORBIDDEN_CLAUDE_ARGS: ClassVar[frozenset[str]] = frozenset(
-        {
-            "-p",
-            "--print",
-            "--output-format",
-            "--input-format",
-            "--session-id",
-            "-r",
-            "--resume",
-            "-c",
-            "--continue",
-            "--verbose",
-        }
-    )
-    FORBIDDEN_SHORT_LETTERS: ClassVar[frozenset[str]] = frozenset("prc")
+    clock_skew_seconds: int = 300
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, SharedKey):
             raise ValueError("key must be a SharedKey")
-        if not isinstance(self.host, str) or not self.host.strip():
-            raise ValueError("host must be a non-empty string")
-        if (
-            isinstance(self.port, bool)
-            or not isinstance(self.port, int)
-            or not 0 <= self.port <= 65535
-        ):
-            raise ValueError("port must be an integer between 0 and 65535")
-        if not isinstance(self.workdir, Path):
-            raise ValueError("workdir must be a Path")
-        if not isinstance(self.claude_bin, str) or not self.claude_bin.strip():
-            raise ValueError("claude_bin must be a non-empty string")
-        if not isinstance(self.claude_args, tuple) or not all(
-            isinstance(arg, str) for arg in self.claude_args
-        ):
-            raise ValueError("claude_args must be a tuple of strings")
-        for arg in self.claude_args:
-            flag = arg.split("=", 1)[0]
-            combined_short = re.fullmatch(r"-[A-Za-z]{2,}", flag) is not None
-            if flag in self.FORBIDDEN_CLAUDE_ARGS or (
-                combined_short and set(flag[1:]) & self.FORBIDDEN_SHORT_LETTERS
-            ):
-                raise ValueError(
-                    f"claude_args must not contain {arg!r}: the bridge sets Claude Code's "
-                    "output contract itself"
-                )
-        for name in (
-            "max_execution_timeout_seconds",
-            "max_request_bytes",
-            "retained_tasks",
-            "clock_skew_seconds",
-        ):
+        for name in ("bind", "exec_bind", "exec_user", "tool_user", "tool_path", "worker_shell"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"{name} must be an integer of at least 1")
-        for name in ("socket_timeout_seconds", "grace_seconds"):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string")
+        for name in ("port", "exec_port"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int | float) or not value > 0:
-                raise ValueError(f"{name} must be a positive number")
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 65535:
+                raise ValueError(f"{name} must be a port number")
+        for name in ("state_dir", "workdir"):
+            path = getattr(self, name)
+            if not isinstance(path, Path) or not path.is_absolute():
+                raise ValueError(f"{name} must be an absolute path")
+        if self.cgroup is not None and (
+            not isinstance(self.cgroup, Path) or not self.cgroup.is_absolute()
+        ):
+            raise ValueError("cgroup must be an absolute path")
+        if not self.leftover_grace_seconds >= 0:
+            raise ValueError("the leftover grace cannot be negative")
+        if self.freeze_margin_ns < 0:
+            raise ValueError("the freeze margin cannot be negative")
+        if self.drift_ppm < 0:
+            raise ValueError("the drift allowance cannot be negative")
+        for name in ("max_request_bytes", "socket_timeout_seconds", "clock_skew_seconds"):
+            if not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be positive")
+
+    # --- the executor's files --------------------------------------------------------------
+
+    @property
+    def store_path(self) -> Path:
+        """The executor's record."""
+        return self.state_dir / "executor.sqlite3"
+
+    @property
+    def lock_path(self) -> Path:
+        """One executor per record (D8)."""
+        return self.state_dir / "executor.lock"
+
+    @property
+    def owner_path(self) -> Path:
+        """Who holds the executor's scope, for diagnosis."""
+        return self.state_dir / "executor.owner"
 
     @classmethod
-    def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
-        """Build the settings from ``ORBITAL_BRIDGE_*`` variables; unset ones keep the defaults.
-
-        ``ORBITAL_BRIDGE_KEY`` is required. ``ORBITAL_BRIDGE_CLAUDE_ARGS`` uses shell syntax and,
-        when set (even to an empty value), replaces the default ``--permission-prompts none``.
-        """
+    def from_env(cls, env: Mapping[str, str] | None = None, *, test_profile: bool = False) -> Self:
+        """Build the settings from the environment; raises ``ValueError`` naming the variable."""
         source = os.environ if env is None else env
-        key_text = source.get("ORBITAL_BRIDGE_KEY", "").strip()
+        key_text = source.get(KEY_VARIABLE, "").strip()
         if not key_text:
             raise ValueError(
-                "ORBITAL_BRIDGE_KEY is not set; generate one with "
-                'python3 -c "import secrets; print(secrets.token_urlsafe(32))"'
+                f"{KEY_VARIABLE} is not set; enter the executor key in this shell "
+                f"(read -rs {KEY_VARIABLE}; export {KEY_VARIABLE})"
             )
         try:
             key = SharedKey.from_text(key_text)
         except ValueError as exc:
-            raise ValueError(f"ORBITAL_BRIDGE_KEY is invalid: {exc}") from None
-        settings: dict[str, Any] = {}
-        if source.get("ORBITAL_BRIDGE_HOST", "").strip():
-            settings["host"] = env_text(source, "ORBITAL_BRIDGE_HOST", "")
-        if source.get("ORBITAL_BRIDGE_WORKDIR", "").strip():
-            settings["workdir"] = Path(env_text(source, "ORBITAL_BRIDGE_WORKDIR", ""))
-        if source.get("ORBITAL_BRIDGE_CLAUDE_BIN", "").strip():
-            settings["claude_bin"] = env_text(source, "ORBITAL_BRIDGE_CLAUDE_BIN", "")
-        if "ORBITAL_BRIDGE_CLAUDE_ARGS" in source:
-            try:
-                settings["claude_args"] = tuple(shlex.split(source["ORBITAL_BRIDGE_CLAUDE_ARGS"]))
-            except ValueError as exc:
-                raise ValueError(
-                    f"ORBITAL_BRIDGE_CLAUDE_ARGS is not valid shell syntax: {exc}"
-                ) from None
-        integers = (
-            ("ORBITAL_BRIDGE_PORT", "port"),
-            ("ORBITAL_BRIDGE_MAX_EXECUTION_TIMEOUT", "max_execution_timeout_seconds"),
-            ("ORBITAL_BRIDGE_MAX_REQUEST_BYTES", "max_request_bytes"),
-            ("ORBITAL_BRIDGE_RETAINED_TASKS", "retained_tasks"),
-            ("ORBITAL_BRIDGE_CLOCK_SKEW", "clock_skew_seconds"),
+            raise ValueError(f"{KEY_VARIABLE} is invalid: {exc}") from None
+        grace = env_float(source, "ORBITAL_LEFTOVER_GRACE_SECONDS", DEFAULT_LEFTOVER_GRACE_SECONDS)
+        if grace is None or grace < 0:
+            raise ValueError("ORBITAL_LEFTOVER_GRACE_SECONDS cannot be negative")
+        margin = env_float(source, "ORBITAL_FREEZE_MARGIN_SECONDS", 1.0)
+        if margin is None or margin < 0:
+            raise ValueError("ORBITAL_FREEZE_MARGIN_SECONDS cannot be negative")
+        drift = env_int(source, "ORBITAL_CLOCK_DRIFT_PPM", DEFAULT_DRIFT_PPM)
+        if drift < 0:
+            raise ValueError("ORBITAL_CLOCK_DRIFT_PPM cannot be negative")
+        state_dir = env_path(source, "ORBITAL_EXECUTOR_STATE_DIR", None)
+        workdir = env_text(source, "ORBITAL_BRIDGE_WORKDIR", "")
+        return cls(
+            key=key,
+            bind=_address(source, "ORBITAL_EXECUTOR_BIND"),
+            exec_bind=_address(source, "ORBITAL_EXEC_BIND"),
+            state_dir=state_dir or state_home(source) / "orbital" / "executor",
+            workdir=(Path(workdir).expanduser() if workdir else Path.cwd()).resolve(),
+            port=env_int(source, "ORBITAL_EXECUTOR_PORT", DEFAULT_PORT),
+            exec_port=env_int(source, "ORBITAL_EXEC_PORT", DEFAULT_EXEC_PORT),
+            cgroup=env_path(source, "ORBITAL_EXECUTOR_CGROUP", None),
+            exec_user=env_text(source, "ORBITAL_EXEC_USER", DEFAULT_EXEC_USER),
+            tool_user=env_text(source, "ORBITAL_TOOL_USER", DEFAULT_TOOL_USER),
+            leftover_grace_seconds=grace,
+            freeze_margin_ns=round(margin * NS_PER_SECOND),
+            drift_ppm=drift,
+            test_profile=test_profile,
         )
-        for env_name, field_name in integers:
-            if source.get(env_name, "").strip():
-                settings[field_name] = env_int(source, env_name, 0)
-        return cls(key=key, **settings)
+
+
+def _address(source: Mapping[str, str], name: str) -> str:
+    """*name*'s address, or ``eth0``'s (a sandbox's published ports reach it)."""
+    value = env_text(source, name, "")
+    if value:
+        return value
+    found = interface_address(DEFAULT_INTERFACE)
+    if found is None:
+        raise ValueError(
+            f"{DEFAULT_INTERFACE} has no address; set {name} to the address the sandbox publishes"
+        )
+    return found
