@@ -27,31 +27,28 @@ from __future__ import annotations
 import argparse
 import math
 import os
-import sys
-from collections.abc import Sequence
 from typing import Any
 
 from orbital_core.bridges.cli.utils import (
     EXIT_SUCCEEDED,
     EXIT_USAGE,
+    STDIN,
     add_client_options,
+    attested_content,
     build_session_client,
     exit_code_for,
     print_json,
+    read_brief,
     usage_error,
 )
 from orbital_core.bridges.client.utils.session_client import (
     TaskOutcome,
-    brief_bytes,
     new_delimiter,
     selection_fields,
 )
-from orbital_core.bridges.models.attestation import AttestedContent
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
 from orbital_core.bridges.models.utils import is_task_id, is_uuid, new_task_id
-
-STDIN = "-"
 
 
 class DelegateCommand:
@@ -114,10 +111,7 @@ class DelegateCommand:
         except ValueError as exc:
             return _refuse(task_id, str(exc))
         try:
-            if args.prompt == STDIN:
-                body = brief_bytes(sys.stdin.buffer.read(), heredoc=args.heredoc)
-            else:
-                body = str(args.prompt).encode("utf-8")
+            body = read_brief(args.prompt, heredoc=args.heredoc)
             prompt = body.decode("utf-8")
         except (OSError, UnicodeError) as exc:
             return _refuse(task_id, f"cannot read the brief: {exc}")
@@ -138,7 +132,9 @@ class DelegateCommand:
             "expected_selection_revision": args.revision,
             "attested": None,
         }
-        attested = attested_content(getattr(args, "argv", None), body, args.prompt == STDIN)
+        attested = attested_content(
+            getattr(args, "argv", None), body, from_stdin=args.prompt == STDIN
+        )
         if attested is not None:
             submission["attested"] = attested.to_dict()
         outcome = client.delegate(submission)
@@ -197,20 +193,6 @@ def _argument_problem(args: argparse.Namespace) -> str | None:
     if args.max_wait is not None and (not math.isfinite(args.max_wait) or args.max_wait < 0):
         return "--max-wait must be a non-negative number"
     return None
-
-
-def attested_content(
-    argv: Sequence[str] | None, body: bytes, from_stdin: bool
-) -> AttestedContent | None:
-    """The content of this command as the relay attests it: its tokens after
-    ``orbital-bridge`` and, for a brief read from standard input, the brief's bytes. ``None``
-    when the invocation is not one the attested form can describe."""
-    if argv is None:
-        return None
-    try:
-        return AttestedContent.from_argv(list(argv), body if from_stdin else None)
-    except ValueError:
-        return None
 
 
 def _refuse(task_id: str, message: str) -> int:
