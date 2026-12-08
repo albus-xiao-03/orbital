@@ -1,8 +1,9 @@
-"""Helpers of the CLI commands: exit codes, JSON output, logging and client construction.
+"""Helpers of the CLI commands: exit codes, JSON output, logging, client construction and the
+attested form's input.
 
 R1's commands build a :class:`BridgeClient` from ``ORBITAL_BRIDGE_KEY``; the Codex-side commands
-(``delegate``, ``task``, ``selection``) build a :class:`SessionClient` from the coordinator
-credential's file (plan R1a section 7.8)."""
+(``delegate``, ``task``, ``selection``, ``propose``) build a :class:`SessionClient` from the
+coordinator credential's file (plan R1a section 7.8)."""
 
 from __future__ import annotations
 
@@ -10,13 +11,15 @@ import argparse
 import json
 import logging
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, assert_never
 
 from orbital_core.bridges.client.bridge_client import BridgeClient
 from orbital_core.bridges.client.client_config import ClientConfig
 from orbital_core.bridges.client.session_client import SessionClient
+from orbital_core.bridges.client.utils.session_client import brief_bytes
+from orbital_core.bridges.models.attestation import AttestedContent
 from orbital_core.bridges.models.task_status import TaskStatus
 
 EXIT_SUCCEEDED = 0
@@ -87,16 +90,46 @@ def configure_logging(level: str) -> None:
     )
 
 
-def add_client_options(parser: argparse.ArgumentParser) -> None:
-    """The options shared by the ChatGPT-side commands."""
+def add_client_options(parser: argparse.ArgumentParser, *, inherited: bool = False) -> None:
+    """The options shared by the ChatGPT-side commands. *inherited*: a subcommand's copy of its
+    parent's options, which leaves a value given before the subcommand as it is."""
     parser.add_argument(
-        "--url", help="bridge server URL, http://host[:port] (default: $ORBITAL_BRIDGE_URL)"
+        "--url",
+        default=argparse.SUPPRESS if inherited else None,
+        help="bridge server URL, http://host[:port] (default: $ORBITAL_BRIDGE_URL)",
     )
     parser.add_argument(
         "--no-proxy",
         action="store_true",
+        default=argparse.SUPPRESS if inherited else False,
         help="connect directly instead of through $HTTP_PROXY (for loopback use)",
     )
+
+
+# A brief read from standard input (the attested form's one positional argument).
+STDIN = "-"
+
+
+def read_brief(text: str, *, heredoc: bool) -> bytes:
+    """The brief's bytes: standard input's for ``-`` (*heredoc* removes exactly the one newline
+    a here-document adds before its delimiter), else the argument's UTF-8 encoding."""
+    if text == STDIN:
+        return brief_bytes(sys.stdin.buffer.read(), heredoc=heredoc)
+    return text.encode("utf-8")
+
+
+def attested_content(
+    argv: Sequence[str] | None, body: bytes, *, from_stdin: bool
+) -> AttestedContent | None:
+    """The content of this command as the relay attests it: its tokens after
+    ``orbital-bridge`` and, for a brief read from standard input, the brief's bytes. ``None``
+    when the invocation is not one the attested form can describe."""
+    if argv is None:
+        return None
+    try:
+        return AttestedContent.from_argv(list(argv), body if from_stdin else None)
+    except ValueError:
+        return None
 
 
 def build_client(args: argparse.Namespace, env: Mapping[str, str]) -> BridgeClient:
