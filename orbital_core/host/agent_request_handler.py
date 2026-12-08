@@ -3,7 +3,8 @@
 Every request is authenticated with the open engagement's coordinator credential under R1's
 scheme. ``/v1/`` documents keep R1's exact shape: an error carries an R1 code (the v2 code's
 :attr:`~orbital_core.bridges.models.error_code.ErrorCode.v1_equivalent`) and nothing else, and a
-record is R1's. ``/v2/`` errors add ``reason`` where a state refines the code.
+record is R1's. ``/v2/`` errors add ``reason`` where a state refines the code. Codex proposes,
+reads and withdraws its requests here; no route here decides one.
 """
 
 from __future__ import annotations
@@ -24,16 +25,20 @@ from orbital_core.bridges.utils import (
     CAPABILITIES_PATH,
     HEALTH_PATH,
     SELECTION_PATH,
+    SESSION_REQUESTS_PATH,
     SESSIONS_PATH,
     TASKS_PATH,
     TRANSITIONS_PATH,
     V2_TASKS_PATH,
+    WITHDRAW,
     path_segments,
     task_id_from_path,
 )
 from orbital_core.host.session_authority import (
     MAX_EXECUTION_TIMEOUT_SECONDS,
     AuthorityError,
+    RequestSubmission,
+    RequestWithdrawal,
     SessionAuthority,
     TaskSubmission,
 )
@@ -107,6 +112,36 @@ class AgentRequestHandler(JsonRequestHandler):
                     "The task id in the path is not a canonical, lowercase UUID version 4.",
                 )
             return Reply(200, authority.task(task[0]).to_dict())
+        return self._route_requests(request)
+
+    def _route_requests(self, request: Request) -> Reply:
+        """Codex's requests (section 7.2): propose, read and withdraw; no route here decides
+        one (your decisions come only through the operator socket)."""
+        path = request.path
+        authority = self.authority
+        if path == SESSION_REQUESTS_PATH:
+            self.require_method(request, "POST")
+            try:
+                submission = RequestSubmission.from_dict(request.json())
+            except ValueError as exc:
+                raise RequestError(
+                    400, ErrorCode.INVALID_REQUEST, f"Invalid session request: {exc}."
+                ) from None
+            answer, created = authority.propose_request(submission, request.key)
+            return Reply(202 if created else 200, answer)
+        found = path_segments(path, SESSION_REQUESTS_PATH + "/")
+        if found is not None and len(found) == 1:
+            self.require_method(request, "GET")
+            return Reply(200, authority.request_status(_request_id(found[0])))
+        if found is not None and len(found) == 2 and found[1] == WITHDRAW:
+            self.require_method(request, "POST")
+            try:
+                withdrawal = RequestWithdrawal.from_dict(_request_id(found[0]), request.json())
+            except ValueError as exc:
+                raise RequestError(
+                    400, ErrorCode.INVALID_REQUEST, f"Invalid withdrawal: {exc}."
+                ) from None
+            return Reply(200, authority.withdraw_request(withdrawal, request.key))
         raise self.unknown_route(request)
 
     # --- R1's routes ----------------------------------------------------------------------
@@ -159,6 +194,16 @@ class AgentRequestHandler(JsonRequestHandler):
                 task_id=task_id,
             )
         return Reply(200, record.to_v1_result().to_dict())
+
+
+def _request_id(value: str) -> str:
+    if not is_task_id(value):
+        raise RequestError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            "The request id in the path is not a canonical, lowercase UUID version 4.",
+        )
+    return value
 
 
 def _v1_error(exc: AuthorityError) -> RequestError:
