@@ -1,0 +1,949 @@
+"""The host service's authoritative store, ``authority.sqlite3`` (D1).
+
+SQLite in WAL mode with ``synchronous=FULL``, so a committed transaction survives a crash;
+intent is persisted before any effect (section 8.6). One connection serves the process under
+a re-entrant lock: :meth:`AuthorityStore.transaction` holds it for the whole transaction, and
+every write happens inside one. A store that cannot be read or written raises
+:class:`StorageUnavailableError`, and the operation it was part of is refused whole
+(``storage_unavailable``).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from orbital_core.bridges.models.claude_session import ClaudeSession
+from orbital_core.bridges.models.engagement import Engagement
+from orbital_core.bridges.models.recovery_hold import RecoveryHold
+from orbital_core.bridges.models.selection_transition import SelectionTransition
+from orbital_core.bridges.models.session_request import SessionRequest
+from orbital_core.bridges.models.task_record import TaskRecord
+from orbital_core.bridges.models.utils import format_time, new_id, parse_time, utc_now
+from orbital_core.host.store_schema import migrate
+
+LINKS = ("launcher", "executor", "relay")
+
+
+class StorageUnavailableError(Exception):
+    """The store cannot be read or written; the operation was not done."""
+
+
+class StoreIntegrityError(Exception):
+    """A write would break one of the store's own rules (a second open engagement, a reused
+    sequence number, ...); the transaction was rolled back."""
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialRow:
+    credential_id: str
+    engagement_id: str
+    generation: int
+    secret: str
+    decision_id: str
+    created_at: datetime
+    revoked_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionRow:
+    engagement_id: str
+    revision: int
+    session_id: str
+    transition_id: str
+    committed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedDocument:
+    decision_id: str
+    operation: str
+    epoch: str
+    request_id: str | None
+    transition_id: str | None
+    issued_at: datetime
+    document: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionRow:
+    decision_id: str
+    operation: str
+    verdict: str
+    engagement_id: str | None
+    request_id: str | None
+    transition_id: str | None
+    epoch: str
+    decided_by: str
+    decided_at: datetime
+    key_fingerprint: str
+    received_at: datetime
+    state: str
+    document: bytes
+    signature: str
+    response: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class AttestationUse:
+    attestation_id: str
+    codex_thread_id: str
+    content_digest: str
+    bound_kind: str
+    bound_id: str
+    session_id: str | None
+    selection_revision: int | None
+    consumed_at: datetime
+    reported_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class LinkState:
+    link: str
+    instance_id: str | None
+    epoch: str | None
+    last_sequence_sent: int
+    last_record_sequence: int
+    updated_at: datetime
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class CommandRow:
+    command_id: str
+    link: str
+    sequence: int
+    receiver_epoch: str
+    kind: str
+    recorded_at: datetime
+    answered_at: datetime | None
+    document: dict[str, Any]
+    receipt: dict[str, Any] | None
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineEntry:
+    seq: int
+    at: datetime
+    kind: str
+    epoch: str | None
+    subject: str | None
+    detail: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seq": self.seq,
+            "at": format_time(self.at),
+            "kind": self.kind,
+            "epoch": self.epoch,
+            "subject": self.subject,
+            "detail": self.detail,
+        }
+
+
+def _dump(document: Mapping[str, Any]) -> str:
+    return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _load(text: str) -> dict[str, Any]:
+    value = json.loads(text)
+    if not isinstance(value, dict):
+        raise StorageUnavailableError("a stored document is not a JSON object")
+    return value
+
+
+def _time(text: str | None) -> datetime | None:
+    return None if text is None else parse_time(text, "a stored time")
+
+
+def _required_time(text: str) -> datetime:
+    return parse_time(text, "a stored time")
+
+
+class AuthorityStore:
+    """Typed access to ``authority.sqlite3``; open it with :meth:`open`."""
+
+    def __init__(self, connection: sqlite3.Connection, path: Path) -> None:
+        self._connection = connection
+        self.path = path
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    @classmethod
+    def open(cls, path: Path, *, release: str) -> AuthorityStore:
+        """Open (creating if needed) and migrate the store; refuse a newer one."""
+        try:
+            connection = sqlite3.connect(
+                path, isolation_level=None, check_same_thread=False, timeout=5.0
+            )
+        except sqlite3.Error as exc:
+            raise StorageUnavailableError(f"the store {path} cannot be opened ({exc})") from None
+        try:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = FULL")
+            connection.execute("PRAGMA foreign_keys = ON")
+            migrate(connection, release)
+        except sqlite3.Error as exc:
+            connection.close()
+            raise StorageUnavailableError(f"the store {path} cannot be prepared ({exc})") from None
+        except BaseException:
+            connection.close()
+            raise
+        store = cls(connection, path)
+        with store.transaction():
+            if store._meta("store_id") is None:
+                store._set_meta("store_id", new_id())
+            for link in LINKS:
+                store._execute(
+                    "INSERT OR IGNORE INTO links (link, updated_at, document) VALUES (?, ?, '{}')",
+                    (link, format_time(utc_now())),
+                )
+        return store
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    @property
+    def store_id(self) -> str:
+        """The id this store was given when it was created."""
+        value = self._meta("store_id")
+        if value is None:
+            raise StorageUnavailableError("the store has no id")
+        return value
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """One ``BEGIN IMMEDIATE`` ... ``COMMIT``; nested calls join the outer transaction."""
+        with self._lock:
+            if self._depth:
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+                return
+            try:
+                self._connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                raise StorageUnavailableError(f"the store cannot begin a write ({exc})") from None
+            self._depth = 1
+            try:
+                yield
+                self._connection.execute("COMMIT")
+            except sqlite3.IntegrityError as exc:
+                self._rollback()
+                raise StoreIntegrityError(str(exc)) from None
+            except sqlite3.Error as exc:
+                self._rollback()
+                raise StorageUnavailableError(f"the store cannot be written ({exc})") from None
+            except BaseException:
+                self._rollback()
+                raise
+            finally:
+                self._depth = 0
+
+    def _rollback(self) -> None:
+        with suppress(sqlite3.Error):
+            self._connection.execute("ROLLBACK")
+
+    def _execute(self, sql: str, parameters: tuple[Any, ...] = ()) -> sqlite3.Cursor:
+        with self._lock:
+            if not self._depth and not sql.lstrip().upper().startswith("SELECT"):
+                raise RuntimeError("a store write outside a transaction")
+            try:
+                return self._connection.execute(sql, parameters)
+            except sqlite3.IntegrityError:
+                raise
+            except sqlite3.Error as exc:
+                raise StorageUnavailableError(f"the store failed ({exc})") from None
+
+    def _one(self, sql: str, parameters: tuple[Any, ...] = ()) -> tuple[Any, ...] | None:
+        with self._lock:
+            row: tuple[Any, ...] | None = self._execute(sql, parameters).fetchone()
+            return row
+
+    def _all(self, sql: str, parameters: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+        with self._lock:
+            rows: list[tuple[Any, ...]] = self._execute(sql, parameters).fetchall()
+            return rows
+
+    # --- metadata and epochs -------------------------------------------------------------
+
+    def _meta(self, key: str) -> str | None:
+        row = self._one("SELECT value FROM store_meta WHERE key = ?", (key,))
+        return None if row is None else str(row[0])
+
+    def _set_meta(self, key: str, value: str) -> None:
+        self._execute(
+            "INSERT INTO store_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    def begin_epoch(self, epoch: str, host_instance_id: str, at: datetime) -> None:
+        """Record a new authorization epoch; the previous one, if any, is marked stopped."""
+        stamp = format_time(at)
+        self._execute("UPDATE epochs SET stopped_at = ? WHERE stopped_at IS NULL", (stamp,))
+        self._execute(
+            "INSERT INTO epochs (epoch, host_instance_id, started_at) VALUES (?, ?, ?)",
+            (epoch, host_instance_id, stamp),
+        )
+
+    def stop_epoch(self, epoch: str, at: datetime) -> None:
+        self._execute(
+            "UPDATE epochs SET stopped_at = ? WHERE epoch = ? AND stopped_at IS NULL",
+            (format_time(at), epoch),
+        )
+
+    def current_epoch(self) -> str | None:
+        row = self._one("SELECT epoch FROM epochs ORDER BY seq DESC LIMIT 1")
+        return None if row is None else str(row[0])
+
+    def epoch_count(self) -> int:
+        row = self._one("SELECT COUNT(*) FROM epochs")
+        return 0 if row is None else int(row[0])
+
+    # --- engagements and credentials -----------------------------------------------------
+
+    def insert_engagement(self, engagement: Engagement) -> None:
+        self._execute(
+            "INSERT INTO engagements (engagement_id, is_open, created_at, document) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                engagement.engagement_id,
+                int(engagement.is_open),
+                format_time(engagement.created_at),
+                _dump(engagement.to_dict()),
+            ),
+        )
+
+    def update_engagement(self, engagement: Engagement) -> None:
+        cursor = self._execute(
+            "UPDATE engagements SET is_open = ?, document = ? WHERE engagement_id = ?",
+            (int(engagement.is_open), _dump(engagement.to_dict()), engagement.engagement_id),
+        )
+        if cursor.rowcount != 1:
+            raise StoreIntegrityError(f"no engagement {engagement.engagement_id}")
+
+    def engagement(self, engagement_id: str) -> Engagement | None:
+        row = self._one(
+            "SELECT document FROM engagements WHERE engagement_id = ?", (engagement_id,)
+        )
+        return None if row is None else Engagement.from_dict(_load(row[0]))
+
+    def open_engagement(self) -> Engagement | None:
+        row = self._one("SELECT document FROM engagements WHERE is_open = 1")
+        return None if row is None else Engagement.from_dict(_load(row[0]))
+
+    def insert_credential(
+        self,
+        credential_id: str,
+        engagement_id: str,
+        generation: int,
+        secret: str,
+        decision_id: str,
+        at: datetime,
+    ) -> None:
+        self._execute(
+            "INSERT INTO credentials (credential_id, engagement_id, generation, secret, "
+            "decision_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (credential_id, engagement_id, generation, secret, decision_id, format_time(at)),
+        )
+
+    def revoke_credentials(self, engagement_id: str, at: datetime) -> None:
+        self._execute(
+            "UPDATE credentials SET revoked_at = ? WHERE engagement_id = ? AND revoked_at IS NULL",
+            (format_time(at), engagement_id),
+        )
+
+    def live_credential(self, engagement_id: str) -> CredentialRow | None:
+        row = self._one(
+            "SELECT credential_id, engagement_id, generation, secret, decision_id, created_at, "
+            "revoked_at FROM credentials WHERE engagement_id = ? AND revoked_at IS NULL",
+            (engagement_id,),
+        )
+        if row is None:
+            return None
+        return CredentialRow(
+            row[0], row[1], int(row[2]), row[3], row[4], _required_time(row[5]), _time(row[6])
+        )
+
+    # --- sessions and selections ---------------------------------------------------------
+
+    def put_session(self, session: ClaudeSession) -> None:
+        self._execute(
+            "INSERT INTO sessions (session_id, engagement_id, state, document) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (session_id) DO UPDATE SET state = excluded.state, "
+            "document = excluded.document",
+            (
+                session.session_id,
+                session.engagement_id,
+                session.state.value,
+                _dump(session.to_dict()),
+            ),
+        )
+
+    def session(self, session_id: str) -> ClaudeSession | None:
+        row = self._one("SELECT document FROM sessions WHERE session_id = ?", (session_id,))
+        return None if row is None else ClaudeSession.from_dict(_load(row[0]))
+
+    def sessions(self, engagement_id: str) -> list[ClaudeSession]:
+        rows = self._all(
+            "SELECT document FROM sessions WHERE engagement_id = ? ORDER BY rowid", (engagement_id,)
+        )
+        return [ClaudeSession.from_dict(_load(row[0])) for row in rows]
+
+    def insert_selection(self, selection: SelectionRow) -> None:
+        self._execute(
+            "INSERT INTO selections (engagement_id, revision, session_id, transition_id, "
+            "committed_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                selection.engagement_id,
+                selection.revision,
+                selection.session_id,
+                selection.transition_id,
+                format_time(selection.committed_at),
+            ),
+        )
+
+    def current_selection(self, engagement_id: str) -> SelectionRow | None:
+        row = self._one(
+            "SELECT engagement_id, revision, session_id, transition_id, committed_at "
+            "FROM selections WHERE engagement_id = ? ORDER BY revision DESC LIMIT 1",
+            (engagement_id,),
+        )
+        return None if row is None else self._selection(row)
+
+    def selections(self, engagement_id: str, after: int, limit: int) -> list[SelectionRow]:
+        rows = self._all(
+            "SELECT engagement_id, revision, session_id, transition_id, committed_at "
+            "FROM selections WHERE engagement_id = ? AND revision > ? ORDER BY revision LIMIT ?",
+            (engagement_id, after, limit),
+        )
+        return [self._selection(row) for row in rows]
+
+    @staticmethod
+    def _selection(row: tuple[Any, ...]) -> SelectionRow:
+        return SelectionRow(row[0], int(row[1]), row[2], row[3], _required_time(row[4]))
+
+    # --- transitions ---------------------------------------------------------------------
+
+    def insert_transition(self, transition: SelectionTransition, detail: Mapping[str, Any]) -> None:
+        self._execute(
+            "INSERT INTO transitions (transition_id, engagement_id, decision_id, request_id, "
+            "is_open, event, created_at, updated_at, document) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                transition.transition_id,
+                transition.engagement_id,
+                transition.decision_id,
+                transition.request_id,
+                int(transition.is_open),
+                transition.event.value,
+                format_time(transition.created_at),
+                format_time(transition.updated_at),
+                _dump(transition.to_dict()),
+            ),
+        )
+        self._append_event(transition, detail)
+
+    def update_transition(self, transition: SelectionTransition, detail: Mapping[str, Any]) -> None:
+        cursor = self._execute(
+            "UPDATE transitions SET is_open = ?, event = ?, updated_at = ?, document = ? "
+            "WHERE transition_id = ?",
+            (
+                int(transition.is_open),
+                transition.event.value,
+                format_time(transition.updated_at),
+                _dump(transition.to_dict()),
+                transition.transition_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise StoreIntegrityError(f"no transition {transition.transition_id}")
+        self._append_event(transition, detail)
+
+    def _append_event(self, transition: SelectionTransition, detail: Mapping[str, Any]) -> None:
+        row = self._one(
+            "SELECT COALESCE(MAX(seq), 0) FROM transition_events WHERE transition_id = ?",
+            (transition.transition_id,),
+        )
+        seq = (0 if row is None else int(row[0])) + 1
+        self._execute(
+            "INSERT INTO transition_events (transition_id, seq, event, at, detail) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                transition.transition_id,
+                seq,
+                transition.event.value,
+                format_time(transition.updated_at),
+                _dump(detail),
+            ),
+        )
+
+    def transition(self, transition_id: str) -> SelectionTransition | None:
+        row = self._one(
+            "SELECT document FROM transitions WHERE transition_id = ?", (transition_id,)
+        )
+        return None if row is None else SelectionTransition.from_dict(_load(row[0]))
+
+    def open_transition(self, engagement_id: str) -> SelectionTransition | None:
+        row = self._one(
+            "SELECT document FROM transitions WHERE engagement_id = ? AND is_open = 1",
+            (engagement_id,),
+        )
+        return None if row is None else SelectionTransition.from_dict(_load(row[0]))
+
+    def open_transitions(self) -> list[SelectionTransition]:
+        """Every open transition, of every engagement, oldest first."""
+        rows = self._all(
+            "SELECT document FROM transitions WHERE is_open = 1 ORDER BY created_at, rowid"
+        )
+        return [SelectionTransition.from_dict(_load(row[0])) for row in rows]
+
+    def last_closed_transition(self, engagement_id: str) -> SelectionTransition | None:
+        row = self._one(
+            "SELECT document FROM transitions WHERE engagement_id = ? AND is_open = 0 "
+            "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            (engagement_id,),
+        )
+        return None if row is None else SelectionTransition.from_dict(_load(row[0]))
+
+    def transition_events(self, transition_id: str) -> list[dict[str, Any]]:
+        rows = self._all(
+            "SELECT seq, event, at, detail FROM transition_events WHERE transition_id = ? "
+            "ORDER BY seq",
+            (transition_id,),
+        )
+        return [
+            {"seq": int(row[0]), "event": row[1], "at": row[2], "detail": _load(row[3])}
+            for row in rows
+        ]
+
+    # --- requests, issued documents and decisions ----------------------------------------
+
+    def put_request(self, request: SessionRequest) -> None:
+        self._execute(
+            "INSERT INTO requests (request_id, engagement_id, content_digest, state, is_open, "
+            "created_at, document) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (request_id) DO "
+            "UPDATE SET state = excluded.state, is_open = excluded.is_open, "
+            "document = excluded.document",
+            (
+                request.request_id,
+                request.engagement_id,
+                request.content_digest or "",
+                request.state.value,
+                int(request.state.is_open),
+                format_time(request.created_at),
+                _dump(request.to_dict()),
+            ),
+        )
+
+    def request(self, request_id: str) -> SessionRequest | None:
+        row = self._one("SELECT document FROM requests WHERE request_id = ?", (request_id,))
+        return None if row is None else SessionRequest.from_dict(_load(row[0]))
+
+    def open_request(self, engagement_id: str) -> SessionRequest | None:
+        row = self._one(
+            "SELECT document FROM requests WHERE engagement_id = ? AND is_open = 1",
+            (engagement_id,),
+        )
+        return None if row is None else SessionRequest.from_dict(_load(row[0]))
+
+    def requests(self, state: str | None = None, limit: int = 100) -> list[SessionRequest]:
+        if state is None:
+            rows = self._all(
+                "SELECT document FROM requests ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            )
+        else:
+            rows = self._all(
+                "SELECT document FROM requests WHERE state = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (state, limit),
+            )
+        return [SessionRequest.from_dict(_load(row[0])) for row in rows]
+
+    def insert_issued(self, issued: IssuedDocument) -> None:
+        self._execute(
+            "INSERT INTO issued_documents (decision_id, operation, epoch, request_id, "
+            "transition_id, issued_at, document) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                issued.decision_id,
+                issued.operation,
+                issued.epoch,
+                issued.request_id,
+                issued.transition_id,
+                format_time(issued.issued_at),
+                issued.document,
+            ),
+        )
+
+    def issued(self, decision_id: str) -> IssuedDocument | None:
+        row = self._one(
+            "SELECT decision_id, operation, epoch, request_id, transition_id, issued_at, document "
+            "FROM issued_documents WHERE decision_id = ?",
+            (decision_id,),
+        )
+        if row is None:
+            return None
+        return IssuedDocument(
+            row[0], row[1], row[2], row[3], row[4], _required_time(row[5]), bytes(row[6])
+        )
+
+    def transition_id_used(self, transition_id: str) -> bool:
+        """Whether *transition_id* was ever issued, recorded or retired (never reused)."""
+        for sql in (
+            "SELECT 1 FROM issued_documents WHERE transition_id = ?",
+            "SELECT 1 FROM transitions WHERE transition_id = ?",
+            "SELECT 1 FROM retired_ids WHERE retired_id = ?",
+        ):
+            if self._one(sql, (transition_id,)) is not None:
+                return True
+        return False
+
+    def insert_decision(self, decision: DecisionRow) -> None:
+        self._execute(
+            "INSERT INTO decisions (decision_id, operation, verdict, engagement_id, request_id, "
+            "transition_id, epoch, decided_by, decided_at, key_fingerprint, received_at, state, "
+            "document, signature, response) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                decision.decision_id,
+                decision.operation,
+                decision.verdict,
+                decision.engagement_id,
+                decision.request_id,
+                decision.transition_id,
+                decision.epoch,
+                decision.decided_by,
+                format_time(decision.decided_at),
+                decision.key_fingerprint,
+                format_time(decision.received_at),
+                decision.state,
+                decision.document,
+                decision.signature,
+                _dump(decision.response),
+            ),
+        )
+
+    def set_decision_state(self, decision_id: str, state: str) -> None:
+        self._execute("UPDATE decisions SET state = ? WHERE decision_id = ?", (state, decision_id))
+
+    def decision(self, decision_id: str) -> DecisionRow | None:
+        rows = self._decisions("WHERE decision_id = ?", (decision_id,))
+        return rows[0] if rows else None
+
+    def decisions(self) -> list[DecisionRow]:
+        """Every recorded decision, oldest first (verified again at every start)."""
+        return self._decisions("ORDER BY received_at, rowid", ())
+
+    def _decisions(self, clause: str, parameters: tuple[Any, ...]) -> list[DecisionRow]:
+        rows = self._all(
+            "SELECT decision_id, operation, verdict, engagement_id, request_id, transition_id, "  # noqa: S608 - the clause is a constant of this module
+            "epoch, decided_by, decided_at, key_fingerprint, received_at, state, document, "
+            f"signature, response FROM decisions {clause}",
+            parameters,
+        )
+        return [
+            DecisionRow(
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+                row[6],
+                row[7],
+                _required_time(row[8]),
+                row[9],
+                _required_time(row[10]),
+                row[11],
+                bytes(row[12]),
+                row[13],
+                _load(row[14]),
+            )
+            for row in rows
+        ]
+
+    # --- tasks and attestations ----------------------------------------------------------
+
+    def put_task(self, task: TaskRecord, *, prompt: str | None = None) -> None:
+        """Insert or update a task. *prompt* is stored with a new task only: the host keeps
+        the text until the dispatch has it (:meth:`clear_task_prompt`), never in a log."""
+        self._execute(
+            "INSERT INTO tasks (task_id, engagement_id, origin, payload_sha256, status, "
+            "dispatch_state, accepted_at, settled_at, response_pruned, prompt, document) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (task_id) DO UPDATE SET "
+            "status = excluded.status, dispatch_state = excluded.dispatch_state, "
+            "settled_at = excluded.settled_at, response_pruned = excluded.response_pruned, "
+            "document = excluded.document",
+            (
+                task.task_id,
+                task.engagement_id,
+                task.origin.value,
+                task.payload_sha256,
+                task.status.value,
+                task.dispatch_state.value,
+                format_time(task.accepted_at),
+                None if task.settled_at is None else format_time(task.settled_at),
+                int(task.response_pruned),
+                prompt,
+                _dump(task.to_dict()),
+            ),
+        )
+
+    def task(self, task_id: str) -> TaskRecord | None:
+        row = self._one("SELECT document FROM tasks WHERE task_id = ?", (task_id,))
+        return None if row is None else TaskRecord.from_dict(_load(row[0]))
+
+    def task_prompt(self, task_id: str) -> str | None:
+        """The prompt a task was taken in with, until it was cleared."""
+        row = self._one("SELECT prompt FROM tasks WHERE task_id = ?", (task_id,))
+        return None if row is None or row[0] is None else str(row[0])
+
+    def clear_task_prompt(self, task_id: str) -> None:
+        self._execute("UPDATE tasks SET prompt = NULL WHERE task_id = ?", (task_id,))
+
+    def open_tasks(self, engagement_id: str) -> list[TaskRecord]:
+        """The engagement's tasks not yet settled, in any dispatch state, oldest first."""
+        rows = self._all(
+            "SELECT document FROM tasks WHERE engagement_id = ? AND settled_at IS NULL "
+            "ORDER BY accepted_at, rowid",
+            (engagement_id,),
+        )
+        return [TaskRecord.from_dict(_load(row[0])) for row in rows]
+
+    def tasks_waiting(self, engagement_id: str) -> list[TaskRecord]:
+        """Tasks taken in but not dispatched or closed (accepted or deferred)."""
+        rows = self._all(
+            "SELECT document FROM tasks WHERE engagement_id = ? AND settled_at IS NULL "
+            "AND dispatch_state IN ('accepted', 'deferred') ORDER BY accepted_at, rowid",
+            (engagement_id,),
+        )
+        return [TaskRecord.from_dict(_load(row[0])) for row in rows]
+
+    def settled_tasks_beyond(self, retained: int) -> list[TaskRecord]:
+        """Settled, unpruned tasks older than the *retained* most recent ones (D15)."""
+        rows = self._all(
+            "SELECT document FROM tasks WHERE settled_at IS NOT NULL AND response_pruned = 0 "
+            "ORDER BY settled_at DESC, rowid DESC LIMIT -1 OFFSET ?",
+            (retained,),
+        )
+        return [TaskRecord.from_dict(_load(row[0])) for row in rows]
+
+    def insert_attestation_use(self, use: AttestationUse) -> None:
+        self._execute(
+            "INSERT INTO attestation_uses (attestation_id, codex_thread_id, content_digest, "
+            "bound_kind, bound_id, session_id, selection_revision, consumed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                use.attestation_id,
+                use.codex_thread_id,
+                use.content_digest,
+                use.bound_kind,
+                use.bound_id,
+                use.session_id,
+                use.selection_revision,
+                format_time(use.consumed_at),
+            ),
+        )
+
+    def attestation_use(self, attestation_id: str) -> AttestationUse | None:
+        rows = self._attestation_uses("WHERE attestation_id = ?", (attestation_id,))
+        return rows[0] if rows else None
+
+    def unreported_attestation_uses(self) -> list[AttestationUse]:
+        return self._attestation_uses("WHERE reported_at IS NULL ORDER BY consumed_at", ())
+
+    def mark_attestation_reported(self, attestation_id: str, at: datetime) -> None:
+        self._execute(
+            "UPDATE attestation_uses SET reported_at = ? WHERE attestation_id = ? "
+            "AND reported_at IS NULL",
+            (format_time(at), attestation_id),
+        )
+
+    def _attestation_uses(self, clause: str, parameters: tuple[Any, ...]) -> list[AttestationUse]:
+        rows = self._all(
+            "SELECT attestation_id, codex_thread_id, content_digest, bound_kind, bound_id, "  # noqa: S608 - the clause is a constant of this module
+            "session_id, selection_revision, consumed_at, reported_at FROM attestation_uses "
+            f"{clause}",
+            parameters,
+        )
+        return [
+            AttestationUse(
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+                None if row[6] is None else int(row[6]),
+                _required_time(row[7]),
+                _time(row[8]),
+            )
+            for row in rows
+        ]
+
+    # --- holds ---------------------------------------------------------------------------
+
+    def put_hold(self, hold: RecoveryHold) -> None:
+        self._execute(
+            "INSERT INTO holds (hold_id, kind, is_open, opened_at, document) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (hold_id) DO UPDATE SET "
+            "is_open = excluded.is_open, document = excluded.document",
+            (
+                hold.hold_id,
+                hold.kind.value,
+                int(hold.is_open),
+                format_time(hold.opened_at),
+                _dump(hold.to_dict()),
+            ),
+        )
+
+    def hold(self, hold_id: str) -> RecoveryHold | None:
+        row = self._one("SELECT document FROM holds WHERE hold_id = ?", (hold_id,))
+        return None if row is None else RecoveryHold.from_dict(_load(row[0]))
+
+    def open_holds(self) -> list[RecoveryHold]:
+        rows = self._all("SELECT document FROM holds WHERE is_open = 1 ORDER BY opened_at, rowid")
+        return [RecoveryHold.from_dict(_load(row[0])) for row in rows]
+
+    # --- links and commands --------------------------------------------------------------
+
+    def link_state(self, link: str) -> LinkState:
+        row = self._one(
+            "SELECT link, instance_id, epoch, last_sequence_sent, last_record_sequence, "
+            "updated_at, document FROM links WHERE link = ?",
+            (link,),
+        )
+        if row is None:
+            raise StorageUnavailableError(f"the store has no link {link}")
+        return LinkState(
+            row[0], row[1], row[2], int(row[3]), int(row[4]), _required_time(row[5]), _load(row[6])
+        )
+
+    def update_link(
+        self,
+        link: str,
+        *,
+        instance_id: str | None,
+        epoch: str | None,
+        at: datetime,
+        document: Mapping[str, Any],
+    ) -> None:
+        self._execute(
+            "UPDATE links SET instance_id = ?, epoch = ?, updated_at = ?, document = ? "
+            "WHERE link = ?",
+            (instance_id, epoch, format_time(at), _dump(document), link),
+        )
+
+    def set_record_sequence(self, link: str, sequence: int) -> None:
+        self._execute("UPDATE links SET last_record_sequence = ? WHERE link = ?", (sequence, link))
+
+    def insert_command(
+        self,
+        command_id: str,
+        link: str,
+        receiver_epoch: str,
+        kind: str,
+        document_for: Callable[[int], Mapping[str, Any]],
+        at: datetime,
+    ) -> int:
+        """Allocate the link's next sequence number and record the command before it is sent.
+
+        *document_for* is called with the sequence and returns the command's document.
+        """
+        state = self.link_state(link)
+        sequence = state.last_sequence_sent + 1
+        document = document_for(sequence)
+        self._execute("UPDATE links SET last_sequence_sent = ? WHERE link = ?", (sequence, link))
+        self._execute(
+            "INSERT INTO commands (command_id, link, sequence, receiver_epoch, kind, recorded_at, "
+            "document) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (command_id, link, sequence, receiver_epoch, kind, format_time(at), _dump(document)),
+        )
+        return sequence
+
+    def record_receipt(self, command_id: str, receipt: Mapping[str, Any], at: datetime) -> None:
+        self._execute(
+            "UPDATE commands SET receipt = ?, answered_at = ? WHERE command_id = ?",
+            (_dump(receipt), format_time(at), command_id),
+        )
+
+    def command(self, command_id: str) -> CommandRow | None:
+        rows = self._commands("WHERE command_id = ?", (command_id,))
+        return rows[0] if rows else None
+
+    def unanswered_commands(self, link: str) -> list[CommandRow]:
+        return self._commands("WHERE link = ? AND receipt IS NULL ORDER BY sequence", (link,))
+
+    def _commands(self, clause: str, parameters: tuple[Any, ...]) -> list[CommandRow]:
+        rows = self._all(
+            "SELECT command_id, link, sequence, receiver_epoch, kind, recorded_at, answered_at, "  # noqa: S608 - the clause is a constant of this module
+            f"document, receipt FROM commands {clause}",
+            parameters,
+        )
+        return [
+            CommandRow(
+                row[0],
+                row[1],
+                int(row[2]),
+                row[3],
+                row[4],
+                _required_time(row[5]),
+                _time(row[6]),
+                _load(row[7]),
+                None if row[8] is None else _load(row[8]),
+            )
+            for row in rows
+        ]
+
+    # --- retired ids and the timeline ----------------------------------------------------
+
+    def retire(self, retired_id: str, kind: str, reason: str, at: datetime) -> None:
+        self._execute(
+            "INSERT OR IGNORE INTO retired_ids (retired_id, kind, reason, retired_at) "
+            "VALUES (?, ?, ?, ?)",
+            (retired_id, kind, reason, format_time(at)),
+        )
+
+    def is_retired(self, retired_id: str) -> bool:
+        return (
+            self._one("SELECT 1 FROM retired_ids WHERE retired_id = ?", (retired_id,)) is not None
+        )
+
+    def record(
+        self,
+        kind: str,
+        at: datetime,
+        *,
+        epoch: str | None = None,
+        subject: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+    ) -> int:
+        """Append a timeline entry (section 8.7): ids, sizes, states, never text or secrets."""
+        cursor = self._execute(
+            "INSERT INTO timeline (at, kind, epoch, subject, detail) VALUES (?, ?, ?, ?, ?)",
+            (format_time(at), kind, epoch, subject, _dump(detail or {})),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def timeline(self, after: int, limit: int) -> list[TimelineEntry]:
+        rows = self._all(
+            "SELECT seq, at, kind, epoch, subject, detail FROM timeline WHERE seq > ? "
+            "ORDER BY seq LIMIT ?",
+            (after, limit),
+        )
+        return [
+            TimelineEntry(
+                int(row[0]), _required_time(row[1]), row[2], row[3], row[4], _load(row[5])
+            )
+            for row in rows
+        ]
