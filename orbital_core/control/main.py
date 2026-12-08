@@ -12,6 +12,7 @@ import sys
 from collections.abc import Sequence
 
 from orbital_core.control import (
+    create_command,
     engagement_command,
     launcher_command,
     select_command,
@@ -39,6 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     engagement_command.register(commands)
     sessions_command.register(commands)
     select_command.register(commands)
+    create_command.register(commands)
     launcher_command.register(commands)
     return parser
 
