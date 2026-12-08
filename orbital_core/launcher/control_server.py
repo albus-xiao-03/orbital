@@ -1,0 +1,193 @@
+"""The launcher's ``/l1/`` interface for the host, authenticated with the launcher key (plan R1a
+7.1, 7.4, 8.6; D29).
+
+- ``GET /l1/hello``: instance, epoch, project root, versions (launcher, Claude Code, the managed
+  settings' digest, Landlock's ABI) and the qualification records that apply (D32).
+- ``POST /l1/lease``: the host's lease; one naming an earlier epoch of the launcher is refused
+  ``409 epoch_superseded`` (fenced).
+- ``POST /l1/commands``: one command, idempotent by its id: ``{"receipt": ...}``.
+- ``GET /l1/commands/<id>``: the receipt of a command (``404`` when none was received).
+- ``GET /l1/dispatches/<id>``; ``GET /l1/transitions/<id>``, with its drain's state (``not
+  received`` releases nothing); ``GET /l1/extensions/<decision id>``, the one outcome.
+- ``GET /l1/state?after=&limit=&dispatch=&transition=&since=``: the launcher's record, as a
+  stream: process facts, gate events and admission records.
+- ``GET /l1/context?session=``: the effective context the launcher derives, for section 6.4's
+  document, and a session's history head.
+
+Every answer carries the launcher's boot-clock time ``boot_ns``; every lease and command from
+the host carries its clock stamp, from which the launcher keeps its time bound (D29).
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any, Protocol, cast
+
+from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
+from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.utils import is_uuid, parse_time
+from orbital_core.bridges.server.json_request_handler import (
+    JsonHttpServer,
+    JsonRequestHandler,
+    Reply,
+    Request,
+    RequestError,
+)
+from orbital_core.bridges.utils import (
+    LAUNCHER_COMMANDS_PATH,
+    LAUNCHER_CONTEXT_PATH,
+    LAUNCHER_DISPATCHES_PATH,
+    LAUNCHER_EXTENSIONS_PATH,
+    LAUNCHER_HELLO_PATH,
+    LAUNCHER_LEASE_PATH,
+    LAUNCHER_STATE_PATH,
+    LAUNCHER_TRANSITIONS_PATH,
+    path_segments,
+)
+
+MAX_RECORDS = 1000
+
+
+class LauncherRefusalError(Exception):
+    """A ``/l1/`` request the launcher refuses: *status*, *code* and *message*."""
+
+    def __init__(self, status: int, code: ErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+class LauncherApi(Protocol):
+    """What the handler asks of the launcher service."""
+
+    def hello_document(self) -> dict[str, Any]: ...
+
+    def lease(self, document: Mapping[str, Any]) -> dict[str, Any]: ...
+
+    def command(self, document: Mapping[str, Any]) -> dict[str, Any]: ...
+
+    def command_status(self, command_id: str) -> dict[str, Any]: ...
+
+    def dispatch_document(self, dispatch_id: str) -> dict[str, Any]: ...
+
+    def transition_document(self, transition_id: str) -> dict[str, Any]: ...
+
+    def extension_document(self, decision_id: str) -> dict[str, Any]: ...
+
+    def state_document(
+        self,
+        *,
+        after: int,
+        limit: int,
+        dispatch_id: str | None,
+        transition_id: str | None,
+        since: datetime | None,
+    ) -> dict[str, Any]: ...
+
+    def context_document(self, session_id: str | None) -> dict[str, Any]: ...
+
+
+class LauncherServing(Protocol):
+    launcher: LauncherApi
+
+
+class ControlRequestHandler(JsonRequestHandler):
+    """Routes ``/l1/``; every request is verified with the launcher key."""
+
+    failure_message = "The launcher failed unexpectedly while handling the request."
+
+    @property
+    def launcher(self) -> LauncherApi:
+        return cast(LauncherServing, self.server).launcher
+
+    def route(self, request: Request) -> Reply:
+        try:
+            return self._route(request)
+        except LauncherRefusalError as refusal:
+            raise RequestError(refusal.status, refusal.code, str(refusal)) from None
+
+    def _route(self, request: Request) -> Reply:
+        launcher = self.launcher
+        path = request.path
+        if path == LAUNCHER_HELLO_PATH:
+            self.require_method(request, "GET")
+            return Reply(200, launcher.hello_document())
+        if path == LAUNCHER_LEASE_PATH:
+            self.require_method(request, "POST")
+            return Reply(200, launcher.lease(request.json()))
+        if path == LAUNCHER_COMMANDS_PATH:
+            self.require_method(request, "POST")
+            return Reply(200, launcher.command(request.json()))
+        if path == LAUNCHER_STATE_PATH:
+            self.require_method(request, "GET")
+            return Reply(
+                200,
+                launcher.state_document(
+                    after=request.query_int("after", 0, minimum=0, maximum=2**53),
+                    limit=request.query_int("limit", 100, minimum=1, maximum=MAX_RECORDS),
+                    dispatch_id=_optional_id(request, "dispatch"),
+                    transition_id=_optional_id(request, "transition"),
+                    since=_optional_time(request, "since"),
+                ),
+            )
+        if path == LAUNCHER_CONTEXT_PATH:
+            self.require_method(request, "GET")
+            return Reply(200, launcher.context_document(_optional_id(request, "session")))
+        by_id = {
+            LAUNCHER_COMMANDS_PATH: launcher.command_status,
+            LAUNCHER_DISPATCHES_PATH: launcher.dispatch_document,
+            LAUNCHER_TRANSITIONS_PATH: launcher.transition_document,
+            LAUNCHER_EXTENSIONS_PATH: launcher.extension_document,
+        }
+        for prefix, read in by_id.items():
+            segments = path_segments(path, prefix + "/")
+            if segments is None:
+                continue
+            if len(segments) != 1 or not is_uuid(segments[0]):
+                raise RequestError(400, ErrorCode.INVALID_REQUEST, "The path needs one id.")
+            self.require_method(request, "GET")
+            return Reply(200, read(segments[0]))
+        raise self.unknown_route(request)
+
+
+def _optional_id(request: Request, name: str) -> str | None:
+    value = request.query_value(name)
+    if value is not None and not is_uuid(value):
+        raise RequestError(400, ErrorCode.INVALID_REQUEST, f"{name} must be an id.")
+    return value
+
+
+def _optional_time(request: Request, name: str) -> datetime | None:
+    value = request.query_value(name)
+    if value is None:
+        return None
+    try:
+        return parse_time(value, name)
+    except ValueError as exc:
+        raise RequestError(400, ErrorCode.INVALID_REQUEST, f"{exc}.") from None
+
+
+class ControlServer(JsonHttpServer):
+    """Serves ``/l1/`` for the host service's launcher link under the launcher key."""
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        launcher: LauncherApi,
+        *,
+        log: logging.Logger,
+        max_request_bytes: int,
+        socket_timeout_seconds: float,
+        authenticator: MessageAuthenticator,
+    ) -> None:
+        self.launcher = launcher
+        super().__init__(
+            address,
+            ControlRequestHandler,
+            log=log,
+            max_request_bytes=max_request_bytes,
+            socket_timeout_seconds=socket_timeout_seconds,
+            authenticator=authenticator,
+        )
