@@ -20,8 +20,13 @@ from orbital_core.bridges.models.utils import new_task_id
 from orbital_core.bridges.utils import DECISION_DOCUMENTS_PATH
 from orbital_core.control.control_client import ControlError
 from orbital_core.control.decision_signer import read_issued, sign_and_send
-from orbital_core.control.select_command import add_brief_options, brief_order
-from orbital_core.control.utils import EXIT_FAILED, EXIT_SUCCEEDED, CommandContext
+from orbital_core.control.utils import (
+    EXIT_FAILED,
+    EXIT_SUCCEEDED,
+    CommandContext,
+    add_brief_options,
+    brief_order,
+)
 
 
 def register(commands: Any) -> None:
