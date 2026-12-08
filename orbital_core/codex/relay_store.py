@@ -82,7 +82,8 @@ _COLUMNS = (
 
 @dataclass(frozen=True, slots=True)
 class LedgerEntry:
-    """An attestation and what consumed it (``bound_kind`` is ``task`` or ``request``)."""
+    """An attestation and what consumed it (``bound_kind`` is ``task``, ``request`` or
+    ``withdrawal``)."""
 
     attestation: Attestation
     bound_kind: str | None
