@@ -1,14 +1,15 @@
 """The Codex-side API of the continuity-aware bridge: ``/v2/`` (plan R1a sections 7.2, 7.5).
 
 ``delegate`` submits a task to the selected session; ``task`` reads (and waits for) its record;
-``selection`` reads the selection, its transitions and the sessions. Every call is signed with
-the coordinator credential under R1's scheme, and only a reply whose signature verifies is
-believed. Before the first submission the client asks for the bridge's capabilities: an R1
-server answers ``/v2/`` with a verified 404, which the client reports as
-``capability_missing``, sending no task.
+``selection`` reads the selection, its transitions and the sessions; ``propose``, ``request``,
+``follow`` and ``withdraw`` make, read and withdraw a request for a new session or a switch.
+Every call is signed with the coordinator credential under R1's scheme, and only a reply whose
+signature verifies is believed. Before the first submission the client asks for the bridge's
+capabilities: an R1 server answers ``/v2/`` with a verified 404, which the client reports as
+``capability_missing``, sending nothing.
 
-The methods never raise for task or communication outcomes; they raise ``ValueError`` only
-for invalid arguments. A transient failure is retried with R1's backoff; a submission is
+The methods never raise for task, request or communication outcomes; they raise ``ValueError``
+only for invalid arguments. A transient failure is retried with R1's backoff; a submission is
 resent unchanged, which is safe: the host answers an identical resubmission with the record it
 holds (``200``), whatever happened to the first copy.
 """
@@ -30,21 +31,26 @@ from orbital_core.bridges.client.utils.bridge_client import (
 from orbital_core.bridges.client.utils.session_client import (
     GET_RECORD_STATUSES,
     POST_RECORD_STATUSES,
+    RequestOutcome,
     TaskOutcome,
     capability_problem,
     credential_rejection,
     read_document,
     record_outcome,
+    request_outcome,
 )
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
+from orbital_core.bridges.models.request_state import RequestState
 from orbital_core.bridges.models.utils import is_task_id
 from orbital_core.bridges.utils import (
     CAPABILITIES_PATH,
     SELECTION_PATH,
+    SESSION_REQUESTS_PATH,
     SESSIONS_PATH,
     TRANSITIONS_PATH,
     V2_TASKS_PATH,
+    WITHDRAW,
     encode_json,
     join_path,
 )
@@ -168,6 +174,86 @@ class SessionClient:
         """``GET /v2/sessions``: the engagement's sessions."""
         return self._read(SESSIONS_PATH)
 
+    def propose(self, submission: Mapping[str, Any]) -> RequestOutcome:
+        """``POST /v2/session-requests`` with *submission* (the request body, ``request_id``
+        included)."""
+        request_id = _request_id(submission.get("request_id"))
+        problem = self.capabilities()
+        if problem is not None:
+            return RequestOutcome(request_id, error=problem)
+        body = encode_json(dict(submission))
+        if len(body) > self._config.max_request_bytes:
+            return RequestOutcome.failure(
+                request_id,
+                ErrorCode.PAYLOAD_TOO_LARGE,
+                f"The request is {len(body)} bytes, over the {self._config.max_request_bytes}-"
+                "byte limit; it was not sent.",
+            )
+        reply = self._exchange("POST", SESSION_REQUESTS_PATH, body, deadline=None)
+        if isinstance(reply, ErrorDetail):
+            return RequestOutcome.failure(
+                request_id,
+                reply.code,
+                f"{reply.message} The request was not confirmed: it may or may not have been "
+                f"recorded. Check with: orbital-bridge propose status {request_id}",
+            )
+        return request_outcome(request_id, *reply, POST_RECORD_STATUSES)
+
+    def request(self, request_id: str) -> RequestOutcome:
+        """``GET /v2/session-requests/<id>``: the request's state and, once it is decided, the
+        decision (an approval's signed cutoff and approval expiry)."""
+        path = join_path(SESSION_REQUESTS_PATH, _request_id(request_id))
+        reply = self._exchange("GET", path, deadline=None)
+        if isinstance(reply, ErrorDetail):
+            return RequestOutcome.failure(
+                request_id,
+                reply.code,
+                f"{reply.message} The request's state is not confirmed. Read it again with: "
+                f"orbital-bridge propose status {request_id}",
+            )
+        if reply[0] == 404:
+            problem = self.capabilities()
+            if problem is not None:
+                return RequestOutcome(request_id, error=problem)
+        return request_outcome(request_id, *reply, GET_RECORD_STATUSES)
+
+    def follow(
+        self,
+        request_id: str,
+        report: Callable[[RequestOutcome], None],
+        *,
+        last: RequestState | None = None,
+    ) -> RequestOutcome:
+        """Read the request until it is final, calling *report* with every read whose state
+        differs from the one before (*last*: the state already reported), and with a read that
+        fails, which ends it; returns the last read."""
+        while True:
+            outcome = self.request(request_id)
+            state = outcome.state
+            if state is None or state is not last:
+                report(outcome)
+                last = state
+            if outcome.final:
+                return outcome
+            self._sleep(self._config.poll_interval_seconds)
+
+    def withdraw(self, request_id: str, body: Mapping[str, Any]) -> RequestOutcome:
+        """``POST /v2/session-requests/<id>/withdraw`` with *body* (on a thread-bound
+        engagement, the attested command line)."""
+        path = join_path(SESSION_REQUESTS_PATH, _request_id(request_id), WITHDRAW)
+        problem = self.capabilities()
+        if problem is not None:
+            return RequestOutcome(request_id, error=problem)
+        reply = self._exchange("POST", path, encode_json(dict(body)), deadline=None)
+        if isinstance(reply, ErrorDetail):
+            return RequestOutcome.failure(
+                request_id,
+                reply.code,
+                f"{reply.message} The withdrawal was not confirmed. Read the request with: "
+                f"orbital-bridge propose status {request_id}",
+            )
+        return request_outcome(request_id, *reply, GET_RECORD_STATUSES)
+
     def _read(self, path: str) -> dict[str, Any] | ErrorDetail:
         reply = self._exchange("GET", path, deadline=None)
         if isinstance(reply, ErrorDetail):
@@ -197,3 +283,9 @@ class SessionClient:
             ):
                 return reply
             self._sleep(delay)
+
+
+def _request_id(value: object) -> str:
+    if not isinstance(value, str) or not is_task_id(value):
+        raise ValueError("request_id must be a canonical, lowercase UUID version 4")
+    return value
