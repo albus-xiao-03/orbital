@@ -1,20 +1,19 @@
-"""Exception family of task admission."""
+"""Refusals and start-up failures of the executor (plan R1a 7.4)."""
 
 from __future__ import annotations
 
-
-class ServerBusyError(Exception):
-    """Another task is running; this server runs at most one task at a time."""
-
-    def __init__(self, running_task_id: str) -> None:
-        self.running_task_id = running_task_id
-        super().__init__(f"another task is running: {running_task_id}")
+from orbital_core.bridges.models.error_code import ErrorCode
 
 
-class TaskConflictError(Exception):
-    """This server instance already used the task id (different content, or no longer retained)."""
+class ExecutorStartError(Exception):
+    """The executor cannot start: its state, its scope or one of its listeners."""
 
-    def __init__(self, task_id: str, reason: str) -> None:
-        self.task_id = task_id
-        self.reason = reason
-        super().__init__(f"Task id {task_id} was already used by this server instance ({reason}).")
+
+class ExecutorRefusalError(Exception):
+    """A request on ``/x1/`` or ``/e1/`` the executor refuses: *status*, *code* and *message*.
+    Nothing was done."""
+
+    def __init__(self, status: int, code: ErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
