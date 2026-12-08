@@ -1,0 +1,267 @@
+"""``orbital-host``'s lifecycle: start-up in the order of R1a section 8.6, upkeep, shutdown.
+
+Start-up refuses a placement under the agent sandboxes' mounts, then takes the host lock (a
+second host service refuses to start, D8), opens and migrates the store (a newer store is
+refused), verifies every recorded decision against your trusted signers as of its own time (a
+decision that no longer verifies opens an ``integrity_failure`` hold), begins a new
+authorization epoch (superseding decisions the last one left unapplied) and only then serves:
+the agent gateway, the operator socket and the upkeep of the launcher, executor and relay links
+(``hello``, then a lease at least every 2 s, and the relay's attestation reports).
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import timedelta
+
+from orbital_core.bridges.auth.shared_key import SharedKey
+from orbital_core.bridges.models.hold_kind import HoldKind
+from orbital_core.bridges.models.utils import utc_now
+from orbital_core.bridges.utils import read_secret_file
+from orbital_core.host.agent_server import AgentServer
+from orbital_core.host.authority_store import AuthorityStore, DecisionRow
+from orbital_core.host.authorization_epoch import begin_epoch
+from orbital_core.host.codex_link import CodexLink
+from orbital_core.host.decision_verifier import DecisionRefusedError, DecisionVerifier
+from orbital_core.host.executor_link import ExecutorLink
+from orbital_core.host.host_config import HostConfig
+from orbital_core.host.host_lock import HostLock
+from orbital_core.host.launcher_link import LauncherLink
+from orbital_core.host.operator_server import OperatorServer
+from orbital_core.host.session_authority import SessionAuthority
+from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkError
+
+RELEASE = "R1a"
+# Leases are renewed at least every 2 s (section 6.6); the upkeep runs twice as often.
+UPKEEP_INTERVAL_SECONDS = 1.0
+
+
+class HostStartError(Exception):
+    """The host service cannot start; nothing was served."""
+
+
+class HostService:
+    """Owns the lock, the store, the authority, both servers and the link upkeep."""
+
+    def __init__(self, config: HostConfig, *, log: logging.Logger | None = None) -> None:
+        self.config = config
+        self.log = log or logging.getLogger("orbital.host")
+        self._lock = HostLock(config.lock_path)
+        self._store: AuthorityStore | None = None
+        self._authority: SessionAuthority | None = None
+        self._links: list[ComponentLink] = []
+        self._agent: AgentServer | None = None
+        self._operator: OperatorServer | None = None
+        self._threads: list[threading.Thread] = []
+        self._stopping = threading.Event()
+        self._stopped = threading.Event()
+        self._reported_down: set[str] = set()
+
+    @property
+    def authority(self) -> SessionAuthority:
+        if self._authority is None:
+            raise RuntimeError("the host service has not started")
+        return self._authority
+
+    @property
+    def agent_port(self) -> int:
+        if self._agent is None:
+            raise RuntimeError("the host service has not started")
+        return self._agent.port
+
+    def start(self) -> None:
+        """Start in section 8.6's order; raise on the first step that cannot be taken."""
+        config = self.config
+        config.check_placement()
+        config.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._lock.acquire()
+        try:
+            self._start_locked()
+        except BaseException:
+            self._close()
+            raise
+
+    def _start_locked(self) -> None:
+        config = self.config
+        keys = self._read_keys()
+        store = AuthorityStore.open(config.store_path, release=RELEASE)
+        self._store = store
+        verifier = DecisionVerifier(
+            config.trusted_signers_path,
+            config.ssh_keygen,
+            skew=timedelta(seconds=config.clock_skew_seconds),
+        )
+        failures = self._verify_recorded(store, verifier)
+        epoch = begin_epoch(store, utc_now())
+        clock = HostClock(config.clock_error_bound_ns)
+        timeout = config.link_timeout_seconds
+        launcher = LauncherLink(
+            LinkClient("launcher", config.launcher_url, keys["launcher"], timeout_seconds=timeout),
+            clock,
+            store,
+        )
+        executor = ExecutorLink(
+            LinkClient("executor", config.executor_url, keys["executor"], timeout_seconds=timeout),
+            clock,
+            store,
+        )
+        relay = CodexLink(
+            LinkClient("relay", config.relay_url, keys["relay"], timeout_seconds=timeout),
+            clock,
+            store,
+        )
+        self._links = [launcher, executor, relay]
+        authority = SessionAuthority(
+            store,
+            epoch,
+            verifier,
+            launcher=launcher,
+            executor=executor,
+            relay=relay,
+            clock_skew_seconds=config.clock_skew_seconds,
+        )
+        self._authority = authority
+        for row, reason in failures:
+            authority.open_hold(
+                HoldKind.INTEGRITY_FAILURE,
+                f"recorded decision {row.decision_id} no longer verifies: {reason}",
+                engagement_id=row.engagement_id,
+                transition_id=row.transition_id,
+            )
+        self._upkeep()
+        self._agent = AgentServer(
+            (config.agent_host, config.agent_port),
+            authority,
+            log=self.log,
+            max_request_bytes=config.max_request_bytes,
+            socket_timeout_seconds=config.socket_timeout_seconds,
+        )
+        self._operator = OperatorServer(
+            config.socket_path,
+            authority,
+            log=self.log,
+            socket_timeout_seconds=config.socket_timeout_seconds,
+        )
+        with store.transaction():
+            store.record(
+                "host_started",
+                utc_now(),
+                epoch=epoch.value,
+                subject=epoch.host_instance_id,
+                detail={
+                    "release": RELEASE,
+                    "store_id": store.store_id,
+                    "agent_address": f"{config.agent_host}:{self._agent.port}",
+                    "integrity_failures": len(failures),
+                },
+            )
+        for name, target in (
+            ("orbital-host-agent", self._agent.serve_forever),
+            ("orbital-host-operator", self._operator.serve_forever),
+            ("orbital-host-upkeep", self._upkeep_loop),
+        ):
+            thread = threading.Thread(target=target, name=name, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+        self.log.info(
+            "orbital-host serving: agent %s:%d, operator socket %s, epoch started",
+            config.agent_host,
+            self._agent.port,
+            config.socket_path,
+        )
+
+    def _read_keys(self) -> dict[str, SharedKey]:
+        keys = {}
+        for name, path in self.config.key_files().items():
+            try:
+                keys[name] = SharedKey.from_text(read_secret_file(path, f"the {name} key"))
+            except (OSError, ValueError) as exc:
+                raise HostStartError(f"the {name} key cannot be read from {path}: {exc}") from None
+        return keys
+
+    def _verify_recorded(
+        self, store: AuthorityStore, verifier: DecisionVerifier
+    ) -> list[tuple[DecisionRow, str]]:
+        """Every recorded decision, verified again as of its own time (section 8.6)."""
+        failures = []
+        for row in store.decisions():
+            try:
+                verifier.verify_recorded(row)
+            except DecisionRefusedError as exc:
+                self.log.error("recorded decision %s no longer verifies", row.decision_id)
+                failures.append((row, exc.message))
+        return failures
+
+    def serve_forever(self) -> None:
+        """Block until :meth:`stop`."""
+        self._stopped.wait()
+
+    def stop(self) -> None:
+        """Stop serving, record the stop and release the lock."""
+        if self._stopping.is_set():
+            return
+        self._stopping.set()
+        for server in (self._agent, self._operator):
+            if server is not None:
+                server.shutdown()
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=10)
+        self._close()
+        self._stopped.set()
+
+    def _close(self) -> None:
+        for server in (self._agent, self._operator):
+            if server is not None:
+                server.server_close()
+        store = self._store
+        authority = self._authority
+        if store is not None:
+            if authority is not None:
+                try:
+                    with store.transaction():
+                        now = utc_now()
+                        store.stop_epoch(authority.epoch.value, now)
+                        store.record(
+                            "host_stopped",
+                            now,
+                            epoch=authority.epoch.value,
+                            subject=authority.epoch.host_instance_id,
+                            detail={},
+                        )
+                except Exception:  # the stop proceeds even if it cannot be recorded
+                    self.log.exception("could not record the stop")
+            store.close()
+        self._lock.release()
+
+    def _upkeep_loop(self) -> None:
+        while not self._stopping.wait(UPKEEP_INTERVAL_SECONDS):
+            try:
+                self._upkeep()
+            except Exception:  # the upkeep keeps running; each failure is logged
+                self.log.exception("link upkeep failed")
+
+    def _upkeep(self) -> None:
+        """One round: each link's hello (when it has none or the component restarted) and its
+        lease; then the attestation consumptions the relay has not acknowledged."""
+        authority = self._authority
+        if authority is None:
+            return
+        epoch = authority.epoch
+        for link in self._links:
+            try:
+                if link.facts is None or not link.up:
+                    link.hello()
+                link.lease(epoch.value, epoch.host_instance_id)
+            except LinkError as exc:
+                link.mark_down()
+                if link.name not in self._reported_down:
+                    self._reported_down.add(link.name)
+                    self.log.info("the %s link is down: %s", link.name, exc)
+                continue
+            if link.name in self._reported_down:
+                self._reported_down.discard(link.name)
+                self.log.info("the %s link is up", link.name)
+        if authority.store.unreported_attestation_uses():
+            authority.report_attestations()
