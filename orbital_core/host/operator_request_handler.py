@@ -144,7 +144,8 @@ class OperatorRequestHandler(JsonRequestHandler):
         found = path_segments(path, DECISION_DOCUMENTS_PATH + "/")
         if found is not None and len(found) == 1:
             self.require_method(request, "GET")
-            return Reply(200, authority.answer_document(_id(found[0], "request")))
+            request_id = _id(found[0], "request")
+            return Reply(200, authority.answer_document(request_id, _answer_order(request)))
         found = path_segments(path, OPERATOR_TRANSITIONS_PATH + "/")
         if found is not None and len(found) == 1:
             self.require_method(request, "GET")
@@ -198,6 +199,27 @@ def _optional_id(request: Request, name: str) -> str | None:
     if value is not None and not is_uuid(value):
         raise RequestError(400, ErrorCode.INVALID_REQUEST, f"{name} must be an id.")
     return value
+
+
+def _answer_order(request: Request) -> dict[str, Any]:
+    """The query of ``GET /v2/operator/decision-documents/<request id>``: ``decision_id``,
+    ``decided_by``, ``verdict`` (``approve`` by default, or ``deny``), ``cutoff`` or
+    ``cutoff_in_seconds``, ``approval_expires``, and ``instructions``, repeated for each source
+    you include (``all`` for every one)."""
+    order: dict[str, Any] = {
+        name: request.query_value(name)
+        for name in ("decision_id", "decided_by", "verdict", "cutoff", "approval_expires")
+    }
+    if request.query_value("cutoff_in_seconds") is not None:
+        order["cutoff_in_seconds"] = request.query_int(
+            "cutoff_in_seconds", 0, minimum=0, maximum=2**31
+        )
+    instructions = request.query_values("instructions")
+    if instructions == ("all",):
+        order["instructions"] = "all"
+    elif instructions:
+        order["instructions"] = list(instructions)
+    return order
 
 
 def _id(value: str, what: str) -> str:
