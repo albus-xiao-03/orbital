@@ -1,0 +1,1901 @@
+"""The host's authority over engagements, selections, decisions and tasks (R1a sections 6 to 8).
+
+Every change happens under one lock and in one store transaction: the validation and intake of a
+task, the recording and application of a decision, the closing of a transition or a hold. Nothing
+holds the lock while it waits on another component: a task's attestation is fetched from the relay
+before the lock is taken (section 8.1, step 1.4), the launcher's account of a session's context
+before a document is rendered (section 6.4), and a decision's signature is verified before the
+state checks that need the lock (section 8.3). A refusal is an :class:`AuthorityError` whose code
+carries its HTTP status; a refused request records nothing.
+
+Decisions applied here: ``engagement_create``, ``engagement_close``, ``credential_rotate`` and the
+consumption of an approved ``select_existing`` (its event 1: the transition is recorded at
+``decision_verified`` and waits; the selection stays as it is). A task is validated and taken in
+(its attestation consumed and bound to it) and waits ``accepted`` for its commitment.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, ClassVar, Self
+
+from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
+from orbital_core.bridges.auth.nonce_cache import NonceCache
+from orbital_core.bridges.auth.shared_key import SharedKey
+from orbital_core.bridges.models.attestation import (
+    Attestation,
+    AttestationState,
+    AttestedContent,
+)
+from orbital_core.bridges.models.capabilities import Capabilities
+from orbital_core.bridges.models.decision_context import (
+    DecisionContext,
+    HistoryHead,
+    InstructionPiece,
+)
+from orbital_core.bridges.models.decision_verdict import DecisionVerdict
+from orbital_core.bridges.models.dispatch_state import DispatchState
+from orbital_core.bridges.models.engagement import Engagement, EngagementMode
+from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.error_detail import ErrorDetail
+from orbital_core.bridges.models.hold_kind import HoldKind
+from orbital_core.bridges.models.operator_decision import (
+    PRINCIPAL_PATTERN,
+    DecisionOperation,
+    DecisionSource,
+    DecisionTarget,
+    EngagementSpec,
+    FirstTask,
+    OperatorDecision,
+)
+from orbital_core.bridges.models.recovery_hold import RecoveryHold
+from orbital_core.bridges.models.request_state import RequestState
+from orbital_core.bridges.models.selection_snapshot import (
+    SelectionPointer,
+    SelectionSnapshot,
+    WorkingSummary,
+    transition_marker,
+)
+from orbital_core.bridges.models.selection_transition import SelectionTransition
+from orbital_core.bridges.models.session_state import SessionState
+from orbital_core.bridges.models.task_record import TaskOrigin, TaskRecord
+from orbital_core.bridges.models.task_status import TaskStatus
+from orbital_core.bridges.models.transition_event import TransitionClosure, TransitionEvent
+from orbital_core.bridges.models.transition_kind import TransitionKind
+from orbital_core.bridges.models.utils import (
+    canonical_json,
+    encode_text,
+    format_time,
+    is_task_id,
+    is_uuid,
+    new_id,
+    new_task_id,
+    optional_time,
+    parse_time,
+    sha256_hex,
+    utc_now,
+)
+from orbital_core.bridges.models.working_state import WorkingState
+from orbital_core.bridges.utils import encode_base64
+from orbital_core.host.authority_store import (
+    AttestationUse,
+    AuthorityStore,
+    CredentialRow,
+    DecisionRow,
+    IssuedDocument,
+    SelectionRow,
+)
+from orbital_core.host.authorization_epoch import AuthorizationEpoch
+from orbital_core.host.codex_link import ATTESTATION_WAIT_SECONDS, CodexLink
+from orbital_core.host.decision_verifier import (
+    MAX_DOCUMENT_BYTES,
+    AuthenticatedDecision,
+    DecisionRefusedError,
+    DecisionVerifier,
+    Replay,
+    VerifiedDecision,
+    peek_decision_id,
+)
+from orbital_core.host.executor_link import ExecutorLink
+from orbital_core.host.launcher_link import LauncherLink
+from orbital_core.host.utils import LinkError, new_credential
+
+LOG = logging.getLogger("orbital.host.authority")
+
+# R1's default maximum execution timeout (ORBITAL_BRIDGE_MAX_EXECUTION_TIMEOUT), kept by the host.
+MAX_EXECUTION_TIMEOUT_SECONDS = 14400
+MAX_BRIEF_BYTES = 1024 * 1024
+DEFAULT_CUTOFF = timedelta(minutes=30)
+DEFAULT_APPROVAL = timedelta(minutes=30)
+DEFAULT_PURPOSE = "selected by the operator"
+MAX_LIST = 500
+DELEGATE = "delegate"
+# The attested form reads the brief from its here-document: the one positional argument is "-".
+ATTESTED_ARGUMENTS = ("-",)
+# The relay's answers to a consumption report that a retry cannot change (404, 409).
+FINAL_REPORT_REFUSALS = frozenset({404, 409})
+# A transition closed with one of these closures is an activation that failed (section 7.6).
+FAILED_CLOSURES = frozenset(
+    {
+        TransitionClosure.FAILED,
+        TransitionClosure.SESSION_UNAVAILABLE,
+        TransitionClosure.HISTORY_MISMATCH,
+        TransitionClosure.RELEASE_GATE_UNQUALIFIED,
+        TransitionClosure.UNKNOWN,
+    }
+)
+
+
+class AuthorityError(Exception):
+    """A refusal: *code*, whose HTTP status the handlers answer with, and *message*.
+
+    *reason* refines ``server_busy`` (``working``, ``draining``, ``transition_pending``, ...);
+    ``/v2/`` documents carry it, ``/v1/`` documents never do.
+    """
+
+    def __init__(
+        self,
+        code: ErrorCode,
+        message: str,
+        *,
+        task_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.task_id = task_id
+        self.reason = reason
+
+
+class CoordinatorKey(MessageAuthenticator):
+    """The agent gateway's key: the open engagement's live coordinator credential.
+
+    It remembers which credential it is, so a request authenticated just before a rotation is
+    still known to carry the old generation when it reaches the lock.
+    """
+
+    def __init__(
+        self, credential: CredentialRow, *, clock_skew_seconds: int, nonce_cache: NonceCache
+    ) -> None:
+        super().__init__(
+            SharedKey.from_text(credential.secret),
+            clock_skew_seconds=clock_skew_seconds,
+            nonce_cache=nonce_cache,
+        )
+        self.engagement_id = credential.engagement_id
+        self.credential_id = credential.credential_id
+        self.generation = credential.generation
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSubmission:
+    """A task submission: ``POST /v2/tasks`` (required keys strict, unknown keys ignored, D14), or
+    an R1 ``POST /v1/tasks`` (``api`` 1, nothing but the three R1 fields).
+
+    ``attested`` is the content of the command thread C's model emitted, as the CLI rebuilds it
+    from its own argv and input (section 7.5); the host computes its digest and compares it with
+    the relay's attestation.
+    """
+
+    task_id: str
+    prompt: str
+    execution_timeout_seconds: int
+    engagement_id: str | None = None
+    thread_hint: str | None = None
+    expected_session_id: str | None = None
+    expected_selection_revision: int | None = None
+    attested: AttestedContent | None = None
+    api: int = 2
+
+    REQUIRED: ClassVar[tuple[str, ...]] = ("task_id", "prompt", "execution_timeout_seconds")
+
+    def __post_init__(self) -> None:
+        if not is_task_id(self.task_id):
+            raise ValueError("task_id must be a canonical, lowercase UUID version 4")
+        if not isinstance(self.prompt, str) or not self.prompt.strip():
+            raise ValueError("prompt must be a non-blank string")
+        encode_text(self.prompt)
+        timeout = self.execution_timeout_seconds
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1:
+            raise ValueError("execution_timeout_seconds must be an integer of at least 1")
+        if timeout > MAX_EXECUTION_TIMEOUT_SECONDS:
+            raise ValueError(
+                "execution_timeout_seconds exceeds this server's maximum of "
+                f"{MAX_EXECUTION_TIMEOUT_SECONDS} s"
+            )
+        for name in ("engagement_id", "thread_hint", "expected_session_id"):
+            value = getattr(self, name)
+            if value is not None and not is_uuid(value):
+                raise ValueError(f"{name} must be a canonical UUID or null")
+        revision = self.expected_selection_revision
+        if revision is not None and (
+            isinstance(revision, bool) or not isinstance(revision, int) or revision < 0
+        ):
+            raise ValueError("expected_selection_revision must be an integer of at least 0")
+        if (self.expected_session_id is None) != (revision is None):
+            raise ValueError(
+                "expected_session_id and expected_selection_revision are given together"
+            )
+        if self.attested is not None and not isinstance(self.attested, AttestedContent):
+            raise ValueError("attested must be the attested content or null")
+        if self.api not in (1, 2):
+            raise ValueError("api is 1 or 2")
+
+    @classmethod
+    def from_dict(cls, value: object) -> Self:
+        """Parse a ``/v2/tasks`` body; raise ``ValueError`` if it is invalid."""
+        if not isinstance(value, Mapping):
+            raise ValueError("the request body must be a JSON object")
+        missing = [key for key in cls.REQUIRED if key not in value]
+        if missing:
+            raise ValueError(f"the request is missing {', '.join(missing)}")
+        attested = value.get("attested")
+        return cls(
+            task_id=_text(value, "task_id"),
+            prompt=_text(value, "prompt"),
+            execution_timeout_seconds=_integer(value, "execution_timeout_seconds"),
+            engagement_id=_optional_text(value, "engagement_id"),
+            thread_hint=_optional_text(value, "thread_hint"),
+            expected_session_id=_optional_text(value, "expected_session_id"),
+            expected_selection_revision=_optional_integer(value, "expected_selection_revision"),
+            attested=None if attested is None else AttestedContent.from_dict(attested),
+        )
+
+    @property
+    def prompt_sha256(self) -> str:
+        """SHA-256 of the prompt's UTF-8 bytes (the attested body's digest)."""
+        return sha256_hex(encode_text(self.prompt))
+
+    def payload_sha256(self) -> str:
+        """What an identical resubmission must match; the attestation is not part of it, so a
+        resubmission without one returns the record (section 8.1, step 1.3)."""
+        return sha256_hex(
+            canonical_json(
+                {
+                    "api": self.api,
+                    "task_id": self.task_id,
+                    "prompt_sha256": self.prompt_sha256,
+                    "execution_timeout_seconds": self.execution_timeout_seconds,
+                    "expected_session_id": self.expected_session_id,
+                    "expected_selection_revision": self.expected_selection_revision,
+                }
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Fetched:
+    """The relay's answer for one attested command, obtained before the lock."""
+
+    attestation: Attestation | None
+    reachable: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Applied:
+    """What applying a decision returns: the answer, the answer stored for a replay (never a
+    secret), the decision's recorded state and whether the gateway key changed."""
+
+    shown: dict[str, Any]
+    stored: dict[str, Any]
+    state: str
+    key_changed: bool = False
+
+
+class SessionAuthority:
+    """The host's authority: one lock over the store's engagements, selections and tasks."""
+
+    def __init__(
+        self,
+        store: AuthorityStore,
+        epoch: AuthorizationEpoch,
+        verifier: DecisionVerifier,
+        *,
+        launcher: LauncherLink,
+        executor: ExecutorLink,
+        relay: CodexLink,
+        clock_skew_seconds: int = 300,
+        now: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self._store = store
+        self._epoch = epoch
+        self._verifier = verifier
+        self._launcher = launcher
+        self._executor = executor
+        self._relay = relay
+        self._skew = clock_skew_seconds
+        self._now = now
+        self._lock = threading.RLock()
+        self._nonces = NonceCache(ttl_seconds=2 * clock_skew_seconds)
+        self._key: CoordinatorKey | None = None
+        self._listeners: list[Callable[[MessageAuthenticator | None], None]] = []
+        self._reload_key()
+
+    @property
+    def epoch(self) -> AuthorizationEpoch:
+        return self._epoch
+
+    @property
+    def store(self) -> AuthorityStore:
+        return self._store
+
+    # --- the coordinator credential ------------------------------------------------------
+
+    def coordinator_key(self) -> CoordinatorKey | None:
+        """The agent gateway's current key; ``None`` while no engagement is open."""
+        return self._key
+
+    def on_key_change(self, listener: Callable[[MessageAuthenticator | None], None]) -> None:
+        """Call *listener* with the gateway's key now and whenever it changes."""
+        self._listeners.append(listener)
+        listener(self._key)
+
+    def _reload_key(self) -> None:
+        with self._lock:
+            engagement = self._store.open_engagement()
+            credential = (
+                None
+                if engagement is None
+                else self._store.live_credential(engagement.engagement_id)
+            )
+            self._key = (
+                None
+                if credential is None
+                else CoordinatorKey(
+                    credential, clock_skew_seconds=self._skew, nonce_cache=self._nonces
+                )
+            )
+            for listener in self._listeners:
+                listener(self._key)
+
+    # --- reads ---------------------------------------------------------------------------
+
+    def capabilities(self) -> dict[str, Any]:
+        """``GET /v2/capabilities``."""
+        return Capabilities.current(self._epoch.host_instance_id, self._epoch.started_at).to_dict()
+
+    def snapshot(self) -> SelectionSnapshot:
+        """``GET /v2/selection``: one consistent view of the engagement and its selection."""
+        with self._lock:
+            now = self._now()
+            engagement = self._store.open_engagement()
+            if engagement is None:
+                holds = [hold for hold in self._store.open_holds() if hold.engagement_id is None]
+                working = (
+                    WorkingSummary(
+                        WorkingState.HELD, holds[0].opened_at, reason=holds[0].kind.value
+                    )
+                    if holds
+                    else WorkingSummary(WorkingState.UNBOUND, self._epoch.started_at)
+                )
+                return SelectionSnapshot(
+                    host_instance_id=self._epoch.host_instance_id,
+                    as_of=now,
+                    authorization_epoch=self._epoch.value,
+                    working=working,
+                    holds=tuple(hold.to_dict() for hold in holds),
+                    executor=self._executor_summary(),
+                    enforcement=self._enforcement_summary(),
+                )
+            eid = engagement.engagement_id
+            selection = self._store.current_selection(eid)
+            transition = self._store.open_transition(eid)
+            request = self._store.open_request(eid)
+            last = self._store.last_closed_transition(eid)
+            return SelectionSnapshot(
+                host_instance_id=self._epoch.host_instance_id,
+                as_of=now,
+                authorization_epoch=self._epoch.value,
+                working=self._working(engagement, selection),
+                engagement=engagement.summary(),
+                selection=None
+                if selection is None
+                else SelectionPointer(
+                    selection.session_id, selection.revision, selection.committed_at
+                ),
+                pending_request=None if request is None else request.summary(),
+                holds=tuple(hold.to_dict() for hold in self._open_holds(eid)),
+                last_transition=None if last is None else _transition_summary(last),
+                transition=None
+                if transition is None
+                else transition_marker(
+                    transition.transition_id, transition.event.value, transition.updated_at
+                ),
+                last_activation_failure=_activation_failure(last),
+                executor=self._executor_summary(),
+                enforcement=self._enforcement_summary(),
+            )
+
+    def sessions_document(self) -> dict[str, Any]:
+        """``GET /v2/sessions``: the engagement's sessions and which one is selected."""
+        with self._lock:
+            engagement = self._store.open_engagement()
+            if engagement is None:
+                return {"engagement_id": None, "selection": None, "sessions": []}
+            eid = engagement.engagement_id
+            selection = self._store.current_selection(eid)
+            return {
+                "engagement_id": eid,
+                "selection": None
+                if selection is None
+                else {"claude_session_id": selection.session_id, "revision": selection.revision},
+                "sessions": [session.to_dict() for session in self._store.sessions(eid)],
+            }
+
+    def transitions_document(self, after: int, limit: int) -> dict[str, Any]:
+        """``GET /v2/transitions?after=&limit=``: the committed selection history (R1a-07)."""
+        with self._lock:
+            engagement = self._store.open_engagement()
+            if engagement is None:
+                return {"engagement_id": None, "transitions": [], "next_after": None}
+            rows = self._store.selections(engagement.engagement_id, after, min(limit, MAX_LIST))
+            entries = [self._history_entry(row) for row in rows]
+            return {
+                "engagement_id": engagement.engagement_id,
+                "transitions": entries,
+                "next_after": rows[-1].revision if rows else None,
+            }
+
+    def task(self, task_id: str) -> TaskRecord:
+        """A task's stamped record, or ``unknown_task``."""
+        record = self._store.task(task_id)
+        if record is None:
+            raise AuthorityError(
+                ErrorCode.UNKNOWN_TASK, f"No task with id {task_id} is known.", task_id=task_id
+            )
+        return record
+
+    def holds_document(self) -> dict[str, Any]:
+        return {"holds": [hold.to_dict() for hold in self._store.open_holds()]}
+
+    def timeline_document(self, after: int, limit: int) -> dict[str, Any]:
+        entries = self._store.timeline(after, min(limit, MAX_LIST))
+        return {
+            "entries": [entry.to_dict() for entry in entries],
+            "next_after": entries[-1].seq if entries else None,
+        }
+
+    def transition_document(self, transition_id: str) -> dict[str, Any]:
+        transition = self._store.transition(transition_id)
+        if transition is None:
+            raise AuthorityError(
+                ErrorCode.TRANSITION_NOT_FOUND, f"No transition with id {transition_id} is known."
+            )
+        return {
+            "transition": transition.to_dict(),
+            "events": self._store.transition_events(transition_id),
+        }
+
+    def requests_document(self, state: str | None, limit: int) -> dict[str, Any]:
+        if state is not None:
+            try:
+                RequestState(state)
+            except ValueError:
+                raise AuthorityError(
+                    ErrorCode.INVALID_REQUEST, f"{state!r} is not a request state."
+                ) from None
+        requests = self._store.requests(state, min(limit, MAX_LIST))
+        return {"requests": [request.summary() for request in requests]}
+
+    def request_document(self, request_id: str) -> dict[str, Any]:
+        request = self._store.request(request_id)
+        if request is None:
+            raise AuthorityError(
+                ErrorCode.REQUEST_NOT_FOUND, f"No request with id {request_id} is known."
+            )
+        return {"request": request.to_dict()}
+
+    def link_document(self, name: str) -> dict[str, Any]:
+        """The operator's view of one component link: reachability, its hello, the host's
+        record of the link and the commands still waiting for an answer."""
+        link = {"launcher": self._launcher, "executor": self._executor, "relay": self._relay}[name]
+        state = self._store.link_state(name)
+        facts = link.facts
+        return {
+            "link": name,
+            "reachable": link.up,
+            "hello": None if facts is None else facts.document,
+            "instance_id": state.instance_id,
+            "epoch": state.epoch,
+            "last_sequence_sent": state.last_sequence_sent,
+            "last_record_sequence": state.last_record_sequence,
+            "updated_at": format_time(state.updated_at),
+            "unanswered_commands": [
+                {
+                    "command_id": row.command_id,
+                    "sequence": row.sequence,
+                    "kind": row.kind,
+                    "recorded_at": format_time(row.recorded_at),
+                }
+                for row in self._store.unanswered_commands(name)
+            ],
+        }
+
+    def launcher_record(
+        self,
+        *,
+        after: int,
+        limit: int,
+        dispatch_id: str | None,
+        transition_id: str | None,
+        since: str | None,
+    ) -> dict[str, Any]:
+        """The launcher's record, read through the host: ids, digests, gate decisions,
+        freezes, admissions and times; never text or credentials."""
+        try:
+            return self._launcher.state(
+                after=after,
+                limit=limit,
+                dispatch_id=dispatch_id,
+                transition_id=transition_id,
+                since=since,
+            )
+        except LinkError as exc:
+            raise AuthorityError(
+                ErrorCode.LAUNCHER_UNREACHABLE, f"The launcher is unreachable: {exc}."
+            ) from None
+
+    def relay_attestations(self, thread: str | None = None) -> list[dict[str, Any]]:
+        """The relay's ledger for *thread* (default: the bound thread), read through the
+        host (never text)."""
+        if thread is None:
+            engagement = self._store.open_engagement()
+            thread = None if engagement is None else engagement.codex_thread_id
+        try:
+            return self._relay.attestations(thread)
+        except LinkError as exc:
+            raise AuthorityError(
+                ErrorCode.RELAY_UNREACHABLE, f"The relay is unreachable: {exc}."
+            ) from None
+
+    # --- task intake (section 8.1, step 1) -------------------------------------------------
+
+    def submit_task(
+        self, submission: TaskSubmission, key: MessageAuthenticator | None
+    ) -> tuple[TaskRecord, bool]:
+        """Validate and take in a task. Returns the record and whether it was created now (an
+        identical resubmission returns the record as it stands and creates nothing)."""
+        if not isinstance(key, CoordinatorKey):
+            raise AuthorityError(
+                ErrorCode.UNAUTHORIZED,
+                "The request was not signed with a coordinator credential.",
+                task_id=submission.task_id,
+            )
+        fetched = None
+        if self._store.task(submission.task_id) is None:
+            fetched = self._fetch_attestation(submission)
+        with self._lock:
+            now = self._now()
+            with self._store.transaction():
+                record, created = self._intake(submission, key, fetched, now)
+        if created and record.attestation_id is not None:
+            self.report_attestations()
+        return record, created
+
+    def _fetch_attestation(self, submission: TaskSubmission) -> _Fetched | None:
+        """Ask the relay for the attestation of the submitted command, outside the lock,
+        waiting at most 5 s for it to appear."""
+        engagement = self._store.open_engagement()
+        if engagement is None or engagement.mode is not EngagementMode.BOUND:
+            return None
+        if submission.attested is None or engagement.codex_thread_id is None:
+            return None
+        try:
+            attestation = self._relay.attestation(
+                engagement.codex_thread_id, submission.attested.digest(), ATTESTATION_WAIT_SECONDS
+            )
+        except LinkError as exc:
+            LOG.warning("attestation query for task %s failed: %s", submission.task_id, exc)
+            return _Fetched(None, reachable=False)
+        return _Fetched(attestation, reachable=True)
+
+    def _intake(
+        self,
+        submission: TaskSubmission,
+        key: CoordinatorKey,
+        fetched: _Fetched | None,
+        now: datetime,
+    ) -> tuple[TaskRecord, bool]:
+        task_id = submission.task_id
+        # 1. An open engagement, named by the request; the credential still the live one.
+        engagement = self._store.open_engagement()
+        if engagement is None:
+            raise AuthorityError(ErrorCode.NO_ENGAGEMENT, "No engagement is open.", task_id=task_id)
+        eid = engagement.engagement_id
+        if key.engagement_id != eid or key.generation != engagement.credential_generation:
+            raise AuthorityError(
+                ErrorCode.AUTHORITY_REVOKED,
+                "The coordinator credential this request was signed with is no longer live.",
+                task_id=task_id,
+            )
+        if submission.engagement_id is not None and submission.engagement_id != eid:
+            raise AuthorityError(
+                ErrorCode.ENGAGEMENT_MISMATCH,
+                f"The request names engagement {submission.engagement_id}; {eid} is open.",
+                task_id=task_id,
+            )
+        bound = engagement.mode is EngagementMode.BOUND
+        # 2. v1 submissions only on a compatibility engagement.
+        if submission.api == 1 and bound:
+            raise AuthorityError(
+                ErrorCode.INVALID_REQUEST,
+                "v1 submissions are not accepted on a thread-bound engagement; use "
+                "orbital-bridge delegate.",
+                task_id=task_id,
+            )
+        # 3. A known task id.
+        payload = submission.payload_sha256()
+        known = self._store.task(task_id)
+        if known is not None:
+            if known.payload_sha256 != payload:
+                raise AuthorityError(
+                    ErrorCode.TASK_ID_CONFLICT,
+                    f"Task id {task_id} was already used for a different payload.",
+                    task_id=task_id,
+                )
+            return known, False
+        if self._store.is_retired(task_id):
+            raise AuthorityError(
+                ErrorCode.TASK_ID_CONFLICT, f"Task id {task_id} is retired.", task_id=task_id
+            )
+        # 4. Thread C's attestation, on a bound engagement.
+        attestation = None
+        if bound and submission.api == 2:
+            if submission.expected_session_id is None:
+                raise AuthorityError(
+                    ErrorCode.INVALID_REQUEST,
+                    "On a thread-bound engagement a task names its task id and the session and "
+                    "revision it targets (--task-id, --session, --revision).",
+                    task_id=task_id,
+                )
+            if (
+                submission.thread_hint is not None
+                and submission.thread_hint != engagement.codex_thread_id
+            ):
+                raise AuthorityError(
+                    ErrorCode.CODEX_THREAD_MISMATCH,
+                    "The request's thread hint is not the engagement's Codex thread.",
+                    task_id=task_id,
+                )
+            attestation = self._check_attestation(submission, engagement, fetched, now)
+        # 5. The session and revision it names are current.
+        selection = self._store.current_selection(eid)
+        current: tuple[str | None, int] = (
+            (None, 0) if selection is None else (selection.session_id, selection.revision)
+        )
+        expected = (submission.expected_session_id, submission.expected_selection_revision)
+        if submission.expected_selection_revision is not None and expected != current:
+            raise AuthorityError(
+                ErrorCode.STALE_SELECTION,
+                f"The task targets session {expected[0]} at revision {expected[1]}; the "
+                f"selection is now {current[0]} at revision {current[1]}.",
+                task_id=task_id,
+            )
+        # 6. The working state admits a task.
+        working = self._working(engagement, selection)
+        refusal = working.state.task_refusal
+        if refusal is not None or selection is None:
+            code, reason = refusal if refusal is not None else (ErrorCode.NO_SELECTION, None)
+            raise AuthorityError(code, _refusal_message(working), task_id=task_id, reason=reason)
+        # 7. The links are up and the CLI mode is qualified.
+        self._require_links(bound=bound, task_id=task_id)
+        # 8. Intake.
+        record = TaskRecord(
+            task_id=task_id,
+            status=TaskStatus.RUNNING,
+            engagement_id=eid,
+            claude_session_id=selection.session_id,
+            selection_revision=selection.revision,
+            origin=TaskOrigin.V1_SUBMIT if submission.api == 1 else TaskOrigin.DELEGATE,
+            prompt_sha256=submission.prompt_sha256,
+            payload_sha256=payload,
+            execution_timeout_seconds=submission.execution_timeout_seconds,
+            dispatch_state=DispatchState.ACCEPTED,
+            accepted_at=now,
+            authorization_epoch=self._epoch.value,
+            thread_hint=submission.thread_hint,
+            attestation_id=None if attestation is None else attestation.attestation_id,
+            credential_generation=key.generation,
+        )
+        if attestation is not None:
+            self._store.insert_attestation_use(
+                AttestationUse(
+                    attestation_id=attestation.attestation_id,
+                    codex_thread_id=attestation.codex_thread_id,
+                    content_digest=attestation.content_digest,
+                    bound_kind="task",
+                    bound_id=task_id,
+                    session_id=selection.session_id,
+                    selection_revision=selection.revision,
+                    consumed_at=now,
+                    reported_at=None,
+                )
+            )
+            self._store.record(
+                "attestation_consumed",
+                now,
+                epoch=self._epoch.value,
+                subject=attestation.attestation_id,
+                detail={"bound_kind": "task", "bound_id": task_id},
+            )
+        self._store.put_task(record, prompt=submission.prompt)
+        self._store.record(
+            "task_accepted",
+            now,
+            epoch=self._epoch.value,
+            subject=task_id,
+            detail={
+                "origin": record.origin.value,
+                "claude_session_id": selection.session_id,
+                "selection_revision": selection.revision,
+                "prompt_bytes": len(encode_text(submission.prompt)),
+                "attestation_id": record.attestation_id,
+                "credential_generation": key.generation,
+            },
+        )
+        return record, True
+
+    def _check_attestation(
+        self,
+        submission: TaskSubmission,
+        engagement: Engagement,
+        fetched: _Fetched | None,
+        now: datetime,
+    ) -> Attestation:
+        task_id = submission.task_id
+        attested = submission.attested
+        if attested is None:
+            raise AuthorityError(
+                ErrorCode.ATTESTATION_MISSING,
+                "A task on a thread-bound engagement needs thread C's attestation of the exact "
+                "command; the request carries no attested content.",
+                task_id=task_id,
+            )
+        problems = attested_problems(attested, submission)
+        if problems:
+            raise AuthorityError(
+                ErrorCode.ATTESTATION_MISSING,
+                "The attested command does not describe this task (" + ", ".join(problems) + ").",
+                task_id=task_id,
+            )
+        if fetched is None or not fetched.reachable:
+            raise AuthorityError(
+                ErrorCode.RELAY_UNREACHABLE,
+                "The relay could not be asked for the command's attestation.",
+                task_id=task_id,
+            )
+        attestation = fetched.attestation
+        if attestation is None:
+            raise AuthorityError(
+                ErrorCode.ATTESTATION_MISSING,
+                "Thread C's relay has no attestation of this command.",
+                task_id=task_id,
+            )
+        if attestation.codex_thread_id != engagement.codex_thread_id:
+            raise AuthorityError(
+                ErrorCode.ATTESTATION_MISSING,
+                "The attestation is from another Codex thread.",
+                task_id=task_id,
+            )
+        if attestation.content_digest != attested.digest() or attestation.operation != DELEGATE:
+            raise AuthorityError(
+                ErrorCode.ATTESTATION_MISSING,
+                "The attestation is of another command.",
+                task_id=task_id,
+            )
+        consumed = self._store.attestation_use(attestation.attestation_id) is not None
+        if consumed or attestation.state is not AttestationState.UNCONSUMED:
+            raise AuthorityError(
+                ErrorCode.ATTESTATION_MISSING,
+                "The attestation was already consumed.",
+                task_id=task_id,
+            )
+        if not attestation.valid_at(now):
+            raise AuthorityError(
+                ErrorCode.ATTESTATION_MISSING,
+                "The attestation is no longer valid: the command's output already went back to "
+                "the model.",
+                task_id=task_id,
+            )
+        return attestation
+
+    def _require_links(self, *, bound: bool, task_id: str | None) -> None:
+        if not self._launcher.up:
+            raise AuthorityError(
+                ErrorCode.LAUNCHER_UNREACHABLE, "The launcher is unreachable.", task_id=task_id
+            )
+        if not self._executor.up:
+            raise AuthorityError(
+                ErrorCode.EXECUTOR_UNREACHABLE, "The executor is unreachable.", task_id=task_id
+            )
+        if bound and not self._relay.up:
+            raise AuthorityError(
+                ErrorCode.RELAY_UNREACHABLE, "The relay is unreachable.", task_id=task_id
+            )
+        if not self._launcher.qualified():
+            raise AuthorityError(
+                ErrorCode.RELEASE_GATE_UNQUALIFIED,
+                "The launcher's CLI mode is not qualified for real briefs (D32).",
+                task_id=task_id,
+            )
+
+    def report_attestations(self) -> int:
+        """Report every consumption the relay has not acknowledged, idempotently by
+        attestation id; returns how many remain unreported."""
+        remaining = self._store.unreported_attestation_uses()
+        for use in list(remaining):
+            try:
+                status = self._relay.report_consumed(
+                    use.attestation_id, use.bound_kind, use.bound_id
+                )
+            except LinkError as exc:
+                LOG.info("attestation %s not reported yet: %s", use.attestation_id, exc)
+                break
+            if status in FINAL_REPORT_REFUSALS:
+                LOG.warning(
+                    "the relay refused the consumption report of attestation %s (%s); "
+                    "its ledger does not show this consumption",
+                    use.attestation_id,
+                    status,
+                )
+            elif status != 200:
+                LOG.info("attestation %s not reported yet: status %s", use.attestation_id, status)
+                break
+            with self._store.transaction():
+                self._store.mark_attestation_reported(use.attestation_id, self._now())
+            remaining.remove(use)
+        return len(remaining)
+
+    # --- decision documents (section 6.4) ------------------------------------------------
+
+    def issue_document(self, order: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v2/operator/decision-documents``: the canonical document for a change you
+        initiate, recorded as issued, for ``orbital-control`` to display and sign."""
+        operation_text = _order_text(order, "operation")
+        try:
+            operation = DecisionOperation(operation_text)
+        except ValueError:
+            raise AuthorityError(
+                ErrorCode.DECISION_UNSUPPORTED, f"Operation {operation_text!r} is not implemented."
+            ) from None
+        decision_id = _order_text(order, "decision_id")
+        decided_by = _order_text(order, "decided_by")
+        if not is_task_id(decision_id):
+            raise AuthorityError(
+                ErrorCode.INVALID_REQUEST, "decision_id must be a fresh lowercase UUID version 4."
+            )
+        if not PRINCIPAL_PATTERN.fullmatch(decided_by):
+            raise AuthorityError(
+                ErrorCode.INVALID_REQUEST, "decided_by must be a principal such as alice@macbook."
+            )
+        match operation:
+            case DecisionOperation.ENGAGEMENT_CREATE:
+                return self._issue_engagement_create(order, decision_id, decided_by)
+            case DecisionOperation.ENGAGEMENT_CLOSE | DecisionOperation.CREDENTIAL_ROTATE:
+                return self._issue_engagement_change(operation, order, decision_id, decided_by)
+            case DecisionOperation.SELECT_EXISTING:
+                return self._issue_select(order, decision_id, decided_by)
+        raise AuthorityError(
+            ErrorCode.DECISION_UNSUPPORTED,
+            f"A {operation} document is not available from this host service yet.",
+        )
+
+    def answer_document(self, request_id: str) -> dict[str, Any]:
+        """``GET /v2/operator/decision-documents/<request id>``: the document answering a
+        request; this host service decides no request yet."""
+        if self._store.request(request_id) is None:
+            raise AuthorityError(
+                ErrorCode.REQUEST_NOT_FOUND, f"No request with id {request_id} is known."
+            )
+        raise AuthorityError(
+            ErrorCode.DECISION_UNSUPPORTED,
+            "Answering a request is not available from this host service yet.",
+        )
+
+    def extension_document(self, task_id: str) -> dict[str, Any]:
+        """``GET /v2/operator/decision-documents/extension``: not available yet."""
+        self.task(task_id)
+        raise AuthorityError(
+            ErrorCode.DECISION_UNSUPPORTED,
+            "Extending a deadline is not available from this host service yet.",
+        )
+
+    def _issue_engagement_create(
+        self, order: Mapping[str, Any], decision_id: str, decided_by: str
+    ) -> dict[str, Any]:
+        mode_text = _order_text(order, "mode")
+        try:
+            mode = EngagementMode(mode_text)
+        except ValueError:
+            raise AuthorityError(
+                ErrorCode.INVALID_REQUEST, "mode must be 'bound' or 'compatibility'."
+            ) from None
+        thread = _order_optional_text(order, "codex_thread_id")
+        label = _order_optional_text(order, "label")
+        workdir = _order_optional_text(order, "workdir") or self._launcher_project_root()
+        try:
+            spec = EngagementSpec(mode, thread, workdir, label)
+        except ValueError as exc:
+            raise AuthorityError(ErrorCode.INVALID_REQUEST, f"Invalid engagement: {exc}.") from None
+        relay_thread = self._relay.codex_thread_id if self._relay.up else None
+        if mode is EngagementMode.BOUND and relay_thread is not None and relay_thread != thread:
+            raise AuthorityError(
+                ErrorCode.CODEX_THREAD_MISMATCH,
+                f"The relay owns Codex thread {relay_thread}, not {thread}.",
+            )
+        with self._lock:
+            now = self._now()
+            if self._store.open_engagement() is not None:
+                raise AuthorityError(ErrorCode.ENGAGEMENT_EXISTS, "An engagement is already open.")
+            approval = _approval_time(order, now, None)
+            return self._render(
+                OperatorDecision(
+                    decision_id=decision_id,
+                    operation=DecisionOperation.ENGAGEMENT_CREATE,
+                    verdict=DecisionVerdict.APPROVE,
+                    engagement_id=new_id(),
+                    authorization_epoch=self._epoch.value,
+                    approval_expires_at=approval,
+                    decided_by=decided_by,
+                    decided_at=now,
+                    engagement=spec,
+                ),
+                now,
+            )
+
+    def _issue_engagement_change(
+        self,
+        operation: DecisionOperation,
+        order: Mapping[str, Any],
+        decision_id: str,
+        decided_by: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            now = self._now()
+            engagement = self._require_engagement(_order_optional_text(order, "engagement_id"))
+            approval = _approval_time(order, now, None)
+            return self._render(
+                OperatorDecision(
+                    decision_id=decision_id,
+                    operation=operation,
+                    verdict=DecisionVerdict.APPROVE,
+                    engagement_id=engagement.engagement_id,
+                    authorization_epoch=self._epoch.value,
+                    approval_expires_at=approval,
+                    decided_by=decided_by,
+                    decided_at=now,
+                ),
+                now,
+            )
+
+    def _issue_select(
+        self, order: Mapping[str, Any], decision_id: str, decided_by: str
+    ) -> dict[str, Any]:
+        session_id = _order_text(order, "session_id")
+        if not is_uuid(session_id):
+            raise AuthorityError(ErrorCode.INVALID_REQUEST, "session_id must be a canonical UUID.")
+        brief = _order_text(order, "brief")
+        brief_bytes = encode_text(brief)
+        if len(brief_bytes) > MAX_BRIEF_BYTES:
+            raise AuthorityError(
+                ErrorCode.PAYLOAD_TOO_LARGE, f"The brief exceeds {MAX_BRIEF_BYTES} bytes."
+            )
+        purpose = _order_optional_text(order, "purpose")
+        included = _included_instructions(order.get("instructions"))
+        # The launcher's account of the session, before the lock.
+        try:
+            answer = self._launcher.context(session_id)
+        except LinkError as exc:
+            raise AuthorityError(
+                ErrorCode.LAUNCHER_UNREACHABLE,
+                f"The launcher could not describe the session's context: {exc}.",
+            ) from None
+        context, sources = context_from_launcher(answer, session_id, included)
+        with self._lock:
+            now = self._now()
+            engagement = self._require_engagement(_order_optional_text(order, "engagement_id"))
+            eid = engagement.engagement_id
+            self._require_quiet(engagement)
+            selection = self._store.current_selection(eid)
+            if selection is not None and selection.session_id == session_id:
+                raise AuthorityError(
+                    ErrorCode.INVALID_REQUEST, f"Session {session_id} is already selected."
+                )
+            known = self._store.session(session_id)
+            if known is not None and known.state is SessionState.RETIRED:
+                raise AuthorityError(
+                    ErrorCode.SESSION_NOT_FOUND, f"Session {session_id} is retired."
+                )
+            if purpose is None:
+                purpose = known.purpose if known is not None and known.purpose else DEFAULT_PURPOSE
+            cutoff = _cutoff_time(order, now)
+            approval = _approval_time(order, now, cutoff)
+            decision = OperatorDecision(
+                decision_id=decision_id,
+                operation=DecisionOperation.SELECT_EXISTING,
+                verdict=DecisionVerdict.APPROVE,
+                engagement_id=eid,
+                authorization_epoch=self._epoch.value,
+                approval_expires_at=approval,
+                decided_by=decided_by,
+                decided_at=now,
+                transition_id=self._fresh_transition_id(),
+                source=DecisionSource(
+                    engagement.codex_thread_id,
+                    None if selection is None else selection.session_id,
+                    0 if selection is None else selection.revision,
+                ),
+                target=DecisionTarget(False, session_id),
+                purpose=purpose,
+                brief=brief,
+                brief_sha256=sha256_hex(brief_bytes),
+                brief_bytes=len(brief_bytes),
+                context=context,
+                first_task=FirstTask(new_task_id(), cutoff),
+            )
+            rendered = self._render(decision, now)
+        rendered["instruction_sources"] = sources
+        return rendered
+
+    def _render(self, decision: OperatorDecision, now: datetime) -> dict[str, Any]:
+        """Record *decision*'s canonical bytes as issued and return them for signing."""
+        decision_id = decision.decision_id
+        if (
+            self._store.issued(decision_id) is not None
+            or self._store.decision(decision_id) is not None
+            or self._store.is_retired(decision_id)
+        ):
+            raise AuthorityError(
+                ErrorCode.DECISION_INVALID, f"Decision id {decision_id} was already used."
+            )
+        raw = decision.canonical_bytes()
+        if len(raw) > MAX_DOCUMENT_BYTES:
+            raise AuthorityError(
+                ErrorCode.PAYLOAD_TOO_LARGE,
+                f"The document would exceed {MAX_DOCUMENT_BYTES} bytes.",
+            )
+        with self._store.transaction():
+            self._store.insert_issued(
+                IssuedDocument(
+                    decision_id=decision_id,
+                    operation=decision.operation.value,
+                    epoch=self._epoch.value,
+                    request_id=decision.request_id,
+                    transition_id=decision.transition_id,
+                    issued_at=now,
+                    document=raw,
+                )
+            )
+            self._store.record(
+                "document_issued",
+                now,
+                epoch=self._epoch.value,
+                subject=decision_id,
+                detail={
+                    "operation": decision.operation.value,
+                    "transition_id": decision.transition_id,
+                    "bytes": len(raw),
+                },
+            )
+        return {
+            "decision_id": decision_id,
+            "operation": decision.operation.value,
+            "transition_id": decision.transition_id,
+            "document": encode_base64(raw),
+        }
+
+    def _fresh_transition_id(self) -> str:
+        while True:
+            candidate = new_id()
+            if not self._store.transition_id_used(candidate):
+                return candidate
+
+    def _launcher_project_root(self) -> str:
+        facts = self._launcher.facts
+        root = None if facts is None else facts.document.get("project_root")
+        if not isinstance(root, str) or not root.startswith("/"):
+            raise AuthorityError(
+                ErrorCode.LAUNCHER_UNREACHABLE,
+                "The launcher's project root is unknown; give the engagement's workdir.",
+            )
+        return root
+
+    # --- decisions (section 8.3) ---------------------------------------------------------
+
+    def apply_decision(
+        self,
+        raw: bytes,
+        signature: str,
+        *,
+        only: DecisionOperation | None = None,
+    ) -> dict[str, Any]:
+        """``POST /v2/operator/decisions``: verify a signed document and apply it once. A known
+        decision id with the same bytes returns the stored response (which never repeats a
+        credential's secret)."""
+        try:
+            first = self._verifier.authenticate(
+                raw, signature, store=self._store, epoch=self._epoch.value, now=self._now()
+            )
+        except DecisionRefusedError as exc:
+            self._record_refusal(raw, exc.code)
+            raise AuthorityError(exc.code, exc.message) from None
+        if isinstance(first, Replay):
+            return first.response
+        if only is not None and first.decision.operation is not only:
+            raise AuthorityError(
+                ErrorCode.INVALID_REQUEST, f"This route takes a signed {only} document only."
+            )
+        qualified = self._launcher.qualified()
+        with self._lock:
+            try:
+                applied = self._apply_checked(first, qualified)
+            except DecisionRefusedError as exc:
+                self._record_refusal(raw, exc.code)
+                raise AuthorityError(exc.code, exc.message) from None
+            except AuthorityError as exc:
+                self._record_refusal(raw, exc.code)
+                raise
+            if isinstance(applied, Replay):
+                return applied.response
+            if applied.key_changed:
+                self._reload_key()
+        return applied.shown
+
+    def _apply_checked(self, first: AuthenticatedDecision, qualified: bool) -> _Applied | Replay:
+        now = self._now()
+        with self._store.transaction():
+            checked = self._verifier.check(
+                first, store=self._store, epoch=self._epoch.value, now=now, mode_qualified=qualified
+            )
+            if isinstance(checked, Replay):
+                return checked
+            decision = checked.decision
+            applied = self._apply(checked, now)
+            self._store.insert_decision(
+                DecisionRow(
+                    decision_id=decision.decision_id,
+                    operation=decision.operation.value,
+                    verdict=decision.verdict.value,
+                    engagement_id=decision.engagement_id,
+                    request_id=decision.request_id,
+                    transition_id=decision.transition_id,
+                    epoch=decision.authorization_epoch,
+                    decided_by=decision.decided_by,
+                    decided_at=decision.decided_at,
+                    key_fingerprint=checked.fingerprint,
+                    received_at=now,
+                    state=applied.state,
+                    document=checked.raw,
+                    signature=checked.signature,
+                    response=applied.stored,
+                )
+            )
+            self._store.record(
+                "decision_recorded",
+                now,
+                epoch=self._epoch.value,
+                subject=decision.decision_id,
+                detail={
+                    "operation": decision.operation.value,
+                    "verdict": decision.verdict.value,
+                    "state": applied.state,
+                    "decided_by": decision.decided_by,
+                    "key_fingerprint": checked.fingerprint,
+                },
+            )
+        return applied
+
+    def _apply(self, verified: VerifiedDecision, now: datetime) -> _Applied:
+        decision = verified.decision
+        match decision.operation:
+            case DecisionOperation.ENGAGEMENT_CREATE:
+                return self._apply_engagement_create(decision, now)
+            case DecisionOperation.ENGAGEMENT_CLOSE:
+                return self._apply_engagement_close(decision, now)
+            case DecisionOperation.CREDENTIAL_ROTATE:
+                return self._apply_credential_rotate(decision, now)
+            case DecisionOperation.SELECT_EXISTING:
+                return self._apply_select(decision, now)
+        raise AuthorityError(
+            ErrorCode.DECISION_UNSUPPORTED,
+            f"A {decision.operation} decision is not applied by this host service yet.",
+        )
+
+    def _apply_engagement_create(self, decision: OperatorDecision, now: datetime) -> _Applied:
+        spec = decision.engagement
+        if spec is None:
+            raise AuthorityError(ErrorCode.DECISION_INVALID, "The document has no engagement.")
+        if self._store.open_engagement() is not None:
+            raise AuthorityError(ErrorCode.ENGAGEMENT_EXISTS, "An engagement is already open.")
+        if self._store.engagement(decision.engagement_id) is not None:
+            raise AuthorityError(
+                ErrorCode.DECISION_INVALID, "The document's engagement id was already used."
+            )
+        credential_id = new_id()
+        secret = new_credential()
+        engagement = Engagement(
+            engagement_id=decision.engagement_id,
+            mode=spec.mode,
+            codex_thread_id=spec.codex_thread_id,
+            workdir=spec.workdir,
+            label=spec.label,
+            coordinator_credential_id=credential_id,
+            credential_generation=1,
+            created_at=now,
+            created_by_decision_id=decision.decision_id,
+        )
+        self._store.insert_engagement(engagement)
+        self._store.insert_credential(
+            credential_id, engagement.engagement_id, 1, secret, decision.decision_id, now
+        )
+        self._store.record(
+            "engagement_created",
+            now,
+            epoch=self._epoch.value,
+            subject=engagement.engagement_id,
+            detail={
+                "mode": engagement.mode.value,
+                "codex_thread_id": engagement.codex_thread_id,
+                "decision_id": decision.decision_id,
+            },
+        )
+        stored = _decision_answer(decision, "applied")
+        stored["engagement"] = engagement.to_dict()
+        stored["credential"] = {"credential_id": credential_id, "generation": 1}
+        return _Applied(_with_secret(stored, secret), stored, "applied", key_changed=True)
+
+    def _apply_engagement_close(self, decision: OperatorDecision, now: datetime) -> _Applied:
+        engagement = self._require_engagement(decision.engagement_id)
+        eid = engagement.engagement_id
+        transition = self._store.open_transition(eid)
+        closed_transitions = []
+        if transition is not None:
+            if transition.event is not TransitionEvent.DECISION_VERIFIED:
+                raise AuthorityError(
+                    ErrorCode.TRANSITION_PENDING,
+                    f"Transition {transition.transition_id} is under way; abort it or let it "
+                    "finish before the engagement is closed.",
+                )
+            self._close_transition(
+                transition, TransitionClosure.CANCELLED, now, "engagement_closed"
+            )
+            closed_transitions.append(transition.transition_id)
+        closed_tasks = []
+        for task in self._store.open_tasks(eid):
+            if task.dispatch_state.is_dispatched:
+                raise AuthorityError(
+                    ErrorCode.SERVER_BUSY,
+                    f"Task {task.task_id} is running; the engagement closes once it settles.",
+                    reason="working",
+                )
+            self._close_before_dispatch(
+                task, ErrorCode.AUTHORITY_REVOKED, "the engagement was closed", now
+            )
+            closed_tasks.append(task.task_id)
+        request = self._store.open_request(eid)
+        if request is not None:
+            self._store.put_request(
+                request.with_state(RequestState.CANCELLED, reason="engagement_closed")
+            )
+        closed = engagement.closed(now, decision.decision_id)
+        self._store.update_engagement(closed)
+        self._store.revoke_credentials(eid, now)
+        self._store.record(
+            "engagement_closed",
+            now,
+            epoch=self._epoch.value,
+            subject=eid,
+            detail={
+                "decision_id": decision.decision_id,
+                "closed_tasks": closed_tasks,
+                "closed_transitions": closed_transitions,
+            },
+        )
+        stored = _decision_answer(decision, "applied")
+        stored["engagement"] = closed.to_dict()
+        stored["closed_tasks"] = closed_tasks
+        stored["closed_transitions"] = closed_transitions
+        return _Applied(stored, stored, "applied", key_changed=True)
+
+    def _apply_credential_rotate(self, decision: OperatorDecision, now: datetime) -> _Applied:
+        engagement = self._require_engagement(decision.engagement_id)
+        eid = engagement.engagement_id
+        credential_id = new_id()
+        secret = new_credential()
+        rotated = engagement.rotated(credential_id)
+        self._store.revoke_credentials(eid, now)
+        self._store.insert_credential(
+            credential_id,
+            eid,
+            rotated.credential_generation,
+            secret,
+            decision.decision_id,
+            now,
+        )
+        self._store.update_engagement(rotated)
+        self._store.record(
+            "credential_rotated",
+            now,
+            epoch=self._epoch.value,
+            subject=eid,
+            detail={
+                "decision_id": decision.decision_id,
+                "generation": rotated.credential_generation,
+            },
+        )
+        stored = _decision_answer(decision, "applied")
+        stored["credential"] = {
+            "credential_id": credential_id,
+            "generation": rotated.credential_generation,
+        }
+        return _Applied(_with_secret(stored, secret), stored, "applied", key_changed=True)
+
+    def _apply_select(self, decision: OperatorDecision, now: datetime) -> _Applied:
+        """Event 1 of an operator-initiated selection: the decision is consumed and the
+        transition recorded at ``decision_verified``; the selection does not change here."""
+        target = decision.target
+        first_task = decision.first_task
+        transition_id = decision.transition_id
+        if target is None or first_task is None or transition_id is None:
+            raise AuthorityError(ErrorCode.DECISION_INVALID, "The document names no target.")
+        engagement = self._require_engagement(decision.engagement_id)
+        eid = engagement.engagement_id
+        self._require_quiet(engagement)
+        if self._store.transition(transition_id) is not None or self._store.is_retired(
+            transition_id
+        ):
+            raise AuthorityError(
+                ErrorCode.DECISION_INVALID, f"Transition id {transition_id} was already used."
+            )
+        if self._store.task(first_task.task_id) is not None:
+            raise AuthorityError(
+                ErrorCode.TASK_ID_CONFLICT,
+                f"Task id {first_task.task_id} was already used.",
+                task_id=first_task.task_id,
+            )
+        selection = self._store.current_selection(eid)
+        transition = SelectionTransition(
+            transition_id=transition_id,
+            engagement_id=eid,
+            kind=self._selection_kind(eid, selection, target.session_id),
+            decision_id=decision.decision_id,
+            request_id=None,
+            from_session_id=None if selection is None else selection.session_id,
+            from_revision=0 if selection is None else selection.revision,
+            to_session_id=target.session_id,
+            fresh=False,
+            first_task_id=first_task.task_id,
+            event=TransitionEvent.DECISION_VERIFIED,
+            created_at=now,
+            updated_at=now,
+        )
+        self._store.insert_transition(
+            transition,
+            {
+                "decision_id": decision.decision_id,
+                "execution_cutoff_at": format_time(first_task.execution_cutoff_at),
+            },
+        )
+        self._store.record(
+            "transition_verified",
+            now,
+            epoch=self._epoch.value,
+            subject=transition_id,
+            detail={
+                "kind": transition.kind.value,
+                "to_session_id": target.session_id,
+                "first_task_id": first_task.task_id,
+                "decision_id": decision.decision_id,
+            },
+        )
+        stored = _decision_answer(decision, "verified")
+        stored["transition"] = transition.to_dict()
+        stored["first_task"] = first_task.to_dict()
+        return _Applied(stored, stored, "verified")
+
+    def _selection_kind(
+        self, engagement_id: str, selection: SelectionRow | None, session_id: str
+    ) -> TransitionKind:
+        if selection is None:
+            return TransitionKind.INITIAL_SELECT
+        known = self._store.session(session_id)
+        if known is None or known.engagement_id != engagement_id:
+            return TransitionKind.ADOPT
+        earlier = self._store.selections(engagement_id, 0, selection.revision)
+        if any(row.session_id == session_id for row in earlier):
+            return TransitionKind.RETURN
+        return TransitionKind.SWITCH
+
+    def _record_refusal(self, raw: bytes, code: ErrorCode) -> None:
+        """Note a refused decision in the timeline: its id if it has one, and the code."""
+        try:
+            subject: str | None = peek_decision_id(raw)
+        except DecisionRefusedError:
+            subject = None
+        try:
+            with self._store.transaction():
+                self._store.record(
+                    "decision_refused",
+                    self._now(),
+                    epoch=self._epoch.value,
+                    subject=subject,
+                    detail={"code": code.value},
+                )
+        except Exception:  # the refusal is answered even if it cannot be noted
+            LOG.exception("could not record a refused decision")
+
+    # --- transitions and holds -------------------------------------------------------------
+
+    def abort_transition(self, transition_id: str) -> dict[str, Any]:
+        """``POST /v2/operator/transitions/<id>/abort``: before the authority to end A is
+        recorded, X closes and A stays selected and usable (D27)."""
+        with self._lock:
+            now = self._now()
+            transition = self._store.transition(transition_id)
+            if transition is None:
+                raise AuthorityError(
+                    ErrorCode.TRANSITION_NOT_FOUND,
+                    f"No transition with id {transition_id} is known.",
+                )
+            if transition.event is not TransitionEvent.DECISION_VERIFIED:
+                return {
+                    "transition_id": transition_id,
+                    "aborted": False,
+                    "not_applied": transition.event.value,
+                    "transition": transition.to_dict(),
+                }
+            with self._store.transaction():
+                closed = self._close_transition(
+                    transition, TransitionClosure.ABORTED, now, "aborted_by_operator"
+                )
+            return {"transition_id": transition_id, "aborted": True, "transition": closed.to_dict()}
+
+    def _close_transition(
+        self,
+        transition: SelectionTransition,
+        closure: TransitionClosure,
+        now: datetime,
+        reason: str,
+    ) -> SelectionTransition:
+        """Close an open transition that has not reached the authority to end A. Its existing
+        target keeps its id; a fresh target's id is retired with it (D31)."""
+        closed = transition.advanced(TransitionEvent.CLOSED, now, closure=closure)
+        self._store.update_transition(closed, {"reason": reason})
+        self._store.set_decision_state(transition.decision_id, closure.value)
+        self._store.retire(transition.transition_id, "transition", reason, now)
+        if transition.fresh:
+            self._store.retire(transition.to_session_id, "session", reason, now)
+        self._store.record(
+            "transition_closed",
+            now,
+            epoch=self._epoch.value,
+            subject=transition.transition_id,
+            detail={"closure": closure.value, "reason": reason},
+        )
+        return closed
+
+    def _close_before_dispatch(
+        self, task: TaskRecord, code: ErrorCode, message: str, now: datetime
+    ) -> TaskRecord:
+        closed = task.with_changes(
+            status=code.category,
+            error=ErrorDetail(code, message),
+            dispatch_state=DispatchState.CLOSED,
+            settled_at=now,
+        )
+        self._store.put_task(closed)
+        self._store.clear_task_prompt(task.task_id)
+        self._store.record(
+            "task_closed",
+            now,
+            epoch=self._epoch.value,
+            subject=task.task_id,
+            detail={"code": code.value, "dispatch_state": task.dispatch_state.value},
+        )
+        return closed
+
+    def open_hold(
+        self,
+        kind: HoldKind,
+        detail: str,
+        *,
+        engagement_id: str | None = None,
+        task_id: str | None = None,
+        transition_id: str | None = None,
+        session_id: str | None = None,
+    ) -> RecoveryHold:
+        """Open a hold; every hold stops new work on the selection until it is released."""
+        with self._lock:
+            now = self._now()
+            hold = RecoveryHold(
+                hold_id=new_id(),
+                kind=kind,
+                opened_at=now,
+                detail=detail,
+                engagement_id=engagement_id,
+                task_id=task_id,
+                transition_id=transition_id,
+                session_id=session_id,
+            )
+            with self._store.transaction():
+                self._store.put_hold(hold)
+                self._store.record(
+                    "hold_opened",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=hold.hold_id,
+                    detail={"kind": kind.value, "engagement_id": engagement_id},
+                )
+            return hold
+
+    # --- state ---------------------------------------------------------------------------
+
+    def _require_engagement(self, engagement_id: str | None) -> Engagement:
+        engagement = self._store.open_engagement()
+        if engagement is None:
+            raise AuthorityError(ErrorCode.NO_ENGAGEMENT, "No engagement is open.")
+        if engagement_id is not None and engagement_id != engagement.engagement_id:
+            raise AuthorityError(
+                ErrorCode.ENGAGEMENT_MISMATCH,
+                f"Engagement {engagement_id} is not the open one ({engagement.engagement_id}).",
+            )
+        return engagement
+
+    def _require_quiet(self, engagement: Engagement) -> None:
+        """A change you initiate waits for no other: no open transition, request or hold."""
+        eid = engagement.engagement_id
+        if self._open_holds(eid):
+            raise AuthorityError(ErrorCode.SELECTION_HELD, "A hold is open; resolve it first.")
+        transition = self._store.open_transition(eid)
+        if transition is not None:
+            raise AuthorityError(
+                ErrorCode.TRANSITION_PENDING,
+                f"Transition {transition.transition_id} is open ({transition.event}).",
+            )
+        request = self._store.open_request(eid)
+        if request is not None:
+            raise AuthorityError(
+                ErrorCode.REQUEST_PENDING, f"Request {request.request_id} is open; decide it first."
+            )
+
+    def _open_holds(self, engagement_id: str) -> list[RecoveryHold]:
+        return [
+            hold
+            for hold in self._store.open_holds()
+            if hold.engagement_id is None or hold.engagement_id == engagement_id
+        ]
+
+    def _working(self, engagement: Engagement, selection: SelectionRow | None) -> WorkingSummary:
+        """The working state, exactly one (section 6.2): held, then unbound, then a transition,
+        then a task in flight, then idle."""
+        eid = engagement.engagement_id
+        holds = self._open_holds(eid)
+        if holds:
+            first = min(holds, key=lambda hold: hold.opened_at)
+            return WorkingSummary(
+                WorkingState.HELD, first.opened_at, task_id=first.task_id, reason=first.kind.value
+            )
+        if selection is None:
+            return WorkingSummary(WorkingState.UNBOUND, engagement.created_at)
+        tasks = self._store.open_tasks(eid)
+        running = tasks[0].task_id if tasks else None
+        transition = self._store.open_transition(eid)
+        if transition is not None:
+            if transition.event is TransitionEvent.DECISION_VERIFIED:
+                return WorkingSummary(
+                    WorkingState.TRANSITION_PENDING,
+                    transition.created_at,
+                    task_id=running,
+                    reason=WorkingState.TRANSITION_PENDING.value,
+                )
+            return WorkingSummary(
+                WorkingState.ACTIVATING,
+                transition.updated_at,
+                task_id=transition.first_task_id,
+                reason=WorkingState.ACTIVATING.value,
+            )
+        if tasks:
+            return WorkingSummary(
+                WorkingState.WORKING,
+                tasks[0].accepted_at,
+                task_id=running,
+                reason=WorkingState.WORKING.value,
+            )
+        return WorkingSummary(WorkingState.IDLE, selection.committed_at)
+
+    def _history_entry(self, row: SelectionRow) -> dict[str, Any]:
+        transition = self._store.transition(row.transition_id)
+        if transition is not None and transition.revision == row.revision:
+            return transition.history_entry()
+        return {
+            "revision": row.revision,
+            "transition_id": row.transition_id,
+            "from_session_id": None,
+            "to_session_id": row.session_id,
+            "kind": None,
+            "decision_id": None,
+            "committed_at": format_time(row.committed_at),
+        }
+
+    def _executor_summary(self) -> dict[str, Any]:
+        facts = self._executor.facts
+        state = self._store.link_state("executor")
+        return {
+            "reachable": self._executor.up,
+            "epoch": None if facts is None else facts.epoch,
+            "last_applied_sequence": state.last_record_sequence,
+        }
+
+    def _enforcement_summary(self) -> dict[str, Any]:
+        facts = self._launcher.facts
+        return {
+            "launcher": {
+                "reachable": self._launcher.up,
+                "instance": None if facts is None else facts.instance_id,
+                "claude_code": self._launcher.claude_code,
+                "open_dispatch": None,
+                "gate_refusals_since_start": 0,
+            },
+            "relay": {"reachable": self._relay.up},
+        }
+
+
+# --- helpers ---------------------------------------------------------------------------------
+
+
+def attested_problems(attested: AttestedContent, submission: TaskSubmission) -> list[str]:
+    """What in the attested ``delegate`` command differs from the submitted task: the
+    operation, the here-document form, the body and every option the task's fields bind."""
+    problems = []
+    if attested.operation != DELEGATE:
+        problems.append("operation")
+    if attested.arguments != ATTESTED_ARGUMENTS:
+        problems.append("arguments")
+    if attested.body_sha256 != submission.prompt_sha256:
+        problems.append("body")
+    bound: Sequence[tuple[str, str | None]] = (
+        ("--task-id", submission.task_id),
+        ("--session", submission.expected_session_id),
+        (
+            "--revision",
+            None
+            if submission.expected_selection_revision is None
+            else str(submission.expected_selection_revision),
+        ),
+    )
+    for name, value in bound:
+        if attested.option(name) != value:
+            problems.append(name)
+    timeout = attested.option("--execution-timeout")
+    if timeout is not None and timeout != str(submission.execution_timeout_seconds):
+        problems.append("--execution-timeout")
+    return problems
+
+
+def context_from_launcher(
+    answer: Mapping[str, Any], session_id: str, included: Sequence[str] | None
+) -> tuple[DecisionContext, list[dict[str, Any]]]:
+    """The ``context`` of a document selecting an existing session, from the launcher's
+    ``/l1/context`` answer, and every instruction source the session would load, marked
+    included or not. *included* is the paths you allow (``None``: all of them).
+
+    Only instructions you include are authorized; by default nothing beyond the brief is (no
+    instructions, skills, MCP servers, agents or added context), so a session that would load
+    more is refused at the launcher's release check.
+    """
+    try:
+        sources = [InstructionPiece.from_dict(item) for item in answer.get("instructions", [])]
+        session = answer.get("session")
+        history_value = session.get("history") if isinstance(session, Mapping) else None
+        history = None if history_value is None else HistoryHead.from_dict(history_value)
+        claude_code = answer.get("claude_code")
+        builtin = answer.get("builtin_tools_sha256")
+        if not isinstance(claude_code, str) or not isinstance(builtin, str):
+            raise ValueError("the answer names no Claude Code version or built-in tools digest")
+    except ValueError as exc:
+        raise AuthorityError(
+            ErrorCode.LAUNCHER_UNREACHABLE, f"The launcher's context answer is invalid: {exc}."
+        ) from None
+    if history is None:
+        raise AuthorityError(
+            ErrorCode.SESSION_NOT_FOUND,
+            f"The launch sandbox holds no enrolled transcript for session {session_id}.",
+        )
+    paths = {piece.path for piece in sources}
+    unknown = sorted(set(included or ()) - paths)
+    if unknown:
+        raise AuthorityError(
+            ErrorCode.INVALID_REQUEST,
+            "Not an instruction source of this session: " + ", ".join(unknown) + ".",
+        )
+    chosen = [piece for piece in sources if included is None or piece.path in included]
+    try:
+        context = DecisionContext(
+            claude_code=claude_code,
+            builtin_tools_sha256=builtin,
+            instructions=tuple(chosen),
+            history=history,
+        )
+    except ValueError as exc:
+        raise AuthorityError(
+            ErrorCode.LAUNCHER_UNREACHABLE, f"The launcher's context answer is invalid: {exc}."
+        ) from None
+    listing = [{**piece.to_dict(), "included": piece in chosen} for piece in sources]
+    return context, listing
+
+
+def ceil_to_minute(moment: datetime) -> datetime:
+    """*moment* rounded up to the whole minute (D13)."""
+    floor = moment.replace(second=0, microsecond=0)
+    return floor if floor == moment else floor + timedelta(minutes=1)
+
+
+def _cutoff_time(order: Mapping[str, Any], now: datetime) -> datetime:
+    """The first task's cutoff: as you give it (``cutoff`` or ``cutoff_in_seconds``), or 30
+    minutes from now, rounded up to the minute (D13)."""
+    given = order.get("cutoff")
+    within = order.get("cutoff_in_seconds")
+    if given is not None and within is not None:
+        raise AuthorityError(
+            ErrorCode.INVALID_REQUEST, "Give cutoff or cutoff_in_seconds, not both."
+        )
+    if given is not None:
+        cutoff = _order_time(given, "cutoff")
+    elif within is not None:
+        if isinstance(within, bool) or not isinstance(within, int) or within < 60:
+            raise AuthorityError(
+                ErrorCode.INVALID_REQUEST, "cutoff_in_seconds must be an integer of at least 60."
+            )
+        cutoff = ceil_to_minute(now + timedelta(seconds=within))
+    else:
+        cutoff = ceil_to_minute(now + DEFAULT_CUTOFF)
+    if cutoff <= now:
+        raise AuthorityError(ErrorCode.CUTOFF_PASSED, "The cutoff is not in the future.")
+    if cutoff > now + timedelta(seconds=MAX_EXECUTION_TIMEOUT_SECONDS):
+        raise AuthorityError(
+            ErrorCode.INVALID_REQUEST,
+            f"The cutoff is more than {MAX_EXECUTION_TIMEOUT_SECONDS} s away.",
+        )
+    return cutoff
+
+
+def _approval_time(order: Mapping[str, Any], now: datetime, cutoff: datetime | None) -> datetime:
+    """The approval expiry: as you give it, or 30 minutes from now; never after the cutoff."""
+    given = order.get("approval_expires")
+    if given is None:
+        approval = now + DEFAULT_APPROVAL
+        return approval if cutoff is None else min(approval, cutoff)
+    approval = _order_time(given, "approval_expires")
+    if approval <= now:
+        raise AuthorityError(ErrorCode.INVALID_REQUEST, "approval_expires is not in the future.")
+    if cutoff is not None and approval > cutoff:
+        raise AuthorityError(
+            ErrorCode.INVALID_REQUEST, "approval_expires must not be later than the cutoff."
+        )
+    return approval
+
+
+def _order_time(value: object, name: str) -> datetime:
+    if not isinstance(value, str):
+        raise AuthorityError(ErrorCode.INVALID_REQUEST, f"{name} must be a UTC time.")
+    try:
+        moment = parse_time(value, name)
+    except ValueError as exc:
+        raise AuthorityError(ErrorCode.INVALID_REQUEST, f"{exc}.") from None
+    return moment.replace(microsecond=moment.microsecond - moment.microsecond % 1000)
+
+
+def _order_text(order: Mapping[str, Any], name: str) -> str:
+    value = order.get(name)
+    if not isinstance(value, str) or not value.strip():
+        raise AuthorityError(ErrorCode.INVALID_REQUEST, f"{name} must be a non-blank string.")
+    return value
+
+
+def _order_optional_text(order: Mapping[str, Any], name: str) -> str | None:
+    return None if order.get(name) is None else _order_text(order, name)
+
+
+def _included_instructions(value: object) -> list[str] | None:
+    """``instructions``: ``"all"``, a list of paths, or absent (none included)."""
+    if value is None:
+        return []
+    if value == "all":
+        return None
+    if isinstance(value, list) and all(isinstance(item, str) and item for item in value):
+        return list(dict.fromkeys(value))
+    raise AuthorityError(
+        ErrorCode.INVALID_REQUEST, "instructions must be 'all' or a list of instruction paths."
+    )
+
+
+def _decision_answer(decision: OperatorDecision, state: str) -> dict[str, Any]:
+    return {
+        "decision_id": decision.decision_id,
+        "operation": decision.operation.value,
+        "verdict": decision.verdict.value,
+        "engagement_id": decision.engagement_id,
+        "state": state,
+    }
+
+
+def _with_secret(stored: dict[str, Any], secret: str) -> dict[str, Any]:
+    """The first answer only: the stored one plus the credential's secret."""
+    shown = dict(stored)
+    shown["credential"] = {**stored["credential"], "secret": secret}
+    return shown
+
+
+def _transition_summary(transition: SelectionTransition) -> dict[str, Any]:
+    return {
+        "transition_id": transition.transition_id,
+        "kind": transition.kind.value,
+        "event": transition.event.value,
+        "closure": None if transition.closure is None else transition.closure.value,
+        "from_session_id": transition.from_session_id,
+        "to_session_id": transition.to_session_id,
+        "revision": transition.revision,
+        "committed_at": optional_time(transition.committed_at),
+        "updated_at": format_time(transition.updated_at),
+    }
+
+
+def _activation_failure(last: SelectionTransition | None) -> dict[str, Any] | None:
+    if last is None or last.closure not in FAILED_CLOSURES:
+        return None
+    return {
+        "transition_id": last.transition_id,
+        "closure": None if last.closure is None else last.closure.value,
+        "at": format_time(last.updated_at),
+    }
+
+
+def _refusal_message(working: WorkingSummary) -> str:
+    match working.state:
+        case WorkingState.UNBOUND:
+            return "No session is selected yet."
+        case WorkingState.HELD:
+            return f"A hold is open ({working.reason}); no new work until it is resolved."
+        case WorkingState.TRANSITION_PENDING:
+            return "An approved transition is pending; no new task until it has run."
+        case WorkingState.ACTIVATING:
+            return "A transition is activating its target; no new task until it ends."
+        case WorkingState.DRAINING:
+            return "The last task's processes are still being ended."
+        case _:
+            return f"Another task ({working.task_id}) is in flight; this host runs one at a time."
+
+
+def _text(document: Mapping[str, Any], key: str) -> str:
+    value = document.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string")
+    return value
+
+
+def _optional_text(document: Mapping[str, Any], key: str) -> str | None:
+    value = document.get(key)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{key} must be a string or null")
+    return value
+
+
+def _integer(document: Mapping[str, Any], key: str) -> int:
+    value = document.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{key} must be an integer")
+    return value
+
+
+def _optional_integer(document: Mapping[str, Any], key: str) -> int | None:
+    value = document.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{key} must be an integer or null")
+    return value
