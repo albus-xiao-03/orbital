@@ -1,199 +1,200 @@
-"""Helpers of ClaudeCodeExecutor: argv assembly, environment scrubbing, result interpretation."""
+"""Helpers of :mod:`orbital_core.bridges.executor.claude_code_executor`: what a tool command from
+Claude Code may carry, its tool user, and the environment, arguments and working directory it
+runs with (plan R1a 5.3, 7.4, D18).
+
+A command arrives from the launcher's exec client as ``{"v": 1, "dispatch_id", "argv" |
+"shell", "cwd", "env"}``. The environment is filtered here again, with the exec client's own
+allowlist: no ``ORBITAL_`` variable, no credential and nothing that changes how programs load
+reaches a tool. ``PATH``, ``HOME``, ``USER``, ``LOGNAME`` and ``SHELL`` are the tool user's, set
+here.
+"""
 
 from __future__ import annotations
 
-import json
-import signal
-from collections.abc import Mapping, Sequence
+import hashlib
+import os
+import pwd
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from orbital_core.bridges.executor.process_output import ProcessOutput
-from orbital_core.bridges.models.error_code import ErrorCode
-from orbital_core.bridges.models.task_result import TaskResult
+from orbital_core.bridges.models.utils import canonical_json, is_uuid
 
-BRIDGE_PREFIX = "ORBITAL_BRIDGE_"
-# Variables a Claude Code session exports to the processes it starts (observed in Phase F).
-# They are removed so that every task runs as an independent Claude Code session, even when the
-# bridge server itself was started from inside a Claude Code session.
-SESSION_VARIABLES = frozenset(
+PROTOCOL_VERSION = 1
+REQUEST_KEYS = frozenset({"v", "dispatch_id", "argv", "shell", "cwd", "env"})
+# The exec client's allowlist (launcher/exec_client.py), kept here a second time: nothing in an
+# agent sandbox imports the launcher (section 9).
+FORWARDED = frozenset(
     {
+        "TERM",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "COLUMNS",
+        "LINES",
+        "NO_COLOR",
+        "FORCE_COLOR",
         "CLAUDECODE",
-        "CLAUDE_CODE_CHILD_SESSION",
         "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_EXECPATH",
-        "CLAUDE_CODE_MESSAGING_SOCKET",
-        "CLAUDE_CODE_MESSAGING_TOKEN",
-        "CLAUDE_CODE_SESSION_ATTENDED",
-        "CLAUDE_CODE_SESSION_ID",
-        "CLAUDE_EFFORT",
-        "CLAUDE_ENV_FILE",
-        "CLAUDE_MODEL",
-        "CLAUDE_PID",
-        "CLAUDE_REASONING_EFFORT",
+        "GIT_EDITOR",
+        "GIT_TERMINAL_PROMPT",
     }
 )
-EXCERPT_CHARS = 1000
+NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+MAX_VARIABLES = 128
+MAX_VALUE_CHARS = 64 * 1024
+MAX_ARGUMENTS = 65536
+MAX_PATH_CHARS = 4096
 
 
-def build_argv(claude_bin: str, claude_args: Sequence[str], session_id: str) -> list[str]:
-    """``[claude_bin, *claude_args, -p, --output-format, json, --session-id, <id>]``.
+@dataclass(frozen=True, slots=True)
+class ToolRequest:
+    """One tool command as the exec client sent it: an argument vector or a shell command
+    line, the directory it ran from, and its forwarded variables."""
 
-    The fixed flags come last so that they take precedence over anything in *claude_args*.
-    """
-    return [claude_bin, *claude_args, "-p", "--output-format", "json", "--session-id", session_id]
+    dispatch_id: str | None
+    argv: tuple[str, ...] | None
+    shell: str | None
+    cwd: str | None
+    env: Mapping[str, str]
+
+    @classmethod
+    def from_dict(cls, document: Mapping[str, Any]) -> ToolRequest:
+        """Strictly parse a ``POST /e1/run`` body; raises ``ValueError``."""
+        unknown = set(document) - REQUEST_KEYS
+        if unknown:
+            raise ValueError(f"unknown fields: {', '.join(sorted(unknown))}")
+        version = document.get("v")
+        if isinstance(version, bool) or version != PROTOCOL_VERSION:
+            raise ValueError(f"v must be {PROTOCOL_VERSION}")
+        dispatch_id = document.get("dispatch_id")
+        if dispatch_id is not None and not is_uuid(dispatch_id):
+            raise ValueError("dispatch_id must be a dispatch id or null")
+        argv = document.get("argv")
+        shell = document.get("shell")
+        if (argv is None) == (shell is None):
+            raise ValueError("exactly one of argv and shell is needed")
+        parsed_argv: tuple[str, ...] | None = None
+        if argv is not None:
+            if not isinstance(argv, list) or not argv or len(argv) > MAX_ARGUMENTS:
+                raise ValueError("argv must be a non-empty list of arguments")
+            parsed_argv = tuple(_text(item, "an argument") for item in argv)
+            if not parsed_argv[0]:
+                raise ValueError("argv[0] must name a program")
+        if shell is not None and not _text(shell, "the shell command").strip():
+            raise ValueError("the shell command is empty")
+        cwd = document.get("cwd")
+        if cwd is not None and (len(_text(cwd, "cwd")) > MAX_PATH_CHARS or not cwd):
+            raise ValueError("cwd must be a path or null")
+        env = document.get("env", {})
+        if not isinstance(env, dict) or len(env) > MAX_VARIABLES:
+            raise ValueError(f"env must be an object of at most {MAX_VARIABLES} variables")
+        parsed_env: dict[str, str] = {}
+        for name, value in env.items():
+            if not NAME_PATTERN.fullmatch(name):
+                raise ValueError(f"{name!r} is not a variable name")
+            if len(_text(value, f"the value of {name}")) > MAX_VALUE_CHARS:
+                raise ValueError(f"the value of {name} is too long")
+            parsed_env[name] = value
+        return cls(
+            dispatch_id,
+            parsed_argv,
+            shell if isinstance(shell, str) else None,
+            cwd if isinstance(cwd, str) else None,
+            parsed_env,
+        )
+
+    @property
+    def form(self) -> dict[str, Any]:
+        """The command itself, ``{"argv": [...]}`` or ``{"shell": "..."}``."""
+        if self.argv is not None:
+            return {"argv": list(self.argv)}
+        return {"shell": self.shell}
+
+    def digest(self) -> str:
+        """The SHA-256 of the command's canonical form: what the record keeps of it."""
+        return hashlib.sha256(canonical_json(self.form)).hexdigest()
+
+    def program(self, shell: str) -> str:
+        """The program's name (the worker's shell for a command line)."""
+        name = self.argv[0] if self.argv is not None else shell
+        return Path(name).name
 
 
-def child_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """*environ* without the bridge's own variables (including the key) and session variables."""
-    return {
-        name: value
-        for name, value in environ.items()
-        if not name.startswith(BRIDGE_PREFIX) and name not in SESSION_VARIABLES
-    }
+def _text(value: object, what: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be text")
+    if "\0" in value:
+        raise ValueError(f"{what} contains a NUL character")
+    return value
 
 
-def excerpt(text: str, limit: int = EXCERPT_CHARS) -> str:
-    """*text* with surrounding whitespace removed, cut to *limit* characters."""
-    text = text.strip()
-    return text if len(text) <= limit else text[:limit] + " ..."
+@dataclass(frozen=True, slots=True)
+class ToolUser:
+    """The user tool commands run as (``orbital-tool`` under the protected profile)."""
 
+    name: str
+    uid: int
+    gid: int
+    groups: tuple[int, ...]
+    home: Path
 
-def tail(raw: bytes, limit: int = EXCERPT_CHARS) -> str:
-    """The last *limit* characters of *raw*, decoded leniently."""
-    text = raw.decode("utf-8", errors="replace").strip()
-    return text if len(text) <= limit else "... " + text[-limit:]
-
-
-def exit_description(returncode: int | None) -> str:
-    """How the process ended, for messages."""
-    if returncode is None:
-        return "did not start"
-    if returncode < 0:
+    @classmethod
+    def lookup(cls, name: str) -> ToolUser:
+        """The user database's entry for *name*; ``ValueError`` if there is none or it is
+        root."""
         try:
-            return f"was killed by {signal.Signals(-returncode).name}"
-        except ValueError:
-            return f"was killed by signal {-returncode}"
-    return f"exited with status {returncode}"
+            entry = pwd.getpwnam(name)
+        except KeyError:
+            raise ValueError(f"the tool user {name!r} does not exist") from None
+        if entry.pw_uid == 0:
+            raise ValueError("the tool user cannot be root")
+        groups = tuple(sorted(set(os.getgrouplist(name, entry.pw_gid))))
+        return cls(name, entry.pw_uid, entry.pw_gid, groups, Path(entry.pw_dir))
+
+    @property
+    def is_executor(self) -> bool:
+        """``True`` when the tool user is the executor's own (no user change: an unsupported
+        profile, and the in-process tests)."""
+        return self.uid == os.geteuid()
 
 
-def result_object(stdout: bytes) -> dict[str, Any] | None:
-    """The Claude Code result object printed on stdout, or ``None`` if stdout is not one."""
-    try:
-        document = json.loads(stdout.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        return None
-    if isinstance(document, dict) and document.get("type") == "result":
-        return document
-    return None
-
-
-def permission_denials(stdout: bytes) -> int:
-    """How many permission denials Claude Code reported (for logging only)."""
-    document = result_object(stdout)
-    denials = None if document is None else document.get("permission_denials")
-    return len(denials) if isinstance(denials, list) else 0
-
-
-def describe_claude_error(document: Mapping[str, Any], returncode: int | None) -> str:
-    """Message for a result object that does not report success."""
-    details = [
-        f"{key}={document[key]}"
-        for key in ("terminal_reason", "api_error_status", "subtype")
-        if document.get(key) is not None
-    ]
-    if document.get("is_error") is True:
-        details.append("is_error=true")
-    message = (
-        f"Claude Code reported an error ({', '.join(details)}; it {exit_description(returncode)})"
+def tool_environment(
+    forwarded: Mapping[str, str], user: ToolUser, *, path: str, shell: str
+) -> dict[str, str]:
+    """The explicit environment of one command: the forwarded variables the allowlist keeps,
+    then the tool user's own."""
+    environment = {
+        name: value
+        for name, value in forwarded.items()
+        if name in FORWARDED or name.startswith("LC_")
+    }
+    environment.update(
+        {
+            "PATH": path,
+            "HOME": str(user.home),
+            "USER": user.name,
+            "LOGNAME": user.name,
+            "SHELL": shell,
+        }
     )
-    text = document.get("result")
-    if isinstance(text, str) and text.strip():
-        message += f": {excerpt(text)}"
-    errors = document.get("errors")
-    if errors:
-        message += f" Errors: {excerpt(json.dumps(errors, ensure_ascii=False))}"
-    return message
+    return environment
 
 
-def interpret(task_id: str, output: ProcessOutput, execution_timeout_seconds: int) -> TaskResult:
-    """Turn a finished (and reaped) Claude Code run into a task result (plan section 10).
+def command_argv(request: ToolRequest, shell: str) -> tuple[str, ...]:
+    """The argument vector to execute: as sent, or the worker's shell running the line."""
+    if request.argv is not None:
+        return request.argv
+    return (shell, "-c", request.shell or "")
 
-    Success requires exit status 0 **and** a result object with ``is_error: false``,
-    ``subtype: "success"``, a string ``result`` and, when present, ``terminal_reason:
-    "completed"``. Only ``result`` is relayed; every other field is ignored.
-    """
-    if output.start_error is not None:
-        return TaskResult.from_error(
-            task_id,
-            ErrorCode.EXECUTOR_UNAVAILABLE,
-            f"Claude Code could not be started: {output.start_error}",
-        )
-    unconfirmed = ""
-    if output.unconfirmed_pids:
-        pids = ", ".join(str(pid) for pid in output.unconfirmed_pids)
-        unconfirmed = f" The termination of descendant process(es) {pids} could not be confirmed."
-    if output.timed_out:
-        return TaskResult.from_error(
-            task_id,
-            ErrorCode.EXECUTION_TIMEOUT,
-            f"Claude Code did not finish within the execution timeout of "
-            f"{execution_timeout_seconds} s; the bridge terminated its process tree and "
-            f"confirmed that the process exited.{unconfirmed}",
-        )
-    if output.cancelled:
-        return TaskResult.from_error(
-            task_id,
-            ErrorCode.EXECUTION_CANCELLED,
-            f"Claude Code was stopped because the bridge server shut down; the process has "
-            f"exited.{unconfirmed}",
-        )
-    returncode = output.returncode
-    if output.stdout_truncated:
-        return TaskResult.from_error(
-            task_id,
-            ErrorCode.INVALID_EXECUTOR_OUTPUT,
-            f"Claude Code's output exceeded the capture limit, so its result cannot be "
-            f"interpreted (it {exit_description(returncode)}).",
-        )
-    document = result_object(output.stdout)
-    if document is None:
-        if returncode != 0:
-            return TaskResult.from_error(
-                task_id,
-                ErrorCode.EXECUTOR_FAILED,
-                f"Claude Code {exit_description(returncode)} without a result object. "
-                f"stderr: {tail(output.stderr_tail) or '(empty)'}",
-            )
-        return TaskResult.from_error(
-            task_id,
-            ErrorCode.INVALID_EXECUTOR_OUTPUT,
-            f"Claude Code exited with status 0, but its output is not a Claude Code result "
-            f"object: {excerpt(output.stdout.decode('utf-8', errors='replace')) or '(empty)'}",
-        )
-    is_error = document.get("is_error")
-    subtype = document.get("subtype")
-    text = document.get("result")
-    terminal_reason = document.get("terminal_reason")
-    if not isinstance(is_error, bool) or not isinstance(subtype, str):
-        return TaskResult.from_error(
-            task_id,
-            ErrorCode.INVALID_EXECUTOR_OUTPUT,
-            "Claude Code's result object lacks a boolean is_error or a string subtype.",
-        )
-    if (
-        isinstance(text, str)
-        and is_error is False
-        and subtype == "success"
-        and terminal_reason in (None, "completed")
-    ):
-        if returncode == 0:
-            return TaskResult.succeeded(task_id, text)
-        return TaskResult.from_error(
-            task_id,
-            ErrorCode.EXECUTOR_FAILED,
-            f"Claude Code reported success but {exit_description(returncode)}; this is not "
-            f"treated as success.",
-        )
-    return TaskResult.from_error(
-        task_id, ErrorCode.CLAUDE_ERROR, describe_claude_error(document, returncode)
-    )
+
+def working_directories(request: ToolRequest, workdir: Path) -> tuple[Path, ...]:
+    """Where the command runs: the directory it ran from in the launch sandbox when the tool
+    user may enter it here, else the project root on the worker side."""
+    if request.cwd is not None:
+        cwd = Path(request.cwd)
+        if cwd.is_absolute() and cwd != workdir:
+            return (cwd, workdir)
+    return (workdir,)
