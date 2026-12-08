@@ -12,7 +12,6 @@ rounded up to the minute); ``--allow-instructions`` includes an instruction sour
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 from typing import Any
 
 from orbital_core.bridges.models.operator_decision import DecisionOperation
@@ -24,12 +23,9 @@ from orbital_core.control.utils import (
     EXIT_FAILED,
     EXIT_SUCCEEDED,
     CommandContext,
-    order_time,
-    parse_duration,
-    parse_moment,
+    add_brief_options,
+    brief_order,
 )
-
-MAX_BRIEF_FILE_BYTES = 1024 * 1024
 
 
 def register(commands: Any) -> None:
@@ -37,60 +33,6 @@ def register(commands: Any) -> None:
     parser.add_argument("session_id", metavar="SESSION_ID")
     add_brief_options(parser)
     parser.set_defaults(run=run_select)
-
-
-def add_brief_options(parser: argparse.ArgumentParser) -> None:
-    """``--brief-file``, ``--purpose``, the cutoff, the approval expiry, the instructions."""
-    parser.add_argument("--brief-file", metavar="F", type=Path, required=True)
-    parser.add_argument("--purpose", metavar="P")
-    cutoff = parser.add_mutually_exclusive_group()
-    cutoff.add_argument("--cutoff", metavar="TIME", help="the absolute cutoff, with its offset")
-    cutoff.add_argument("--cutoff-in", metavar="DURATION", help="such as 45m or 1h30m")
-    parser.add_argument("--approval-expires", metavar="TIME")
-    parser.add_argument(
-        "--allow-instructions",
-        metavar="PATH|all",
-        action="append",
-        default=[],
-        help="include an instruction source the session would load (repeatable)",
-    )
-
-
-def brief_order(args: argparse.Namespace) -> dict[str, Any]:
-    """The order fields of the brief options."""
-    path: Path = args.brief_file
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise ControlError(f"the brief file {path} cannot be read ({exc.strerror})") from None
-    if len(raw) > MAX_BRIEF_FILE_BYTES:
-        raise ControlError(f"the brief file {path} is larger than {MAX_BRIEF_FILE_BYTES} bytes")
-    try:
-        brief = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ControlError(f"the brief file {path} is not UTF-8") from None
-    if not brief.strip():
-        raise ControlError(f"the brief file {path} is empty")
-    order: dict[str, Any] = {"brief": brief}
-    if args.purpose:
-        order["purpose"] = args.purpose
-    try:
-        if args.cutoff:
-            order["cutoff"] = order_time(parse_moment(args.cutoff, "--cutoff"))
-        if args.cutoff_in:
-            order["cutoff_in_seconds"] = parse_duration(args.cutoff_in, "--cutoff-in")
-        if args.approval_expires:
-            order["approval_expires"] = order_time(
-                parse_moment(args.approval_expires, "--approval-expires")
-            )
-    except ValueError as exc:
-        raise ControlError(str(exc)) from None
-    allowed = list(dict.fromkeys(args.allow_instructions))
-    if "all" in allowed:
-        order["instructions"] = "all"
-    elif allowed:
-        order["instructions"] = allowed
-    return order
 
 
 def run_select(args: argparse.Namespace, context: CommandContext) -> int:
