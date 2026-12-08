@@ -1,4 +1,8 @@
-"""Helpers of the CLI commands: exit codes, JSON output, logging and client construction."""
+"""Helpers of the CLI commands: exit codes, JSON output, logging and client construction.
+
+R1's commands build a :class:`BridgeClient` from ``ORBITAL_BRIDGE_KEY``; the Codex-side commands
+(``delegate``, ``task``, ``selection``) build a :class:`SessionClient` from the coordinator
+credential's file (plan R1a section 7.8)."""
 
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ from typing import Any, assert_never
 
 from orbital_core.bridges.client.bridge_client import BridgeClient
 from orbital_core.bridges.client.client_config import ClientConfig
+from orbital_core.bridges.client.session_client import SessionClient
 from orbital_core.bridges.models.task_status import TaskStatus
 
 EXIT_SUCCEEDED = 0
@@ -21,7 +26,7 @@ EXIT_TIMED_OUT = 3
 EXIT_COMMUNICATION_ERROR = 4
 EXIT_REJECTED = 5
 EXIT_RUNNING = 6
-EXIT_CODES_HELP = """exit codes (determined only by the printed status):
+EXIT_CODES_HELP = """exit codes (determined only by the last printed status):
   0  succeeded (as reported by Claude Code), ping ok, or serve stopped cleanly
   1  failed
   2  usage or configuration error; no request is sent
@@ -106,3 +111,18 @@ def build_client(args: argparse.Namespace, env: Mapping[str, str]) -> BridgeClie
     if args.no_proxy:
         changes["use_env_proxy"] = False
     return BridgeClient(replace(config, **changes) if changes else config)
+
+
+def build_session_client(args: argparse.Namespace, env: Mapping[str, str]) -> SessionClient:
+    """A Codex-side client from the coordinator credential, ``ORBITAL_BRIDGE_*`` and
+    ``ORBITAL_CODEX_THREAD_ID``, and the command-line options.
+
+    Raises ``ValueError`` for a missing or invalid setting, before any network traffic.
+    """
+    config = ClientConfig.from_session_env(env)
+    changes: dict[str, Any] = {}
+    if args.url is not None:
+        changes["url"] = args.url
+    if args.no_proxy:
+        changes["use_env_proxy"] = False
+    return SessionClient(replace(config, **changes) if changes else config)
