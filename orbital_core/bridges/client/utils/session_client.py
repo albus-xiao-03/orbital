@@ -1,5 +1,6 @@
-"""Helpers of SessionClient: outcomes, the mapping of verified ``/v2/`` replies, the capability
-check, the here-document delimiter and the brief's bytes (plan R1a sections 7.2, 7.5)."""
+"""Helpers of SessionClient: the outcomes of tasks and requests, the mapping of verified ``/v2/``
+replies, the capability check, the here-document delimiter and the brief's bytes (plan R1a
+sections 7.2, 7.5)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from typing import Any
 from orbital_core.bridges.models.attestation import apply_heredoc_rule
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
+from orbital_core.bridges.models.request_state import RequestState
 from orbital_core.bridges.models.task_record import TaskRecord
 from orbital_core.bridges.models.task_status import TaskStatus
 from orbital_core.bridges.utils import SERVICE_NAME, decode_json_object
@@ -77,6 +79,59 @@ class TaskOutcome:
         return cls(task_id, error=ErrorDetail(code, message), reason=reason)
 
 
+@dataclass(frozen=True, slots=True)
+class RequestOutcome:
+    """What one ``propose`` call established: the host's account of the request (``{"request":
+    ..., "decision": ...}``, the request without its brief), or an error that never came from
+    one (a refusal, a transport failure, a reply that did not verify); *reason* refines a
+    refusal where the host gave one."""
+
+    request_id: str
+    document: Mapping[str, Any] | None = None
+    error: ErrorDetail | None = None
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.document is None) == (self.error is None):
+            raise ValueError("an outcome has a document or an error")
+
+    @property
+    def state(self) -> RequestState | None:
+        """The request's state as the host reported it; ``None`` for an error."""
+        if self.document is None:
+            return None
+        return RequestState(self.document["request"]["state"])
+
+    @property
+    def final(self) -> bool:
+        """``True`` once nothing changes the request any more, or when no account of it was
+        had."""
+        state = self.state
+        return state is None or state.is_final
+
+    def to_dict(self) -> dict[str, Any]:
+        """One NDJSON line: the host's account as it sent it, or ``request_id``, ``status`` and
+        ``error`` (and ``reason``)."""
+        if self.document is not None:
+            return dict(self.document)
+        if self.error is None:
+            raise RuntimeError("an outcome without a document carries an error")
+        document: dict[str, Any] = {
+            "request_id": self.request_id,
+            "status": self.error.code.category.value,
+            "error": self.error.to_dict(),
+        }
+        if self.reason is not None:
+            document["reason"] = self.reason
+        return document
+
+    @classmethod
+    def failure(
+        cls, request_id: str, code: ErrorCode, message: str, reason: str | None = None
+    ) -> RequestOutcome:
+        return cls(request_id, error=ErrorDetail(code, message), reason=reason)
+
+
 def credential_rejection(detail: ErrorDetail, key_source: str) -> ErrorDetail:
     """R1's ``unverified_auth_rejection``, its key named as this client's: the coordinator
     credential, which may have been rotated or its engagement closed. The quoted reply stays
@@ -139,6 +194,44 @@ def record_outcome(
         return TaskOutcome.failure(task_id, ErrorCode.INVALID_RESPONSE, found)
     detail, reason = found
     return TaskOutcome(task_id, error=detail, reason=reason)
+
+
+def request_outcome(
+    request_id: str, status: int, body: bytes, record_statuses: frozenset[int]
+) -> RequestOutcome:
+    """Map a **verified** reply to the outcome for *request_id*."""
+    if status in record_statuses:
+        try:
+            document = decode_json_object(body)
+            request = document.get("request")
+            if not isinstance(request, Mapping):
+                raise ValueError("it has no request")
+            state = request.get("state")
+            if not isinstance(state, str):
+                raise ValueError("its request has no state")
+            RequestState(state)
+            decision = document.get("decision")
+            if decision is not None and not isinstance(decision, Mapping):
+                raise ValueError("its decision is not an object")
+        except ValueError as exc:
+            return RequestOutcome.failure(
+                request_id,
+                ErrorCode.INVALID_RESPONSE,
+                f"The bridge's HTTP {status} reply is not a valid request document ({exc}).",
+            )
+        if request.get("request_id") != request_id:
+            return RequestOutcome.failure(
+                request_id,
+                ErrorCode.INVALID_RESPONSE,
+                f"The bridge's reply carries request id {request.get('request_id')} instead of "
+                f"{request_id}.",
+            )
+        return RequestOutcome(request_id, document=document)
+    found = v2_error(status, body, None)
+    if isinstance(found, str):
+        return RequestOutcome.failure(request_id, ErrorCode.INVALID_RESPONSE, found)
+    detail, reason = found
+    return RequestOutcome(request_id, error=detail, reason=reason)
 
 
 def read_document(status: int, body: bytes) -> dict[str, Any] | ErrorDetail:
