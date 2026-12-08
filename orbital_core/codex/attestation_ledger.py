@@ -24,7 +24,7 @@ from typing import Any
 from orbital_core.bridges.models.attestation import Attestation, AttestationState
 from orbital_core.bridges.models.utils import is_uuid, utc_now
 from orbital_core.codex.relay_store import LedgerEntry, RelayStore
-from orbital_core.codex.utils import HEREDOC_FORM, read_attested_command
+from orbital_core.codex.utils import HEREDOC_FORM, LINE_FORM, read_attested_command
 
 LOG = logging.getLogger(__name__)
 
@@ -32,10 +32,16 @@ ITEM_STARTED = "item/started"
 ITEM_COMPLETED = "item/completed"
 COMMAND_EXECUTION = "commandExecution"
 AGENT_SOURCE = "agent"
-# The operations this release attests, and the form each must take (R1a: delegate; the
-# propose and withdraw forms follow with requests).
-ATTESTED_FORMS: Mapping[str, str] = {"delegate": HEREDOC_FORM}
-BOUND_KINDS = frozenset({"task", "request"})
+# The operations this release attests, and the form each must take (section 7.5): a task and a
+# request carry their text in a here-document, a withdrawal is one line. What an attestation can
+# be consumed by: a task, a request, or the withdrawal of a request.
+ATTESTED_FORMS: Mapping[str, str] = {
+    "delegate": HEREDOC_FORM,
+    "propose create": HEREDOC_FORM,
+    "propose switch": HEREDOC_FORM,
+    "propose withdraw": LINE_FORM,
+}
+BOUND_KINDS = frozenset({"task", "request", "withdrawal"})
 MAX_WAIT_SECONDS = 10.0
 
 
@@ -162,7 +168,9 @@ class AttestationLedger:
         the same report is answered with the same entry. The host's intake is the authority:
         a report after the validity ended still records the consumption."""
         if bound_kind not in BOUND_KINDS or not is_uuid(bound_id):
-            raise LedgerError(400, "bound_kind must be task or request, bound_id a UUID")
+            raise LedgerError(
+                400, "bound_kind must be task, request or withdrawal, bound_id a UUID"
+            )
         with self._store.transaction():
             entry = self._store.entry(attestation_id)
             if entry is None:
