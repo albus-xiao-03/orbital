@@ -217,6 +217,8 @@ INSTRUMENT_EFFECTS = BREACH_EFFECTS | {"response"}
 # The launcher's records that end a dispatch's process, its launch, or (at a launcher's
 # restart) the dispatch a previous incarnation ran.
 ENDED_RECORDS = frozenset({"process_ended", "launch_failed", "dispatch_lost"})
+# The launcher's records noted on the task as they are (sections 5.7 and D31).
+NOTED_RECORDS = frozenset({"cwd_outside_tree", "quarantined", "quarantine_failed"})
 # A transition closed with one of these closures is an activation that failed (section 7.6).
 FAILED_CLOSURES = frozenset(
     {
@@ -3620,6 +3622,14 @@ class SessionAuthority(TransitionCoordinator):
         reason = "executor_unreachable" if receipt is None else _reason(receipt)
         if receipt is not None:
             run.tools_maybe_open = False
+        if reason == "profile_violation":
+            # The worker sandbox does not hold the profile (a foreign run, section 8.5): no
+            # admission anywhere until you resolve it.
+            self._hold_once(
+                run,
+                HoldKind.PROFILE_VIOLATION,
+                "the executor refused new work: the worker profile does not hold",
+            )
         self._not_started(
             run, ErrorCode.NOT_STARTED, f"The executor did not open the tools ({reason}).", reason
         )
@@ -3743,6 +3753,15 @@ class SessionAuthority(TransitionCoordinator):
                         self._commit_activation(run, detail)
                 elif kind == "session_change_unauthorized":
                     self._retire_session_change(run, detail)
+                elif kind == "config_changed":
+                    self._hold_once(
+                        run,
+                        HoldKind.CONFIG_CHANGED,
+                        f"Claude Code's configuration changed during task {run.task_id}; the "
+                        "launcher froze it",
+                    )
+                elif kind in NOTED_RECORDS:
+                    self._note(run, kind, dict(detail))
                 elif kind in ENDED_RECORDS:
                     ended = True
             if ended:
@@ -3766,15 +3785,29 @@ class SessionAuthority(TransitionCoordinator):
     def _retire_session_change(self, run: DispatchRun, detail: Mapping[str, Any]) -> None:
         """Section 5.7's start gate: the launcher froze an unauthorized session change. An
         id the CLI allocated for it is recorded and retired, so it is never selected,
-        created or adopted; an existing session the host knows keeps its id (its transcript's
-        additions are D31's, from Phase 5)."""
+        created or adopted. An existing session the host knows keeps its id and its last
+        trusted history (D31): what the attempt appended goes to the launcher's quarantine,
+        never resumed or selected (``quarantined`` on the task)."""
         found = detail.get("retired_id")
         if not is_uuid(found) or found == run.grant.session_id:
             return
         session_id = str(found)
         now = self._now()
         with self._lock, self._store.transaction():
-            if self._store.session(session_id) is not None or self._store.is_retired(session_id):
+            if self._store.is_retired(session_id):
+                return
+            if self._store.session(session_id) is not None:
+                self._store.record(
+                    "session_resume_rejected",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=run.task_id,
+                    detail={
+                        "dispatch_id": run.dispatch_id,
+                        "session_id": session_id,
+                        "source": detail.get("source"),
+                    },
+                )
                 return
             self._store.retire(session_id, "session", "session_change_unauthorized", now)
             self._store.record(
@@ -4029,6 +4062,7 @@ class SessionAuthority(TransitionCoordinator):
             termination = found.get("termination")
             state = found.get("state")
             if isinstance(termination, dict) and termination.get("state") == "verified":
+                self._detected(run, found)
                 ended = termination.get("leftovers_ended")
                 self._terminated(run, ended if isinstance(ended, int) else 0)
                 return
@@ -4051,6 +4085,25 @@ class SessionAuthority(TransitionCoordinator):
                     f"the executor could not confirm dispatch {run.dispatch_id}'s leftovers ended",
                 )
             self._sleep(DISPATCH_POLL_SECONDS)
+
+    def _detected(self, run: DispatchRun, document: Mapping[str, Any]) -> None:
+        """Section 8.5's detection, from the executor's document of the ended dispatch: each
+        Claude Code copy its tools started (``nested_run``: contained, never prevented; in
+        your timeline under the task, since the task record has no field for it), and a
+        foreign run seen while it ran, which opens ``profile_violation``. Agent-writable
+        evidence, never proof of prevention."""
+        nested = document.get("nested")
+        for entry in nested if isinstance(nested, list) else []:
+            if isinstance(entry, dict):
+                self._note(run, "nested_run", {**entry, "contained": True})
+        foreign = document.get("foreign_seen")
+        if isinstance(foreign, list) and foreign:
+            self._hold_once(
+                run,
+                HoldKind.PROFILE_VIOLATION,
+                f"a Claude Code process ran as the tool user outside every dispatch's tree "
+                f"while task {run.task_id} ran",
+            )
 
     def _terminated(self, run: DispatchRun, leftovers_ended: int) -> None:
         now = self._now()
