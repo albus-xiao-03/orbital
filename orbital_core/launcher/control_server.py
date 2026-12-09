@@ -48,6 +48,9 @@ from orbital_core.bridges.utils import (
 )
 
 MAX_RECORDS = 1000
+# The test profile's route for a session's stand-in (plan R1a 11.2, IT-13c (f) and (g)); the
+# launcher answers 404 for it unless it was started with ``serve --test-profile``.
+LAUNCHER_TEST_SESSION_PATH = "/l1/test/session"
 
 
 class LauncherRefusalError(Exception):
@@ -87,6 +90,8 @@ class LauncherApi(Protocol):
     ) -> dict[str, Any]: ...
 
     def context_document(self, session_id: str | None) -> dict[str, Any]: ...
+
+    def test_session(self, document: Mapping[str, Any]) -> dict[str, Any]: ...
 
 
 class LauncherServing(Protocol):
@@ -135,6 +140,9 @@ class ControlRequestHandler(JsonRequestHandler):
         if path == LAUNCHER_CONTEXT_PATH:
             self.require_method(request, "GET")
             return Reply(200, launcher.context_document(_optional_id(request, "session")))
+        if path == LAUNCHER_TEST_SESSION_PATH:
+            self.require_method(request, "POST")
+            return Reply(200, launcher.test_session(request.json()))
         by_id = {
             LAUNCHER_COMMANDS_PATH: launcher.command_status,
             LAUNCHER_DISPATCHES_PATH: launcher.dispatch_document,
