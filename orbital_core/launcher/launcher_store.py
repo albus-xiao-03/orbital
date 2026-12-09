@@ -13,8 +13,10 @@ by a newer release is refused before any write. It keeps:
   times and, where a bound existed, the host-clock bound [L, U] (D29);
 - ``objects``: the launcher's current documents by kind and id (a dispatch, a transition and
   its drain, an extension by decision id, a session and its history head, a process
-  incarnation, a quarantine), each with its state. A document is written before the launcher
-  acts on it (intent before effect, section 8.6).
+  incarnation, a quarantine, a tombstone), each with its state. A document is written before
+  the launcher acts on it (intent before effect, section 8.6). A tombstone is what the
+  reconciliation read leaves for an id it found never used: nothing may create that object
+  afterwards, and no tombstone is ever pruned.
 
 Nothing here holds a prompt, a brief, a response or a credential: only ids, digests, sizes,
 states and times.
@@ -24,8 +26,9 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +43,9 @@ from orbital_core.bridges.models.utils import (
     parse_time,
     utc_now,
 )
+
+# Section 8.6, disk pressure: how often a store's ``probe`` writes at most.
+PROBE_SECONDS = 5.0
 
 
 class LauncherStoreError(Exception):
@@ -215,6 +221,9 @@ class LauncherStore:
         self.path = path
         self._lock = threading.RLock()
         self._depth = 0
+        # Section 8.6, disk pressure: the last failed write (when, why) until one commits.
+        self._unwritable: tuple[datetime, str] | None = None
+        self._probed: float | None = None
 
     @classmethod
     def open(cls, path: Path, *, release: str) -> LauncherStore:
@@ -281,6 +290,7 @@ class LauncherStore:
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
             except sqlite3.Error as exc:
+                self._failed(exc)
                 raise LauncherStoreError(
                     f"the launcher's record cannot begin a write ({exc})"
                 ) from None
@@ -288,11 +298,54 @@ class LauncherStore:
             try:
                 yield
                 self._connection.execute("COMMIT")
+            except sqlite3.Error as exc:
+                # The commit (or a statement run directly) failed: the store's own
+                # error, never a bare sqlite3 one, and the rollback never hides it.
+                self._rollback()
+                if not isinstance(exc, sqlite3.IntegrityError):
+                    self._failed(exc)
+                raise LauncherStoreError(
+                    f"the launcher's record cannot be written ({exc})"
+                ) from None
             except BaseException:
-                self._connection.execute("ROLLBACK")
+                self._rollback()
                 raise
+            else:
+                self._unwritable = None
             finally:
                 self._depth = 0
+
+    def _rollback(self) -> None:
+        with suppress(sqlite3.Error):
+            self._connection.execute("ROLLBACK")
+
+    # --- disk pressure (section 8.6) ------------------------------------------------
+
+    def condition(self) -> dict[str, Any]:
+        """Whether the launcher's record can be written, as its last write found it: ``writable``,
+        and while it cannot be, ``since`` (its first failed write) and ``detail`` (the
+        last one)."""
+        found = self._unwritable
+        if found is None:
+            return {"writable": True, "since": None, "detail": None}
+        return {"writable": False, "since": format_time(found[0]), "detail": found[1]}
+
+    def probe(self) -> dict[str, Any]:
+        """At most every :data:`PROBE_SECONDS`, a write of the probe's time and nothing
+        else, so a store that can no longer be written is found while nothing else
+        writes, and one that can again is found so; then :meth:`condition`."""
+        now = time.monotonic()
+        with self._lock:
+            if self._probed is None or now - self._probed >= PROBE_SECONDS:
+                self._probed = now
+                with suppress(LauncherStoreError), self.transaction():
+                    self._set_meta("probed_at", format_time(utc_now()))
+        return self.condition()
+
+    def _failed(self, exc: sqlite3.Error) -> None:
+        """A write failed: the store cannot be written until a write commits."""
+        since = utc_now() if self._unwritable is None else self._unwritable[0]
+        self._unwritable = (since, str(exc))
 
     # --- commands --------------------------------------------------------------------------
 
@@ -500,6 +553,30 @@ class LauncherStore:
             )
             return cursor.rowcount == 1
 
+    def read_or_tombstone(
+        self,
+        kind: str,
+        object_id: str,
+        *,
+        tombstone_kind: str,
+        state: str,
+        document: Mapping[str, Any],
+        at: datetime,
+    ) -> tuple[ObjectRow, bool]:
+        """The reconciliation read (section 8.6): the object of *kind* if it exists;
+        otherwise, in the same transaction, its id's tombstone of *tombstone_kind* (in
+        *state*, with *document*, written once), after which nothing may create the object.
+        The row read or written, and whether this read wrote the tombstone."""
+        with self.transaction():
+            row = self.get(kind, object_id)
+            if row is not None:
+                return row, False
+            created = self.insert(tombstone_kind, object_id, state, document, at)
+            tombstone = self.get(tombstone_kind, object_id)
+            if tombstone is None:
+                raise LauncherStoreError(f"the tombstone of {object_id} was not recorded")
+            return tombstone, created
+
     def objects(
         self, kind: str, *, states: Sequence[str] = (), limit: int = 500
     ) -> list[ObjectRow]:
@@ -538,6 +615,8 @@ class LauncherStore:
             try:
                 return self._connection.execute(sql, parameters)
             except sqlite3.Error as exc:
+                if not isinstance(exc, sqlite3.IntegrityError):
+                    self._failed(exc)
                 raise LauncherStoreError(f"the launcher's record failed a write ({exc})") from None
 
     def _query(self, sql: str, parameters: tuple[Any, ...]) -> list[tuple[Any, ...]]:
