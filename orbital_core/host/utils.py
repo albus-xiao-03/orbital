@@ -1,10 +1,12 @@
-"""Static helpers of the host service: its clock, its link client and its path checks."""
+"""Static helpers of the host service: its refusals, its clock, its link client and its path
+checks."""
 
 from __future__ import annotations
 
 import base64
 import ctypes
 import ctypes.util
+import hashlib
 import http.client
 import json
 import os
@@ -14,8 +16,8 @@ import struct
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -23,6 +25,8 @@ from urllib.parse import urlsplit
 from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
 from orbital_core.bridges.auth.shared_key import SharedKey
 from orbital_core.bridges.auth.utils import NONCE_HEADER
+from orbital_core.bridges.models.dispatch_grant import DispatchGrant
+from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.time_bound import NS_PER_SECOND, from_unix_ns
 from orbital_core.bridges.utils import JSON_CONTENT_TYPE, SERVICE_NAME, decode_json_object
 
@@ -36,6 +40,73 @@ _TIME_ERROR = 5
 DEFAULT_ERROR_BOUND_NS = NS_PER_SECOND
 MAX_LINK_RESPONSE_BYTES = 8 * 1024 * 1024
 CREDENTIAL_BYTES = 32
+# A dispatch's exec and control tokens: 32 random bytes each, never stored by the host.
+TOKEN_BYTES = 32
+# How often a dispatcher or a transition's driver asks again, and how long it asks for a
+# command's lost answer before it reads the component's record (sections 8.2 and 8.4).
+DISPATCH_POLL_SECONDS = 0.5
+COMMAND_BUDGET_SECONDS = 30.0
+# A pending request expires 900 s after it was recorded, or after it returned to pending (D13).
+REQUEST_LIFETIME = timedelta(seconds=900)
+
+
+class AuthorityError(Exception):
+    """A refusal: *code*, whose HTTP status the handlers answer with, and *message*.
+
+    *reason* refines ``server_busy`` (``working``, ``draining``, ``transition_pending``, ...)
+    and ``selection_held`` (the hold's kind); ``/v2/`` documents carry it, ``/v1/`` documents
+    never do.
+    """
+
+    def __init__(
+        self,
+        code: ErrorCode,
+        message: str,
+        *,
+        task_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.task_id = task_id
+        self.reason = reason
+
+
+class StoppingError(Exception):
+    """The host stops dispatching: the dispatch stays as recorded."""
+
+
+class HeldError(Exception):
+    """A hold was opened: the dispatch waits for reconciliation (section 8.6)."""
+
+
+@dataclass(slots=True)
+class DispatchRun:
+    """One dispatch as its dispatcher carries it (an ordinary task's, or a transition's first
+    task). The prompt and both tokens live only here, from the commitment until the launcher
+    answered ``start``; the host never stores a token. *refusal* keeps the reason a component
+    gave for not opening or not starting it, which a transition's closure is stated from."""
+
+    task_id: str
+    dispatch_id: str
+    grant: DispatchGrant
+    prompt: bytes | None
+    exec_token: str | None
+    control_token: str | None
+    exec_digest: str
+    control_digest: str
+    tools_maybe_open: bool = False
+    dispatch_maybe_open: bool = False
+    process_possible: bool = False
+    start_unconfirmed: bool = False
+    launch_empty: bool = True
+    launcher_seq: int = 0
+    running: bool = False
+    admitted: bool = False
+    leftovers_noted: bool = False
+    refusal: str | None = None
+    holds: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +179,17 @@ class LinkError(Exception):
 
     Nothing is known about whether the other side acted on the request.
     """
+
+
+class LinkRefusedError(LinkError):
+    """A verified answer that refuses the request: *status* and the component's error *code*
+    (``None`` when it names none). Unlike an exchange that did not complete, the component
+    answered, so its refusal is a fact about the request."""
+
+    def __init__(self, message: str, status: int, code: str | None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +291,18 @@ def new_credential() -> str:
     return base64.urlsafe_b64encode(secrets.token_bytes(CREDENTIAL_BYTES)).decode().rstrip("=")
 
 
+def error_code(document: Mapping[str, Any]) -> str | None:
+    """The code of an error body ``{"error": {"code": ..., "message": ...}}``, if it names one."""
+    error = document.get("error")
+    code = error.get("code") if isinstance(error, Mapping) else None
+    return code if isinstance(code, str) else None
+
+
+def token_digest(token: str) -> str:
+    """SHA-256 of a token's ASCII text: what the launcher and the executor compare."""
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
 def new_epoch() -> str:
     """A fresh authorization epoch: 128 random bits as lowercase hex (§6.1)."""
     return secrets.token_hex(16)
@@ -304,6 +398,7 @@ class ComponentLink:
         self._facts: LinkFacts | None = None
         self._last_ok_ns: int | None = None
         self._measurement: dict[str, int] | None = None
+        self._leased: str | None = None
 
     @property
     def facts(self) -> LinkFacts | None:
@@ -315,6 +410,15 @@ class ComponentLink:
         """``True`` while the last verified exchange is less than 10 s old."""
         last = self._last_ok_ns
         return last is not None and time.time_ns() - last < self.STALE_AFTER_NS
+
+    @property
+    def leased_epoch(self) -> str | None:
+        """The authorization epoch whose lease the component accepted from this host:
+        ``None`` before the first lease, and again once a hello shows the component
+        restarted (its lease is gone). Until then the component may still hold an earlier
+        host's lease, under which a late command of that host's epoch would pass its epoch
+        check (section 6.6)."""
+        return self._leased
 
     def mark_down(self) -> None:
         self._last_ok_ns = None
@@ -359,6 +463,8 @@ class ComponentLink:
         if reply.status != 200 or not isinstance(instance, str) or not isinstance(epoch, str):
             self.mark_down()
             raise LinkError(f"the {self.name} answered hello without an instance and an epoch")
+        if self._facts is None or self._facts.epoch != epoch:
+            self._leased = None  # a new incarnation of the component holds no lease of ours
         self._facts = LinkFacts(instance, epoch, document, time.time_ns())
         return self._facts
 
@@ -377,4 +483,5 @@ class ComponentLink:
         if reply.status != 200:
             self.mark_down()
             raise LinkError(f"the {self.name} refused the lease ({reply.status})")
+        self._leased = authorization_epoch
         return reply.document
