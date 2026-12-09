@@ -187,13 +187,16 @@ from orbital_core.launcher.process_owner import (
 from orbital_core.launcher.quarantine import QuarantineError, RunAs, quarantine_tail
 from orbital_core.launcher.session_gate import (
     ALLOW,
+    CONFIG_CHANGE,
     CONTEXT,
+    DIRECTORY_EVENTS,
     HOOK_SCRIPT,
     INSTRUCTIONS_LOADED,
     POST_TOOL_USE,
     PRE_COMPACT,
     PRE_TOOL_USE,
     SESSION_START,
+    SUBAGENT_EVENTS,
     TIME,
     USER_PROMPT_SUBMIT,
     DispatchGate,
@@ -2931,11 +2934,54 @@ class LauncherService:
             return ALLOW if allowed else block(str(detail["reason"]))
         if call.event == INSTRUCTIONS_LOADED:
             return self._instructions_loaded(run, call)
-        # Every other event is recorded only. ConfigChange and a working directory outside
-        # the tree freeze from Phase 5 (session_gate's session and configuration changes).
+        if call.event == CONFIG_CHANGE:
+            return self._config_change(run, call)
+        if call.event in DIRECTORY_EVENTS:
+            return self._working_directory(run, call)
+        if call.event in SUBAGENT_EVENTS:
+            with run.lock:
+                detail = run.gate.subagent(call.event, call.payload)
+            self._note(run, "subagent", {**detail, "decided_ms": _elapsed_ms(call)})
+            return ALLOW
+        # Every other event is recorded only.
         recorded = {**event_detail(call.event, call.payload), "decided_ms": _elapsed_ms(call)}
         self._note(run, "hook_event", recorded)
         return ALLOW
+
+    def _config_change(self, run: DispatchRun, call: GateCall) -> GateAnswer:
+        """Section 5.7: a configuration change during the session freezes the process and
+        opens ``config_changed`` (the host holds the selection); the answer blocks the change
+        where the CLI lets a hook block it."""
+        with run.lock:
+            detail = run.gate.config_change(call.payload)
+        self._freeze_for(
+            run,
+            "config_changed",
+            ErrorCode.CONFIG_CHANGED,
+            "Claude Code's configuration changed during the task; the launcher froze it.",
+            {**detail, "decided_ms": _elapsed_ms(call)},
+        )
+        return block("a configuration change during the session is not authorized")
+
+    def _working_directory(self, run: DispatchRun, call: GateCall) -> GateAnswer:
+        """Section 5.7: a working directory outside the project tree freezes the process;
+        inside it, the event is recorded."""
+        with run.lock:
+            allowed, detail = run.gate.working_directory(
+                call.event, call.payload, self.config.project_root
+            )
+        detail = {**detail, "decided_ms": _elapsed_ms(call)}
+        if allowed:
+            self._note(run, "working_directory", detail)
+            return ALLOW
+        self._freeze_for(
+            run,
+            "cwd_outside_tree",
+            ErrorCode.CONTEXT_CHANGED,
+            "Claude Code's working directory left the project tree; the launcher froze it.",
+            detail,
+        )
+        return block(str(detail["reason"]))
 
     def _session_start(self, run: DispatchRun, call: GateCall) -> GateAnswer:
         with run.lock:
