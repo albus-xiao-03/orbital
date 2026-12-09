@@ -11,14 +11,15 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from orbital_core.bridges.models.time_bound import BoundedInstant
-from orbital_core.bridges.models.utils import format_time, new_id
+from orbital_core.bridges.models.utils import format_time, new_id, utc_now
 from orbital_core.bridges.server.executor_store_schema import (
     COMMAND_COLUMNS,
     DISPATCH_COLUMNS,
@@ -33,6 +34,9 @@ from orbital_core.bridges.server.executor_store_schema import (
     to_text,
 )
 
+# Section 8.6, disk pressure: how often a store's ``probe`` writes at most.
+PROBE_SECONDS = 5.0
+
 
 class TaskRegistry:
     """The executor's record; open it with :meth:`open`. Thread-safe."""
@@ -42,6 +46,9 @@ class TaskRegistry:
         self.path = path
         self._lock = threading.RLock()
         self._depth = 0
+        # Section 8.6, disk pressure: the last failed write (when, why) until one commits.
+        self._unwritable: tuple[datetime, str] | None = None
+        self._probed: float | None = None
 
     @classmethod
     def open(cls, path: Path, *, release: str) -> TaskRegistry:
@@ -108,6 +115,7 @@ class TaskRegistry:
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
             except sqlite3.Error as exc:
+                self._failed(exc)
                 raise ExecutorStoreError(
                     f"the executor's record cannot begin a write ({exc})"
                 ) from None
@@ -115,11 +123,54 @@ class TaskRegistry:
             try:
                 yield
                 self._connection.execute("COMMIT")
+            except sqlite3.Error as exc:
+                # The commit (or a statement run directly) failed: the store's own
+                # error, never a bare sqlite3 one, and the rollback never hides it.
+                self._rollback()
+                if not isinstance(exc, sqlite3.IntegrityError):
+                    self._failed(exc)
+                raise ExecutorStoreError(
+                    f"the executor's record cannot be written ({exc})"
+                ) from None
             except BaseException:
-                self._connection.execute("ROLLBACK")
+                self._rollback()
                 raise
+            else:
+                self._unwritable = None
             finally:
                 self._depth = 0
+
+    def _rollback(self) -> None:
+        with suppress(sqlite3.Error):
+            self._connection.execute("ROLLBACK")
+
+    # --- disk pressure (section 8.6) ------------------------------------------------
+
+    def condition(self) -> dict[str, Any]:
+        """Whether the executor's record can be written, as its last write found it: ``writable``,
+        and while it cannot be, ``since`` (its first failed write) and ``detail`` (the
+        last one)."""
+        found = self._unwritable
+        if found is None:
+            return {"writable": True, "since": None, "detail": None}
+        return {"writable": False, "since": format_time(found[0]), "detail": found[1]}
+
+    def probe(self) -> dict[str, Any]:
+        """At most every :data:`PROBE_SECONDS`, a write of the probe's time and nothing
+        else, so a store that can no longer be written is found while nothing else
+        writes, and one that can again is found so; then :meth:`condition`."""
+        now = time.monotonic()
+        with self._lock:
+            if self._probed is None or now - self._probed >= PROBE_SECONDS:
+                self._probed = now
+                with suppress(ExecutorStoreError), self.transaction():
+                    self._set_meta("probed_at", format_time(utc_now()))
+        return self.condition()
+
+    def _failed(self, exc: sqlite3.Error) -> None:
+        """A write failed: the store cannot be written until a write commits."""
+        since = utc_now() if self._unwritable is None else self._unwritable[0]
+        self._unwritable = (since, str(exc))
 
     # --- commands ----------------------------------------------------------------------------
 
@@ -377,6 +428,8 @@ class TaskRegistry:
             try:
                 return self._connection.execute(sql, parameters)
             except sqlite3.Error as exc:
+                if not isinstance(exc, sqlite3.IntegrityError):
+                    self._failed(exc)
                 raise ExecutorStoreError(f"the executor's record failed a write ({exc})") from None
 
     def _query(self, sql: str, parameters: tuple[Any, ...]) -> list[tuple[Any, ...]]:
