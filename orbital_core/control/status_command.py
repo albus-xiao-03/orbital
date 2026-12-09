@@ -114,4 +114,14 @@ def render_snapshot(snapshot: Mapping[str, Any]) -> list[str]:
     )
     relay = _get(snapshot, "enforcement", "relay")
     lines.append(f"  relay: {'reachable' if _get(relay, 'reachable') else 'unreachable'}")
+    for name, condition in (
+        ("host", _get(snapshot, "enforcement", "host", "store")),
+        ("launcher", _get(launcher, "store")),
+        ("executor", _get(executor, "store")),
+    ):
+        if _get(condition, "writable") is False:
+            lines.append(
+                f"  {name} store: cannot be written since {_get(condition, 'since')} "
+                f"({_get(condition, 'detail')}); nothing is taken in or dispatched"
+            )
     return lines
