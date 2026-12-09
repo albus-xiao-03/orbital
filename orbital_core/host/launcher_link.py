@@ -18,12 +18,22 @@ from orbital_core.bridges.utils import (
     LAUNCHER_COMMANDS_PATH,
     LAUNCHER_CONTEXT_PATH,
     LAUNCHER_DISPATCHES_PATH,
+    LAUNCHER_EXTENSIONS_PATH,
     LAUNCHER_PREFIX,
     LAUNCHER_STATE_PATH,
+    LAUNCHER_TRANSITIONS_PATH,
     join_path,
 )
 from orbital_core.host.authority_store import AuthorityStore
-from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkError, LinkFacts
+from orbital_core.host.utils import (
+    ComponentLink,
+    HostClock,
+    LinkClient,
+    LinkError,
+    LinkFacts,
+    LinkRefusedError,
+    error_code,
+)
 
 
 class LauncherLink(ComponentLink):
@@ -85,7 +95,11 @@ class LauncherLink(ComponentLink):
         )
         reply = self.exchange("GET", path)
         if reply.status != 200:
-            raise LinkError(f"the launcher refused the context ({reply.status})")
+            raise LinkRefusedError(
+                f"the launcher refused the context ({reply.status})",
+                reply.status,
+                error_code(reply.document),
+            )
         return reply.document
 
     def state(
@@ -152,6 +166,25 @@ class LauncherLink(ComponentLink):
         found = reply.document.get("dispatch")
         if reply.status != 200 or not isinstance(found, dict):
             raise LinkError(f"the launcher did not answer for dispatch {dispatch_id}")
+        return found
+
+    def transition(self, transition_id: str) -> dict[str, Any]:
+        """``GET /l1/transitions/<id>``: the launcher's record of a transition, its drain's
+        state (``applying``, applied with its exits, refused, revoked, or ``not_received``,
+        which releases nothing) and its activation's facts (section 8.4 step 6)."""
+        reply = self.exchange("GET", join_path(LAUNCHER_TRANSITIONS_PATH, transition_id))
+        found = reply.document.get("transition")
+        if reply.status != 200 or not isinstance(found, dict):
+            raise LinkError(f"the launcher did not answer for transition {transition_id}")
+        return found
+
+    def extension(self, decision_id: str) -> dict[str, Any]:
+        """``GET /l1/extensions/<decision id>``: an extension's one outcome at the launcher
+        (``not_received`` when it never got it)."""
+        reply = self.exchange("GET", join_path(LAUNCHER_EXTENSIONS_PATH, decision_id))
+        found = reply.document.get("extension")
+        if reply.status != 200 or not isinstance(found, dict):
+            raise LinkError(f"the launcher did not answer for extension {decision_id}")
         return found
 
     def command_status(self, command_id: str) -> CommandReceipt | None:
