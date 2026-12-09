@@ -18,6 +18,7 @@ from orbital_core.control import (
     decide_command,
     engagement_command,
     launcher_command,
+    recover_command,
     requests_command,
     select_command,
     sessions_command,
@@ -52,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     cancel_command.register(commands)
     transition_command.register(commands)
     launcher_command.register(commands)
+    recover_command.register(commands)
     return parser
 
 
