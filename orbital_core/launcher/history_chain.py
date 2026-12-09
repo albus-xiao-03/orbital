@@ -9,6 +9,9 @@ the ``uuid`` of the last entry they hold (``through``), and how many bytes and e
 - After every turn ORBITAL ran in the session, once its process has ended, the head is
   appended as ``preserved``. Each link carries the SHA-256 of the link before it, so the chain
   shows every head in order; the document keeps the latest :data:`MAX_LINKS`.
+- Your adoption of an attempt left uncertain (section 8.4 step 8, ``--as adopt``) appends the
+  transcript as it is, what the attempt may have added included, as ``pinned_at_enrollment``:
+  nothing verified the addition. The link names the attempt and your decision.
 - ``GET /l1/context?session=`` reports the latest head, which a decision for a return signs
   (``context.history``). Before ``--resume`` the signed head must be the latest one and the
   transcript must still have exactly it (``history_mismatch`` otherwise).
@@ -104,6 +107,35 @@ def preserved_document(
         **{key: value for key, value in document.items() if key in {"pinned_at"}},
         "history": history.to_dict(),
         "preserved_at": format_time(at),
+        "dispatch_id": dispatch_id,
+        "bytes": head.size,
+        "entries": head.entries,
+        "link": link,
+        "chain": links[-MAX_LINKS:],
+    }
+
+
+def adopted_document(
+    previous: ObjectRow | None,
+    head: TranscriptHead,
+    dispatch_id: str,
+    decision_id: str,
+    at: datetime,
+) -> dict[str, Any]:
+    """The ``session`` document once you adopted the transcript an uncertain attempt
+    (*dispatch_id*) left: *head* appended to the chain as ``pinned_at_enrollment``, the link
+    naming your decision (section 8.4 step 8)."""
+    history = HistoryHead(HistoryKind.PINNED_AT_ENROLLMENT, head.sha256, head.through)
+    document: Mapping[str, Any] = {} if previous is None else previous.document
+    before = document.get("link")
+    link = _link(before if isinstance(before, str) else None, history, head, dispatch_id)
+    chain = document.get("chain")
+    links = [item for item in chain if isinstance(item, dict)] if isinstance(chain, list) else []
+    links.append({**_entry(history, head, dispatch_id, at, link), "decision_id": decision_id})
+    return {
+        "history": history.to_dict(),
+        "pinned_at": format_time(at),
+        "adopted_by": decision_id,
         "dispatch_id": dispatch_id,
         "bytes": head.size,
         "entries": head.entries,
