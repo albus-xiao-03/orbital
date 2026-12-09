@@ -36,12 +36,12 @@ from orbital_core.bridges.utils import (
 )
 from orbital_core.host.session_authority import (
     MAX_EXECUTION_TIMEOUT_SECONDS,
-    AuthorityError,
     RequestSubmission,
     RequestWithdrawal,
     SessionAuthority,
     TaskSubmission,
 )
+from orbital_core.host.utils import AuthorityError
 
 if TYPE_CHECKING:
     from orbital_core.host.agent_server import AgentServer
