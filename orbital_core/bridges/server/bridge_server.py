@@ -476,6 +476,7 @@ class BridgeServer:
             "claude_processes": supervisor.claude_processes(),
             "last_command_sequence": registry.last_sequence(),
             "last_record_sequence": registry.last_record_sequence(),
+            "store": registry.condition(),
         }
 
     def lease(self, document: Mapping[str, Any]) -> dict[str, Any]:
@@ -495,15 +496,13 @@ class BridgeServer:
                 "A lease needs authorization_epoch and host_instance_id.",
             )
         stamp = _stamp(document.get("clock"))
+        registry = self._require_registry()
         with self._guard:
             self._observe(stamp)
             previous = self._lease
-            self._lease = {
-                "authorization_epoch": authorization_epoch,
-                "host_instance_id": host_instance,
-                "at": format_time(utc_now()),
-            }
             if previous is None or previous["authorization_epoch"] != authorization_epoch:
+                # Recorded before it is held: a lease whose epoch the record cannot show is
+                # refused (storage_unavailable), the earlier one kept.
                 self._append(
                     "host_epoch",
                     detail={
@@ -512,11 +511,18 @@ class BridgeServer:
                         "previous": None if previous is None else previous["authorization_epoch"],
                     },
                 )
+            self._lease = {
+                "authorization_epoch": authorization_epoch,
+                "host_instance_id": host_instance,
+                "at": format_time(utc_now()),
+            }
         return {
             "boot_ns": self._boot(),
             "epoch": self.epoch,
             "accepted": True,
             "time_bound": self._time_summary(),
+            # Section 8.6, disk pressure: whether the record can be written, probed.
+            "store": registry.probe(),
         }
 
     # --- /x1/commands ----------------------------------------------------------------------------
