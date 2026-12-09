@@ -571,6 +571,8 @@ class BridgeServer:
             state, reason, detail = supervisor.terminate_tools(command.payload)
         elif kind is ExecutorCommandKind.CLOSE_TOOLS:
             state, reason, detail = supervisor.close_tools(command.payload)
+        elif kind in (ExecutorCommandKind.DEADLINE_PREPARE, ExecutorCommandKind.DEADLINE_COMMIT):
+            state, reason, detail = supervisor.extension_command(kind.value, command.payload)
         else:
             # deliver_reply is R2's (section 7.4).
             return _receipt(command, ReceiptState.REFUSED, "not_implemented", {"kind": kind.value})
