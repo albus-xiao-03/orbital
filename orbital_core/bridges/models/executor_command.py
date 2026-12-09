@@ -21,12 +21,18 @@ from orbital_core.bridges.models.utils import (
 
 
 class ExecutorCommandKind(StrEnum):
-    """The executor's commands, idempotent by command id; R2 adds ``deliver_reply``."""
+    """The executor's commands, idempotent by command id; R2 adds ``deliver_reply``.
+
+    ``deadline_prepare`` and ``deadline_commit`` are the host's copies of an extension's two
+    messages (section 6.6, D30: "the host sends the same over the executor link"), idempotent
+    by the extension's decision id whichever path brings them first."""
 
     OPEN_TOOLS = "open_tools"
     FREEZE_TOOLS = "freeze_tools"
     TERMINATE_TOOLS = "terminate_tools"
     CLOSE_TOOLS = "close_tools"
+    DEADLINE_PREPARE = "deadline_prepare"
+    DEADLINE_COMMIT = "deadline_commit"
     DELIVER_REPLY = "deliver_reply"
 
 
