@@ -30,6 +30,7 @@ import json
 import os
 import shlex
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlsplit
@@ -39,7 +40,12 @@ from orbital_core.bridges.utils import EXEC_PREFIX, join_path
 PROTOCOL_VERSION = 1
 RUN_PATH = join_path(EXEC_PREFIX, "run")
 CONTROL_PATH = join_path(EXEC_PREFIX, "control")
-CONTROL_OPERATIONS = frozenset({"suspend_token", "freeze_tools", "terminate_tools", "root_ended"})
+EXTENSION_OPERATIONS = frozenset({"deadline_prepare", "deadline_commit"})
+CONTROL_OPERATIONS = (
+    frozenset({"suspend_token", "freeze_tools", "terminate_tools", "root_ended"})
+    | EXTENSION_OPERATIONS
+)
+EXTENSION_FIELDS = frozenset({"decision_id", "old_deadline", "new_deadline"})
 CONTROL_TIMEOUT_SECONDS = 2.0
 URL_VARIABLE = "ORBITAL_EXEC_URL"
 TOKEN_VARIABLE = "ORBITAL_EXEC_TOKEN"  # noqa: S105 - the variable's name, not a token
@@ -254,17 +260,23 @@ def control(
     dispatch_id: str,
     *,
     timeout: float = CONTROL_TIMEOUT_SECONDS,
+    fields: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """The launcher's control path (section 7.4): one operation on the exec service, with
-    the dispatch's exec control token, never through the host. Returns the service's
-    answer; raises :class:`ControlError` when it is refused or cannot be delivered."""
+    the dispatch's exec control token, never through the host. An extension's
+    ``deadline_prepare`` and ``deadline_commit`` carry *fields* (decision id, old and new
+    deadline; D30). Returns the service's answer; raises :class:`ControlError` when it is
+    refused or cannot be delivered."""
     if operation not in CONTROL_OPERATIONS:
         raise ControlError(f"unknown control operation {operation!r}")
+    extra = dict(fields or {})
+    if (operation in EXTENSION_OPERATIONS) != bool(extra) or set(extra) - EXTENSION_FIELDS:
+        raise ControlError(f"{operation} carries {'the' if extra else 'no'} extension's fields")
     parts = urlsplit(url)
     if parts.scheme != "http" or not parts.hostname:
         raise ControlError("the exec URL must be an http:// URL")
     body = json.dumps(
-        {"v": PROTOCOL_VERSION, "op": operation, "dispatch_id": dispatch_id},
+        {"v": PROTOCOL_VERSION, "op": operation, "dispatch_id": dispatch_id, **extra},
         separators=(",", ":"),
     ).encode("utf-8")
     connection = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
