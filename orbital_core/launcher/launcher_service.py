@@ -1,5 +1,5 @@
 """The launcher service, ``orbital-launcher serve`` in the launch sandbox (plan R1a 5.7, 6.4, 6.6,
-7.4, 8.2, 8.6; D5, D8, D18, D23, D26, D28, D29, D32).
+7.4, 8.2, 8.6; D5, D8, D18, D23, D26, D28, D29, D30, D32).
 
 At start: placement (no protected path under the project root), its state directory (``0711``,
 its own: the run user may reach the gate socket and its launch directory by name, nothing
@@ -43,10 +43,22 @@ service is told over the control path, and the delivery is stated from evidence 
 
 When the time bound reaches the deadline minus m the launcher closes new work, freezes the
 process (``frozen 1``), tells the exec service to freeze and end the tools, and kills the
-process, recording each point with its bounds [L, U] (``freeze_late`` when the freeze is
-certainly after the cutoff). ``freeze``, ``terminate``, ``set_deadline``,
-``abort_transition``, ``drain_session`` and ``revoke_drain`` are refused ``not_implemented``
-and act on nothing.
+process, recording each point with its bounds [L, U] (``freeze_late`` when the freeze's
+confirmation cannot be shown before the deadline: its U past it). ``set_deadline`` (D30) moves
+a running dispatch's deadline only through the extension's durable ``preparing`` record, the
+exec service's prepare answer over the control path in hand before the launcher's fence (the
+old deadline minus m by its bound) and the commit record; the exec service is then told of the
+commit. Otherwise the extension is ``not_propagated`` and the old deadline holds; one still
+preparing at a restart is ``not_propagated`` (``launcher_restarted``); the record is
+``GET /l1/extensions/<decision id>`` (:mod:`deadline_keeper`). ``freeze`` and ``terminate``
+are refused ``not_implemented`` and act on nothing.
+
+``drain_session`` and ``revoke_drain`` carry out and revoke the host's authority to end a
+source session (D33), each kept by its drain id. ``abort_transition`` (D27) freezes B, reads its
+output to its end so far and refuses the abort when B's admission came first (``not_applied:
+admitted``, B thawed after the cutoff and control rechecks); otherwise B is aborted, ended and
+its delivery stated from evidence. Each is kept in its transition's record
+(``GET /l1/transitions/<id>``).
 
 ``GET /l1/context`` describes what a session would load and its history head. A transcript
 ORBITAL did not produce is pinned the first time it is described: that query is its
@@ -55,7 +67,9 @@ enrollment, and every later description returns the pinned head (section 6.4).
 
 from __future__ import annotations
 
+import array
 import contextlib
+import fcntl
 import hashlib
 import logging
 import os
@@ -63,11 +77,14 @@ import queue
 import re
 import secrets
 import stat
+import subprocess
 import sys
+import termios
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -75,7 +92,12 @@ from typing import Any
 from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
 from orbital_core.bridges.auth.nonce_cache import NonceCache
 from orbital_core.bridges.models.admission_record import AdmissionRecord, AdmissionSource
-from orbital_core.bridges.models.decision_context import MANAGED_HOOKS, HistoryHead, HistoryKind
+from orbital_core.bridges.models.decision_context import (
+    MANAGED_HOOKS,
+    DecisionContext,
+    HistoryHead,
+    HistoryKind,
+)
 from orbital_core.bridges.models.decision_verdict import DecisionVerdict
 from orbital_core.bridges.models.delivery_outcome import DeliveryOutcome
 from orbital_core.bridges.models.dispatch_grant import DispatchGrant, LaunchMode
@@ -101,6 +123,7 @@ from orbital_core.bridges.models.utils import (
     format_time,
     is_epoch,
     is_uuid,
+    new_id,
     utc_now,
 )
 from orbital_core.bridges.utils import (
@@ -110,8 +133,10 @@ from orbital_core.bridges.utils import (
     decode_base64,
     make_non_dumpable,
 )
+from orbital_core.launcher import context_inspector, deadline_keeper
 from orbital_core.launcher.admission_tracker import (
     ADMISSION,
+    INIT,
     MAX_LINE_BYTES,
     RESPONSE_BEFORE_RELEASE,
     SESSION_MISMATCH,
@@ -120,8 +145,19 @@ from orbital_core.launcher.admission_tracker import (
     classify_result,
     result_summary,
 )
+from orbital_core.launcher.context_inspector import Derivation
 from orbital_core.launcher.control_server import ControlServer, LauncherRefusalError
+from orbital_core.launcher.deadline_keeper import Extension
 from orbital_core.launcher.exec_client import ControlError, control
+from orbital_core.launcher.history_chain import (
+    KIND_SESSION,
+    STATE_PINNED,
+    STATE_PRESERVED,
+    TrustedHead,
+    history_problem,
+    pinned_document,
+    preserved_document,
+)
 from orbital_core.launcher.landlock_rules import LandlockRules, existing, interpreter_paths
 from orbital_core.launcher.launch_check import (
     Baseline,
@@ -148,19 +184,24 @@ from orbital_core.launcher.process_owner import (
     process_cmdline,
     process_uid,
 )
+from orbital_core.launcher.quarantine import QuarantineError, RunAs, quarantine_tail
 from orbital_core.launcher.session_gate import (
     ALLOW,
+    CONTEXT,
     HOOK_SCRIPT,
+    INSTRUCTIONS_LOADED,
     POST_TOOL_USE,
     PRE_COMPACT,
     PRE_TOOL_USE,
     SESSION_START,
+    TIME,
     USER_PROMPT_SUBMIT,
     DispatchGate,
     GateAnswer,
     GateCall,
     GateServer,
     ReleaseFacts,
+    ReleaseVerdict,
     block,
     event_detail,
 )
@@ -188,8 +229,9 @@ LOG = logging.getLogger(__name__)
 
 KIND_DISPATCH = "dispatch"
 KIND_TRANSITION = "transition"
+KIND_DRAIN = "drain"
 KIND_EXTENSION = "extension"
-KIND_SESSION = "session"
+KIND_QUARANTINE = "quarantine"
 NOT_RECEIVED = "not_received"
 MAX_DISPATCH_RECORDS = 500
 HASH_CHUNK = 1024 * 1024
@@ -263,6 +305,38 @@ SYSTEM_READ = (
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 START_WAIT_SECONDS = 40.0
+# How long the prompt gate of an activation waits for init before it compares (print mode
+# emits init before the gate; within the hook's answer time).
+INIT_WAIT_SECONDS = 1.5
+# The deliveries after which an activation that was not admitted is a closed attempt (D31):
+# its additions to an existing target are quarantined. An unknown delivery is uncertain.
+CLOSED_DELIVERIES = frozenset(
+    {DeliveryOutcome.NOT_RELEASED.value, DeliveryOutcome.PROVIDER_ERROR.value}
+)
+DRAIN_KEYS = frozenset(
+    {
+        "drain_id",
+        "transition_id",
+        "session_id",
+        "incarnation",
+        "writer_generation",
+        "authorization_epoch",
+    }
+)
+REVOKE_KEYS = frozenset({"drain_id", "transition_id"})
+ABORT_KEYS = frozenset({"transition_id", "dispatch_id", "incarnation"})
+ABORT_ABORTED = "aborted"
+ABORT_NOT_APPLIED = "not_applied"
+ABORT_REASON = "transition_aborted"
+# After an abort's freeze, how long the launcher waits for its reader to reach the end of what
+# the process wrote before it.
+ABORT_DRAIN_SECONDS = 2.0
+ABORT_DRAIN_POLL_SECONDS = 0.02
+# A drain record's states (GET /l1/transitions/<id>, document.drains).
+DRAIN_APPLYING = "applying"
+DRAIN_APPLIED = "applied"
+DRAIN_NOT_APPLIED = "not_applied"
+DRAIN_REVOKED = "revoked"
 WATCH_SECONDS = 0.1
 # The watch acts this far ahead of U, two of its rounds: it closes and requests the freeze at
 # the latest when U reaches the cutoff minus m, however its rounds fall (section 6.6).
@@ -275,8 +349,26 @@ SESSION_START_SECONDS = 60.0
 STDERR_TAIL_BYTES = 4096
 DISCONTINUITY_NS = 25_000_000
 NO_SESSION_PATTERN = re.compile(r"No conversation found", re.IGNORECASE)
+# The test profile's session stand-ins (IT-13c (f), (g)) and its hold of a command's application.
+STANDIN_ARG = "--orbital-standin"
+TEST_SESSION_KEYS = frozenset({"session_id", "op"})
+TEST_SESSION_OPS = frozenset({"start", "restart", "takeover", "input", "stop"})
+STANDIN_INPUT = b"an ordinary input from the fixture\n"
+HOLD_POLL_SECONDS = 0.1
 
 _Effect = Callable[[], None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Prepared:
+    """What an activation's start derived before its launch."""
+
+    context: DecisionContext
+    derivation: Derivation
+    system_prompt: str | None
+    trusted: TrustedHead | None
+
+
 ClockSample = Callable[[], tuple[int, int, int]]
 
 
@@ -420,8 +512,14 @@ class DispatchRun:
         self.session_started = False
         self.prompt_state = PROMPT_HELD
         self.frozen: str | None = None
+        # The bounds when the kernel confirmed the first freeze (``freeze_late``, D4-15).
+        self.freeze_instant: BoundedInstant | None = None
         self.failure: tuple[ErrorCode, str] | None = None
         self.deadline_action = False
+        # The deadline enforced (section 6.6): the grant's until an extension's commit record
+        # moves it, before the fence (D30); the extension preparing now, one at a time.
+        self.deadline_ns = to_unix_ns(grant.deadline_at)
+        self.extending: str | None = None
         self.step_cause: str | None = None
         self.lost_since: float | None = None
         self.stderr_tail: deque[bytes] = deque()
@@ -431,6 +529,27 @@ class DispatchRun:
         self.checked: dict[int, tuple[str, ...]] = {}
         self.early_response = False
         self.finishing = False
+        # An activation's signed context, its derivation at the start, the signed pieces it
+        # receives as text, and an existing target's trusted head at the start.
+        self.context: DecisionContext | None = None
+        self.derivation: Derivation | None = None
+        self.system_prompt: str | None = None
+        self.trusted: TrustedHead | None = None
+        # A difference found after the release (context_changed_after_release), and whether
+        # the launcher recorded the admission or applied an abort.
+        self.context_refused: str | None = None
+        self.admission_recorded = False
+        self.aborted = False
+        # An abort's freeze while it decides (the kernel's only: gates and token untouched).
+        self.held: str | None = None
+        # The start-up allowance passed with no response (section 8.4 step 5), and an existing
+        # session a rejected native /resume named, its additions quarantined at the end (D31).
+        self.allowance_passed = False
+        self.resumed_other: str | None = None
+        # The output reader's progress, read after a freeze: complete lines handled, and
+        # whether it waits for more (plain values, written by the reader alone).
+        self.stdout_lines = 0
+        self.stdout_waiting = False
 
     @property
     def dispatch_id(self) -> str:
@@ -448,6 +567,41 @@ class DispatchRun:
     def stderr_text(self) -> str:
         text = b"".join(self.stderr_tail).decode("utf-8", errors="replace").strip()
         return text if len(text) <= 1000 else "... " + text[-1000:]
+
+
+class StandIn:
+    """The test profile's live process for a session (plan R1a 11.2, IT-13c (f) and (g)): R3's
+    terminal stands here as the fake CLI's persistent mode, launched on the main loop in a
+    cgroup of its own, as the run user. Its incarnation and writer generation are what a drain
+    of the session must name: ``takeover`` advances the generation of the same process,
+    ``restart`` starts a new incarnation."""
+
+    def __init__(self, session_id: str, writer_generation: int) -> None:
+        self.standin_id = new_id()
+        self.session_id = session_id
+        self.writer_generation = writer_generation
+        self.launched: Launched | None = None
+        self.directory: LaunchDirectory | None = None
+        self.error: str | None = None
+        self.ready = threading.Event()
+        self.lock = threading.Lock()
+        self.ended = False
+        self.exit_confirmed: bool | None = None
+
+    @property
+    def live(self) -> bool:
+        return self.launched is not None and not self.ended
+
+    def facts(self) -> dict[str, Any]:
+        """The session's process as ``/l1/context?session=`` reports it."""
+        incarnation = None if self.launched is None else self.launched.incarnation.to_dict()
+        return {
+            "turn_running": False,
+            "standin": True,
+            "standin_id": self.standin_id,
+            "incarnation": incarnation,
+            "writer_generation": self.writer_generation,
+        }
 
 
 class LauncherService:
@@ -485,10 +639,11 @@ class LauncherService:
         self._threads: list[threading.Thread] = []
         self._stopping = threading.Event()
         self._guard = threading.RLock()
-        self._rows = threading.Lock()
         self._runs_lock = threading.Lock()
         self._runs: dict[str, DispatchRun] = {}
-        self._launches: queue.Queue[DispatchRun] = queue.Queue()
+        self._launches: queue.Queue[DispatchRun | StandIn] = queue.Queue()
+        self._standins: dict[str, StandIn] = {}
+        self._generations: dict[str, int] = {}
         self._loop_running = threading.Event()
         self._loop_stopped = threading.Event()
         self._tasks_lock = threading.Lock()
@@ -578,6 +733,7 @@ class LauncherService:
         self._cgroup_problem = self._owner.cgroup_problem()
         swept = self._owner.sweep(KILL_TIMEOUT_SECONDS) if self._cgroup_problem is None else []
         lost = self._reconcile_previous(swept)
+        self._reconcile_extensions()
         self._append(
             "launcher_started",
             detail={
@@ -648,10 +804,13 @@ class LauncherService:
         try:
             while not self._stopping.is_set():
                 try:
-                    run = self._launches.get(timeout=0.2)
+                    item = self._launches.get(timeout=0.2)
                 except queue.Empty:
                     continue
-                self._launch_run(run)
+                if isinstance(item, StandIn):
+                    self._launch_standin(item)
+                else:
+                    self._launch_run(item)
         finally:
             self._loop_running.clear()
             self._drain_launches()
@@ -661,10 +820,14 @@ class LauncherService:
         """Refuse every launch still queued: the launcher is stopping."""
         while True:
             try:
-                run = self._launches.get_nowait()
+                item = self._launches.get_nowait()
             except queue.Empty:
                 return
-            self._launch_failed(run, LaunchError("helper", "the launcher is stopping"))
+            if isinstance(item, StandIn):
+                item.error = "the launcher is stopping"
+                item.ready.set()
+            else:
+                self._launch_failed(item, LaunchError("helper", "the launcher is stopping"))
 
     def stop(self) -> None:
         """Stop serving and release everything (idempotent). No process outlives it: every
@@ -687,6 +850,10 @@ class LauncherService:
                 self._kill(run, "launcher_stopping")
         for run in self._live_runs():
             run.ended.wait(KILL_TIMEOUT_SECONDS + READER_JOIN_SECONDS)
+        with self._runs_lock:
+            standins = list(self._standins.values())
+        for standin in standins:
+            self._end_standin(standin, "launcher_stopping")
         self._join_tasks(KILL_TIMEOUT_SECONDS)
         if self._gate_server is not None:
             self._gate_server.close()
@@ -982,6 +1149,14 @@ class LauncherService:
             return self._open_dispatch(command)
         if command.kind is LauncherCommandKind.CLOSE_DISPATCH:
             return self._close_dispatch(command)
+        if command.kind is LauncherCommandKind.DRAIN_SESSION:
+            return self._drain_session(command)
+        if command.kind is LauncherCommandKind.REVOKE_DRAIN:
+            return self._revoke_drain(command)
+        if command.kind is LauncherCommandKind.ABORT_TRANSITION:
+            return self._abort_transition(command)
+        if command.kind is LauncherCommandKind.SET_DEADLINE:
+            return self._set_deadline(command)
         return _receipt(command, ReceiptState.REFUSED, "not_implemented"), None
 
     def _open_dispatch(self, command: LauncherCommand) -> tuple[CommandReceipt, _Effect | None]:
@@ -1065,6 +1240,8 @@ class LauncherService:
 
         def effect() -> None:
             store.put(KIND_DISPATCH, grant.dispatch_id, STATE_OPEN, document, now)
+            if grant.transition_id is not None:
+                self._transition_update(grant.transition_id, now, dispatch_id=grant.dispatch_id)
             self._append(
                 "dispatch_opened",
                 dispatch_id=grant.dispatch_id,
@@ -1134,7 +1311,7 @@ class LauncherService:
         now = utc_now()
 
         def effect() -> None:
-            with self._rows:
+            with store.transaction():
                 current = store.get(KIND_DISPATCH, existing.object_id)
                 document = dict(existing.document if current is None else current.document)
                 document["closed_at"] = format_time(now)
@@ -1147,8 +1324,728 @@ class LauncherService:
                 transition_id=existing.document.get("grant", {}).get("transition_id"),
                 detail={"command_id": command.command_id},
             )
+            self._retire_unresolved(existing)
 
         return _receipt(command, ReceiptState.APPLIED, None, detail), effect
+
+    # --- A's drain (section 8.4 step 2a, D33) -----------------------------------------------
+
+    def _drain_session(self, command: LauncherCommand) -> tuple[CommandReceipt, _Effect | None]:
+        """End the source session's process for a transition the host authorized. In print
+        mode no process of the session runs between its tasks (D4-4): the drain applies at once
+        with the launch side's exit ``none_live``, unless a dispatch of the session is running
+        (``stale_fence``: the host's authority came before that turn ended) or the drain
+        belongs to an earlier authorization epoch (``epoch_superseded``). The drain's record is
+        kept by its id, so a copy under another command id is answered from it."""
+        store = self._require_store()
+        payload = command.payload
+        drain_id = payload.get("drain_id")
+        transition_id = payload.get("transition_id")
+        session_id = payload.get("session_id")
+        epoch = payload.get("authorization_epoch")
+        incarnation = payload.get("incarnation")
+        generation = payload.get("writer_generation")
+        if (
+            set(payload) != DRAIN_KEYS
+            or not is_uuid(drain_id)
+            or not is_uuid(transition_id)
+            or not is_uuid(session_id)
+            or not is_epoch(epoch)
+            or (incarnation is not None and not isinstance(incarnation, Mapping))
+            or (
+                generation is not None
+                and (isinstance(generation, bool) or not isinstance(generation, int))
+            )
+        ):
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "invalid_payload",
+                {
+                    "message": "drain_session carries the drain, transition and session ids, the "
+                    "incarnation, the writer generation and the authorization epoch"
+                },
+            ), None
+        existing = store.get(KIND_DRAIN, str(drain_id))
+        if existing is not None:
+            if existing.document.get("transition_id") != transition_id:
+                return _receipt(
+                    command, ReceiptState.REFUSED, "drain_conflict", {"drain_id": drain_id}
+                ), None
+            return _drain_receipt(command, existing.document), None
+        now = utc_now()
+        record: dict[str, Any] = {
+            "drain_id": drain_id,
+            "transition_id": transition_id,
+            "session_id": session_id,
+            "state": DRAIN_APPLIED,
+            "reason": None,
+            "launch_exit": "none_live",
+            "incarnation": incarnation,
+            "writer_generation": generation,
+            "authorization_epoch": epoch,
+            "command_id": command.command_id,
+            "begun_at": format_time(now),
+            "ended_at": format_time(now),
+        }
+        lease = self._lease
+        running = [
+            run.dispatch_id for run in self._live_runs() if run.grant.session_id == session_id
+        ]
+        standin = self._standin_of(str(session_id))
+        if lease is None or lease["authorization_epoch"] != epoch:
+            record.update(state=DRAIN_NOT_APPLIED, reason="epoch_superseded", launch_exit=None)
+        elif running:
+            record.update(
+                state=DRAIN_NOT_APPLIED, reason="stale_fence", launch_exit=None, running=running[0]
+            )
+        elif standin is not None:
+            facts = standin.facts()
+            if (incarnation, generation) != (facts["incarnation"], facts["writer_generation"]):
+                # Another incarnation or writer holds the session now (a restart, a takeover):
+                # the host's authority came before it.
+                record.update(
+                    state=DRAIN_NOT_APPLIED,
+                    reason="stale_fence",
+                    launch_exit=None,
+                    standin=standin.standin_id,
+                )
+            else:
+                record.update(
+                    state=DRAIN_APPLYING,
+                    launch_exit=None,
+                    ended_at=None,
+                    standin=standin.standin_id,
+                )
+        elif incarnation is not None:
+            # The process the host's authority named no longer runs here.
+            record.update(state=DRAIN_NOT_APPLIED, reason="stale_fence", launch_exit=None)
+
+        def effect() -> None:
+            self._put_drain(record, now, begun=True)
+            if standin is not None and record["state"] == DRAIN_APPLYING:
+                self._spawn(self._apply_drain, dict(record), standin, command.command_id)
+
+        return _drain_receipt(command, record), effect
+
+    def _revoke_drain(self, command: LauncherCommand) -> tuple[CommandReceipt, _Effect | None]:
+        """Revoke a drain by its id (section 6.6, case 1). A drain never received is recorded
+        ``revoked`` for good, so every later copy of it is refused by its id; a drain already
+        recorded keeps its record, which answers."""
+        store = self._require_store()
+        payload = command.payload
+        drain_id = payload.get("drain_id")
+        transition_id = payload.get("transition_id")
+        if set(payload) != REVOKE_KEYS or not is_uuid(drain_id) or not is_uuid(transition_id):
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "invalid_payload",
+                {"message": "revoke_drain carries exactly the drain's and the transition's ids"},
+            ), None
+        existing = store.get(KIND_DRAIN, str(drain_id))
+        if existing is not None:
+            if existing.document.get("transition_id") != transition_id:
+                return _receipt(
+                    command, ReceiptState.REFUSED, "drain_conflict", {"drain_id": drain_id}
+                ), None
+            return _drain_receipt(command, existing.document, revoking=True), None
+        now = utc_now()
+        record: dict[str, Any] = {
+            "drain_id": drain_id,
+            "transition_id": transition_id,
+            "session_id": None,
+            "state": DRAIN_REVOKED,
+            "reason": "drain_revoked",
+            "launch_exit": None,
+            "incarnation": None,
+            "writer_generation": None,
+            "authorization_epoch": None,
+            "command_id": command.command_id,
+            "begun_at": None,
+            "ended_at": format_time(now),
+        }
+
+        def effect() -> None:
+            self._put_drain(record, now, begun=False)
+
+        return _drain_receipt(command, record, revoking=True), effect
+
+    def _apply_drain(self, record: dict[str, Any], standin: StandIn, command_id: str) -> None:
+        """A drain of a live stand-in, after its ``drain_begun`` record: held while the test
+        profile's hold names it, then the process ended by its cgroup and the drain recorded
+        ``applied``, the launch side's exit confirmed only on the kernel's ``populated 0``."""
+        drain_id = str(record["drain_id"])
+        while self._held(LauncherCommandKind.DRAIN_SESSION.value, drain_id):
+            if self._stopping.wait(HOLD_POLL_SECONDS):
+                return  # the drain stays applying; the next start settles it by the sweep
+        confirmed = self._end_standin(standin, "drain")
+        now = utc_now()
+        done = {
+            **record,
+            "state": DRAIN_APPLIED,
+            "launch_exit": "exit_confirmed" if confirmed else "exit_unknown",
+            "ended_at": format_time(now),
+        }
+        store = self._require_store()
+        with store.transaction():
+            self._put_drain(done, now, begun=False)
+            store.update_receipt(command_id, _drain_applied_receipt(command_id, done), now)
+
+    # --- extensions (section 6.6, D30; deadline_keeper) ---------------------------------------
+
+    def _set_deadline(self, command: LauncherCommand) -> tuple[CommandReceipt, _Effect | None]:
+        """``set_deadline``: a live dispatch's deadline extended only through the extension's
+        durable ``preparing`` record, the exec service's prepare answer before the launcher's
+        fence, and the commit record (:mod:`deadline_keeper`). A copy under another command id
+        is answered from the extension's record, by its decision id."""
+        store = self._require_store()
+        try:
+            extension = Extension.from_payload(command.payload)
+        except ValueError as exc:
+            return _receipt(
+                command, ReceiptState.REFUSED, "invalid_payload", {"message": str(exc)}
+            ), None
+        existing = store.get(KIND_EXTENSION, extension.decision_id)
+        if existing is not None:
+            if not extension.same_as(existing.document):
+                return _receipt(
+                    command,
+                    ReceiptState.REFUSED,
+                    "extension_conflict",
+                    {"decision_id": extension.decision_id},
+                ), None
+            return deadline_keeper.receipt(command.command_id, existing.document), None
+        with self._runs_lock:
+            run = self._runs.get(extension.dispatch_id)
+        boot = self._boot()
+        reason: str | None = None
+        if run is None or not run.live or run.launched is None:
+            # Past the fence (its deadline action began, the run since ended or not):
+            # ``deadline_reached``; otherwise the dispatch is simply not running.
+            acted = self._deadline_acted(extension.dispatch_id, run)
+            reason = "deadline_reached" if acted else "not_running"
+        else:
+            with run.lock:
+                if run.extending is not None:
+                    reason = ErrorCode.EXTENSION_PENDING.value
+                elif extension.old_ns != run.deadline_ns:
+                    reason = "deadline_mismatch"
+                else:
+                    reached = self._time.reached(
+                        run.deadline_ns, boot + WATCH_AHEAD_NS, self.config.freeze_margin_ns
+                    )
+                    if reached is None:
+                        reason = ErrorCode.TIME_BOUND_UNAVAILABLE.value
+                    elif reached or run.deadline_action:
+                        reason = "deadline_reached"
+                    else:
+                        run.extending = extension.decision_id
+        now = utc_now()
+        state = deadline_keeper.PREPARING if reason is None else deadline_keeper.REFUSED
+        record = extension.record(command.command_id, state, reason, self._time.instant(boot), now)
+
+        def effect() -> None:
+            store.put(KIND_EXTENSION, extension.decision_id, state, dict(record), now)
+            self._append(
+                "extension_received" if reason is None else "extension_refused",
+                dispatch_id=extension.dispatch_id,
+                detail={**extension.fields(), "reason": reason},
+            )
+            if run is not None and reason is None:
+                self._spawn(self._extend, run, extension, command.command_id)
+
+        return deadline_keeper.receipt(command.command_id, record), effect
+
+    def _deadline_acted(self, dispatch_id: str, run: DispatchRun | None) -> bool:
+        """Whether *dispatch_id*'s deadline action began: its run's flag while the run is
+        known, else its records (new work closed or the freeze requested for the deadline)."""
+        if run is not None:
+            with run.lock:
+                if run.deadline_action:
+                    return True
+        records = self._require_store().records(
+            dispatch_id=dispatch_id, kinds=("work_closed", "freeze_requested"), limit=50
+        )
+        return any(
+            (record.detail.get("cause") or record.detail.get("reason")) == "deadline"
+            for record in records
+        )
+
+    def _extend(self, run: DispatchRun, extension: Extension, command_id: str) -> None:
+        """After the ``preparing`` record: the prepare over the control path, then, under the
+        run's lock, the commit record and the new effective deadline only with the exec
+        service's answer in hand still before the fence, else ``not_propagated``; then the
+        commit notice. Whatever fails, the run is no longer marked as extending (its deadline
+        moved only with a durable commit record; a record left ``preparing`` becomes
+        ``not_propagated`` at the next start)."""
+        try:
+            self._prepare_and_commit(run, extension, command_id)
+        finally:
+            with run.lock:
+                if run.extending == extension.decision_id:
+                    run.extending = None
+
+    def _prepare_and_commit(self, run: DispatchRun, extension: Extension, command_id: str) -> None:
+        store = self._require_store()
+        with store.transaction():
+            # Waits out the command's transaction: the preparing record is committed before
+            # anything is sent, or (that transaction undone) nothing is sent at all.
+            row = store.get(KIND_EXTENSION, extension.decision_id)
+        if row is None or row.state != deadline_keeper.PREPARING:
+            with run.lock:
+                if run.extending == extension.decision_id:
+                    run.extending = None
+            return
+        margin = self.config.freeze_margin_ns
+        left = self._time.seconds_left(run.deadline_ns, self._boot() + WATCH_AHEAD_NS, margin)
+        timeout = deadline_keeper.prepare_timeout(left)
+        answer: dict[str, Any] | None = None
+        # Whole milliseconds: the store's canonical JSON takes no floats.
+        prepare: dict[str, Any] = {"timeout_ms": None if timeout is None else int(timeout * 1000)}
+        reason: str | None = None
+        if timeout is None:
+            reason = "fence_reached"
+        else:
+            try:
+                answer = deadline_keeper.exchange(
+                    self.config.exec_url,
+                    run.control_token,
+                    deadline_keeper.PREPARE,
+                    extension,
+                    timeout=timeout,
+                    fault=self._control_fault(deadline_keeper.PREPARE),
+                )
+            except ControlError as exc:
+                reason = "prepare_unanswered"
+                prepare["error"] = str(exc)
+        if answer is not None:
+            prepare.update(prepared=answer.get("prepared"), reason=answer.get("reason"))
+            if answer.get("prepared") is not True:
+                reason = f"prepare_refused:{answer.get('reason') or 'unknown'}"
+        boot = self._boot()
+        now = utc_now()
+        with run.lock:
+            committed = False
+            if reason is None:
+                reached = self._time.reached(run.deadline_ns, boot + WATCH_AHEAD_NS, margin)
+                if (
+                    run.deadline_action
+                    or reached is not False
+                    or run.deadline_ns != extension.old_ns
+                ):
+                    reason = "fence_reached"
+                else:
+                    committed = True
+            state = deadline_keeper.APPLIED if committed else deadline_keeper.NOT_PROPAGATED
+            instant = self._time.instant(boot)
+            row = store.get(KIND_EXTENSION, extension.decision_id)
+            record = {
+                **(row.document if row is not None else {}),
+                "state": state,
+                "reason": reason,
+                "prepare": prepare,
+                "committed": None if not committed or instant is None else instant.to_dict(),
+                "decided_at": format_time(now),
+            }
+            # The commit record is durable before the run works past the old deadline.
+            with store.transaction():
+                store.put(KIND_EXTENSION, extension.decision_id, state, record, now)
+                store.update_receipt(
+                    command_id, deadline_keeper.receipt(command_id, record).to_dict(), now
+                )
+            if committed:
+                run.deadline_ns = extension.new_ns
+            run.extending = None
+        self._note(
+            run,
+            "extension_applied" if committed else "extension_not_propagated",
+            {**extension.fields(), "reason": reason},
+        )
+        if committed:
+            self._update_row(run, effective_deadline_at=format_time(extension.new_deadline))
+            self._notify_commit(run, extension)
+
+    def _notify_commit(self, run: DispatchRun, extension: Extension) -> None:
+        """The commit notice over the control path; its fate is kept in the record (the exec
+        service works past the old deadline only with it in hand before its own fence)."""
+        notice: dict[str, Any]
+        try:
+            answer = deadline_keeper.exchange(
+                self.config.exec_url,
+                run.control_token,
+                deadline_keeper.COMMIT,
+                extension,
+                fault=self._control_fault(deadline_keeper.COMMIT),
+            )
+        except ControlError as exc:
+            notice = {"delivered": False, "error": str(exc)}
+        else:
+            notice = {
+                "delivered": True,
+                "adopted": answer.get("adopted"),
+                "reason": answer.get("reason"),
+            }
+        store = self._require_store()
+        now = utc_now()
+        with store.transaction():
+            row = store.get(KIND_EXTENSION, extension.decision_id)
+            if row is not None:
+                notice["at"] = format_time(now)
+                store.put(
+                    KIND_EXTENSION,
+                    extension.decision_id,
+                    row.state,
+                    {**row.document, "notice": notice},
+                    now,
+                )
+        self._note(run, "extension_notice", {"decision_id": extension.decision_id, **notice})
+
+    def _control_fault(self, operation: str) -> str | None:
+        """The test profile's loss of an extension message (its hold file names the operation
+        and ``drop`` or ``drop_answer``; IT-15b's fixtures)."""
+        path = self.config.test_hold_path
+        if not self.config.test_profile or path is None:
+            return None
+        try:
+            words = path.read_text(encoding="utf-8").split()
+        except OSError:
+            return None
+        if len(words) == 2 and words[0] == operation and words[1] in deadline_keeper.FAULTS:
+            return words[1]
+        return None
+
+    def _reconcile_extensions(self) -> None:
+        """At start: an extension still ``preparing`` wrote no commit, and its run ended with
+        the previous incarnation: ``not_propagated`` (``launcher_restarted``), its command's
+        receipt with it."""
+        store = self._require_store()
+        now = utc_now()
+        for row in store.objects(KIND_EXTENSION, states=(deadline_keeper.PREPARING,)):
+            record = {
+                **row.document,
+                "state": deadline_keeper.NOT_PROPAGATED,
+                "reason": "launcher_restarted",
+                "decided_at": format_time(now),
+            }
+            command_id = str(record.get("command_id"))
+            with store.transaction():
+                store.put(
+                    KIND_EXTENSION, row.object_id, deadline_keeper.NOT_PROPAGATED, record, now
+                )
+                if store.command(command_id) is not None:
+                    store.update_receipt(
+                        command_id, deadline_keeper.receipt(command_id, record).to_dict(), now
+                    )
+            self._append(
+                "extension_not_propagated",
+                dispatch_id=str(record.get("dispatch_id")),
+                detail={"decision_id": row.object_id, "reason": "launcher_restarted"},
+            )
+
+    def _held(self, kind: str, object_id: str) -> bool:
+        """The test profile's hold (``ORBITAL_LAUNCHER_TEST_HOLD``): ``True`` while its file
+        exists and names *kind* and, when it names ids, *object_id*."""
+        path = self.config.test_hold_path
+        if not self.config.test_profile or path is None:
+            return False
+        try:
+            words = path.read_text(encoding="utf-8").split()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            self.log.warning("the test hold %s cannot be read: %s", path, exc)
+            return False
+        return bool(words) and words[0] == kind and (len(words) == 1 or object_id in words[1:])
+
+    def _put_drain(self, record: Mapping[str, Any], now: datetime, *, begun: bool) -> None:
+        """Record a drain by its id and in its transition's record (inside the command's
+        transaction)."""
+        store = self._require_store()
+        drain_id = str(record["drain_id"])
+        transition_id = str(record["transition_id"])
+        session_id = record.get("session_id")
+        store.put(KIND_DRAIN, drain_id, str(record["state"]), dict(record), now)
+        self._transition_update(transition_id, now, drain=record)
+        detail = {
+            "drain_id": drain_id,
+            "state": record["state"],
+            "reason": record.get("reason"),
+            "launch_exit": record.get("launch_exit"),
+        }
+        if begun:
+            self._append(
+                "drain_begun",
+                transition_id=transition_id,
+                session_id=session_id if isinstance(session_id, str) else None,
+                detail={"drain_id": drain_id, "command_id": record.get("command_id")},
+            )
+        self._append(
+            f"drain_{record['state']}",
+            transition_id=transition_id,
+            session_id=session_id if isinstance(session_id, str) else None,
+            detail=detail,
+        )
+
+    def _abort_transition(self, command: LauncherCommand) -> tuple[CommandReceipt, _Effect | None]:
+        """D27 at the launcher, once B's dispatch is open. B is frozen (the kernel confirms)
+        and its output read to its end so far: an admission recorded first refuses the abort
+        (``not_applied: admitted``, never turned into a Stop) and B is thawed after the cutoff
+        and control rechecks. Otherwise B is aborted: its gates closed, the exec service told
+        to freeze and end its tools, its process ended, and the delivery stated from evidence
+        (D32: ``not_released`` only when the bytes were never written or a fail-closed gate
+        withheld them). The abort's record is kept with its transition, so every later copy,
+        under any command id, is answered from it."""
+        store = self._require_store()
+        payload = command.payload
+        transition_id = payload.get("transition_id")
+        dispatch_id = payload.get("dispatch_id")
+        incarnation = payload.get("incarnation")
+        if (
+            set(payload) != ABORT_KEYS
+            or not is_uuid(transition_id)
+            or not is_uuid(dispatch_id)
+            or (incarnation is not None and not isinstance(incarnation, Mapping))
+        ):
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "invalid_payload",
+                {
+                    "message": "abort_transition carries the transition's and the dispatch's ids "
+                    "and B's incarnation"
+                },
+            ), None
+        transition_id, dispatch_id = str(transition_id), str(dispatch_id)
+        found = self._abort_of(transition_id)
+        if found is not None:
+            return _abort_receipt(command, found), None
+        row = store.get(KIND_DISPATCH, dispatch_id)
+        grant = None if row is None else row.document.get("grant")
+        if row is None or not isinstance(grant, Mapping):
+            return _receipt(
+                command, ReceiptState.REFUSED, "dispatch_unknown", {"dispatch_id": dispatch_id}
+            ), None
+        if grant.get("transition_id") != transition_id:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "transition_mismatch",
+                {"message": f"dispatch {dispatch_id} is not transition {transition_id}'s"},
+            ), None
+        with self._runs_lock:
+            run = self._runs.get(dispatch_id)
+        if run is not None and run.live:
+            record = self._abort_run(run, incarnation)
+        else:
+            record = _abort_settled(row)
+        now = utc_now()
+        record = {
+            **record,
+            "transition_id": transition_id,
+            "dispatch_id": dispatch_id,
+            "command_id": command.command_id,
+            "at": format_time(now),
+        }
+
+        def effect() -> None:
+            self._transition_update(transition_id, now, abort=record)
+            self._append(
+                f"abort_{record['state']}",
+                dispatch_id=dispatch_id,
+                transition_id=transition_id,
+                detail={
+                    "reason": record["reason"],
+                    "delivery": record.get("delivery"),
+                    "command_id": command.command_id,
+                },
+            )
+            if run is not None and run.live:
+                if record["state"] == ABORT_ABORTED:
+                    self._spawn(self._end_aborted, run)
+                elif record.get("reason") == "admitted":
+                    # Refused after the hold was requested, confirmed or not: a
+                    # freeze the kernel did not confirm in time still completes.
+                    self._spawn(self._after_refused_abort, run)
+
+        return _abort_receipt(command, record), effect
+
+    def _abort_of(self, transition_id: str) -> Mapping[str, Any] | None:
+        """The abort recorded for a transition, or ``None``."""
+        row = self._require_store().get(KIND_TRANSITION, transition_id)
+        found = None if row is None else row.document.get("abort")
+        return found if isinstance(found, Mapping) else None
+
+    def _abort_run(self, run: DispatchRun, incarnation: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Decide the abort of a live run (see :meth:`_abort_transition`); the record."""
+        launched = run.launched
+        if (
+            incarnation is not None
+            and launched is not None
+            and dict(incarnation) != launched.incarnation.to_dict()
+        ):
+            return {"state": ABORT_NOT_APPLIED, "reason": "stale_fence", "delivery": None}
+        with run.lock:
+            if run.prompt_state not in HANDED_OVER:
+                # Nothing was written: the gates close before the bytes can leave.
+                self._mark_aborted(run)
+                early = True
+            else:
+                early = False
+        if early:
+            self._note(run, "abort_before_write", {})
+            return {
+                "state": ABORT_ABORTED,
+                "reason": "aborted_by_operator",
+                "delivery": DeliveryOutcome.NOT_RELEASED.value,
+            }
+        held = self._hold(run)
+        drained = self._drain_stdout(run)
+        with run.lock:
+            admitted = run.admission_recorded
+            if not admitted:
+                self._mark_aborted(run)
+        if admitted:
+            self._note(run, "abort_refused", {"held": held, "drained": drained})
+            return {
+                "state": ABORT_NOT_APPLIED,
+                "reason": "admitted",
+                "delivery": DeliveryOutcome.ADMITTED.value,
+                "held": held,
+            }
+        self._freeze(run, ABORT_REASON)
+        delivery = self._delivery(run)
+        self._note(
+            run, "abort_applied", {"held": held, "drained": drained, "delivery": delivery.value}
+        )
+        return {
+            "state": ABORT_ABORTED,
+            "reason": "aborted_by_operator",
+            "delivery": delivery.value,
+            "held": held,
+        }
+
+    def _mark_aborted(self, run: DispatchRun) -> None:
+        """The caller holds the run's lock."""
+        run.aborted = True
+        run.gate.close(ABORT_REASON)
+        run.fail(
+            ErrorCode.EXECUTION_CANCELLED,
+            "You aborted the transition before its target's admission; the launcher ended it.",
+        )
+
+    def _hold(self, run: DispatchRun) -> bool:
+        """An abort's freeze while it decides: the kernel's alone (``True`` once it confirms
+        ``frozen 1``); gates and exec token are left as they are, for a thaw."""
+        cgroup = run.cgroup
+        with run.lock:
+            run.held = ABORT_REASON
+        self._note(run, "abort_hold_requested", {})
+        try:
+            confirmed = cgroup.freeze(FREEZE_TIMEOUT_SECONDS) if cgroup is not None else False
+        except CgroupError:
+            confirmed = False
+        self._note(run, "abort_hold_confirmed" if confirmed else "abort_hold_unconfirmed", {})
+        return confirmed
+
+    def _drain_stdout(self, run: DispatchRun) -> bool:
+        """After a freeze: wait until the reader has handled every complete line the process
+        wrote before it (nothing left in the pipe, the reader waiting for more, no line handled
+        between two checks). ``False`` when that is not seen within the bound."""
+        launched = run.launched
+        stream = None if launched is None else launched.process.stdout
+        if stream is None:
+            return True
+        deadline = time.monotonic() + ABORT_DRAIN_SECONDS
+        last = -1
+        while time.monotonic() < deadline:
+            try:
+                pending = _pipe_pending(stream.fileno())
+            except (OSError, ValueError):
+                return True  # closed: the reader reached the end
+            seen = run.stdout_lines
+            if pending == 0 and run.stdout_waiting and seen == last:
+                return True
+            last = seen
+            time.sleep(ABORT_DRAIN_POLL_SECONDS)
+        return False
+
+    def _end_aborted(self, run: DispatchRun) -> None:
+        """An aborted B: the exec service freezes, then ends its tools, then its process is
+        ended (section 6.6's order)."""
+        self._control_now(run, "freeze_tools")
+        self._control_now(run, "terminate_tools")
+        self._kill(run, ABORT_REASON)
+
+    def _after_refused_abort(self, run: DispatchRun) -> None:
+        """B's admission came first: thawed once the cutoff and control rechecks pass, whether
+        or not the kernel confirmed the abort's hold (D27). A cutoff reached (or the time
+        bound lost) during the freeze ends B; another freeze recorded meanwhile keeps it
+        frozen for its own path. The test profile's hold, naming ``abort_transition``, keeps
+        B frozen before the rechecks (IT-13b (d))."""
+        held_id = run.grant.transition_id or run.grant.dispatch_id
+        while self._held(LauncherCommandKind.ABORT_TRANSITION.value, held_id):
+            if self._stopping.wait(HOLD_POLL_SECONDS):
+                return  # B stays frozen; the launcher is stopping
+        reached = self._time.reached(run.deadline_ns, self._boot(), self.config.freeze_margin_ns)
+        with run.lock:
+            run.held = None
+            other = run.frozen
+        if other is not None:
+            self._note(run, "abort_hold_kept", {"frozen": other})
+            return
+        if reached is None:
+            self._spawn_deadline(run, ErrorCode.TIME_BOUND_LOST, "time_bound_lost")
+            return
+        if reached:
+            self._spawn_deadline(run, ErrorCode.EXECUTION_TIMEOUT, "deadline")
+            return
+        cgroup = run.cgroup
+        try:
+            if cgroup is not None:
+                cgroup.thaw()
+        except CgroupError as exc:
+            self._note(run, "abort_thaw_failed", {"error": str(exc)})
+            return
+        self._note(run, "abort_hold_released", {})
+
+    def _transition_update(
+        self,
+        transition_id: str,
+        now: datetime,
+        *,
+        dispatch_id: str | None = None,
+        drain: Mapping[str, Any] | None = None,
+        abort: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Merge into a transition's record: its dispatch, a drain by its id, its abort."""
+        store = self._require_store()
+        with store.transaction():
+            row = store.get(KIND_TRANSITION, transition_id)
+            document: dict[str, Any] = {
+                "transition_id": transition_id,
+                "drains": {},
+                "abort": None,
+                "dispatch_id": None,
+            }
+            if row is not None:
+                document.update(row.document)
+            drains = dict(document.get("drains") or {})
+            if drain is not None:
+                drains[str(drain["drain_id"])] = dict(drain)
+            document["drains"] = drains
+            if dispatch_id is not None:
+                document["dispatch_id"] = dispatch_id
+            if abort is not None:
+                document["abort"] = dict(abort)
+            found = document.get("abort")
+            if isinstance(found, Mapping):
+                state = f"abort_{found.get('state')}"
+            elif document.get("dispatch_id") is not None:
+                state = "dispatch_opened"
+            else:
+                state = "drain_recorded"
+            store.put(KIND_TRANSITION, transition_id, state, document, now)
 
     def command_status(self, command_id: str) -> dict[str, Any]:
         row = self._require_store().command(command_id)
@@ -1202,9 +2099,16 @@ class LauncherService:
         if row.state != STATE_OPEN:
             return refused("dispatch_closed", {"dispatch_id": dispatch_id, "state": row.state})
         grant = DispatchGrant.from_dict(row.document["grant"])
+        if grant.transition_id is not None and self._abort_of(grant.transition_id) is not None:
+            return refused(ABORT_REASON, {"transition_id": grant.transition_id})
         busy = self._busy(dispatch_id)
         if busy is not None:
             return refused("slot_busy", {"running": busy.dispatch_id})
+        if self._standin_of(grant.session_id) is not None:
+            return refused(
+                ErrorCode.SESSION_UNAVAILABLE.value,
+                {"message": "a live process of the session holds it"},
+            )
         if not self._loop_running.is_set():
             return refused("launch_unavailable", {"message": "the launch loop is not running"})
         try:
@@ -1239,6 +2143,12 @@ class LauncherService:
                 ErrorCode.SESSION_UNAVAILABLE.value,
                 {"message": f"session {grant.session_id} has no transcript"},
             )
+        prepared: _Prepared | None = None
+        if grant.is_activation:
+            try:
+                prepared = self._prepare_activation(row, grant, transcript, self._run_user.home)
+            except DecisionCheckError as exc:
+                return refused(exc.code.value, {"message": exc.message})
         reached = self._time.reached(
             to_unix_ns(grant.deadline_at), self._boot(), self.config.freeze_margin_ns
         )
@@ -1258,6 +2168,11 @@ class LauncherService:
             basis=basis,
             run_uid=self._run_user.uid,
         )
+        if prepared is not None:
+            run.context = prepared.context
+            run.derivation = prepared.derivation
+            run.system_prompt = prepared.system_prompt
+            run.trusted = prepared.trusted
         now = utc_now()
         document = {
             **row.document,
@@ -1269,7 +2184,7 @@ class LauncherService:
         }
 
         def effect() -> None:
-            with self._rows:
+            with store.transaction():
                 store.put(KIND_DISPATCH, dispatch_id, STATE_STARTING, document, now)
             self._note(run, "dispatch_starting", {"command_id": command.command_id})
 
@@ -1310,8 +2225,53 @@ class LauncherService:
             "ORBITAL_DISPATCH_ID": run.dispatch_id,
         }
 
-    def launch_argv(self, grant: DispatchGrant, directory: LaunchDirectory) -> tuple[str, ...]:
-        """Section 8.2 step 2's argument vector, through the per-launch link."""
+    def _prepare_activation(
+        self, row: ObjectRow, grant: DispatchGrant, transcript: Path, home: Path
+    ) -> _Prepared:
+        """Section 6.4's steps before an activation's launch: your signed context from the bytes
+        the dispatch was opened with, the derivation, no shadowed name, nothing that would load
+        unsigned, the signed pieces as one launch argument, and for an existing target its
+        transcript at the signed history, the launcher's latest trusted head. Raises
+        :class:`DecisionCheckError` with the refusal's code."""
+        try:
+            raw = decode_base64(
+                str(row.document["grant"]["decision"]), "the decision", limit=MAX_DECISION_BYTES
+            )
+            context = OperatorDecision.from_bytes(raw).context
+        except (KeyError, TypeError, ValueError) as exc:
+            raise DecisionCheckError(ErrorCode.DECISION_INVALID, f"{exc}") from None
+        if context is None:
+            raise DecisionCheckError(ErrorCode.DECISION_INVALID, "the decision signs no context")
+        derivation = context_inspector.derive(self.config.project_root, home)
+        shadowed = context_inspector.shadowed(derivation, context)
+        if shadowed:
+            raise DecisionCheckError(ErrorCode.CONTEXT_SHADOWED, "; ".join(shadowed[:5]))
+        unsigned = context_inspector.unsigned(derivation, context)
+        if unsigned:
+            raise DecisionCheckError(ErrorCode.CONTEXT_CHANGED, "; ".join(unsigned[:5]))
+        try:
+            text = context_inspector.system_prompt(context)
+        except ValueError as exc:
+            raise DecisionCheckError(ErrorCode.CONTEXT_CHANGED, str(exc)) from None
+        trusted: TrustedHead | None = None
+        if not grant.fresh_session:
+            trusted = TrustedHead.from_row(
+                self._require_store().get(KIND_SESSION, grant.session_id)
+            )
+            if context.history is None:
+                raise DecisionCheckError(
+                    ErrorCode.HISTORY_MISMATCH, "the decision signs no history for the session"
+                )
+            problem = history_problem(transcript, context.history, trusted)
+            if problem is not None:
+                raise DecisionCheckError(ErrorCode.HISTORY_MISMATCH, problem)
+        return _Prepared(context, derivation, text, trusted)
+
+    def launch_argv(
+        self, grant: DispatchGrant, directory: LaunchDirectory, system_prompt: str | None = None
+    ) -> tuple[str, ...]:
+        """Section 8.2 step 2's argument vector, through the per-launch link; an activation's
+        signed instruction pieces as ``--append-system-prompt``."""
         session = (
             ("--session-id", grant.session_id)
             if grant.fresh_session
@@ -1325,6 +2285,7 @@ class LauncherService:
             *self._claude_args,
             *LAUNCH_ARGS,
             str(self.config.mcp_config_path),
+            *(() if system_prompt is None else ("--append-system-prompt", system_prompt)),
             *session,
         )
 
@@ -1376,7 +2337,7 @@ class LauncherService:
             run.directory = directory
             plan = LaunchPlan(
                 grant.dispatch_id,
-                self.launch_argv(grant, directory),
+                self.launch_argv(grant, directory, run.system_prompt),
                 self.launch_environment(run, directory),
                 self.config.project_root,
                 self.launch_rules(directory, run_user.home),
@@ -1408,7 +2369,7 @@ class LauncherService:
             "process": incarnation,
             "cgroup": launched.cgroup.name,
         }
-        with self._rows:
+        with store.transaction():
             row = store.get(KIND_DISPATCH, run.dispatch_id)
             document = dict(row.document) if row is not None else {}
             state = row.state if row is not None else STATE_STARTED
@@ -1494,7 +2455,7 @@ class LauncherService:
             "cgroup_empty": empty,
             "ended_at": format_time(now),
         }
-        with self._rows:
+        with store.transaction():
             row = store.get(KIND_DISPATCH, run.dispatch_id)
             document = dict(row.document) if row is not None else {}
             document["outcome"] = outcome
@@ -1528,7 +2489,9 @@ class LauncherService:
         first = True
         try:
             while True:
+                run.stdout_waiting = True
                 line = stream.readline(MAX_LINE_BYTES + 1)
+                run.stdout_waiting = False
                 if not line:
                     break
                 if first:
@@ -1543,9 +2506,11 @@ class LauncherService:
                         # Reading goes on whatever one record does: a stalled reader would
                         # block the process on a full pipe.
                         self.log.exception("%s: %s not recorded", run.dispatch_id, event.kind)
+                run.stdout_lines += 1
         except (OSError, ValueError):
             pass
         finally:
+            run.stdout_waiting = True
             with contextlib.suppress(OSError):
                 stream.close()
 
@@ -1570,6 +2535,10 @@ class LauncherService:
     def _on_output(self, run: DispatchRun, event: TrackerEvent) -> None:
         if event.kind == ADMISSION:
             self._record_admission(run, event)
+            return
+        if event.kind == INIT and run.grant.is_activation:
+            self._note(run, event.kind, event.detail)
+            self._check_init(run)
             return
         if event.kind == RESPONSE_BEFORE_RELEASE:
             # A response the gate did not release: recorded once, and the delivery is then
@@ -1604,6 +2573,14 @@ class LauncherService:
         message_id = event.detail.get("provider_message_id")
         if launched is None or not isinstance(prompt_id, str) or not isinstance(message_id, str):
             return
+        if grant.is_activation:
+            # In print mode admission is reported only after init arrived and matched (8.2).
+            self._check_init(run)
+            with run.lock:
+                refused = run.context_refused
+            if refused is not None:
+                self._note(run, "admission_withheld", {"reason": refused})
+                return
         with store.transaction():
             sequence = store.last_record_sequence() + 1
             record = AdmissionRecord(
@@ -1627,6 +2604,8 @@ class LauncherService:
             appended = self._note(run, "admission", record.to_dict())
             if appended != sequence:
                 raise RuntimeError("the admission record's sequence is not the record's")
+        with run.lock:
+            run.admission_recorded = True
         self._update_row(run, admission=record.to_dict())
 
     def _wait_exit(self, run: DispatchRun) -> None:
@@ -1650,6 +2629,7 @@ class LauncherService:
             run.finishing = True
         outcome = self._outcome(run, ended)
         self._update_row(run, state=STATE_ENDED, outcome=outcome)
+        self._after_turn(run, outcome, ended)
         self._note(
             run,
             "process_ended",
@@ -1673,6 +2653,181 @@ class LauncherService:
         with self._runs_lock:
             self._runs.pop(run.dispatch_id, None)
         run.ended.set()
+
+    def _after_turn(self, run: DispatchRun, outcome: Mapping[str, Any], ended: bool) -> None:
+        """Once the process has ended: the history chain appends the session's head after a
+        turn ORBITAL ran, unless the turn is an activation that was not admitted. A closed
+        attempt on an existing target (aborted, or its prompt shown not delivered) has what it
+        appended quarantined (D31); one whose delivery is unknown is left for your resolution.
+        A fresh target never admitted gets no head here: the host retires its id, never
+        resumed."""
+        if not ended or run.launched is None or self._run_user is None:
+            return
+        grant = run.grant
+        with run.lock:
+            other = run.resumed_other
+        if other is not None:
+            self._quarantine_beyond(
+                other,
+                grant.dispatch_id,
+                TrustedHead.from_row(self._require_store().get(KIND_SESSION, other)),
+                lambda kind, detail: self._note(run, kind, detail),
+                named=True,
+            )
+        transcript = transcript_path(
+            self._run_user.home, str(self.config.project_root), grant.session_id
+        )
+        with run.lock:
+            admitted = run.admission_recorded and run.context_refused is None
+            aborted = run.aborted
+        if grant.is_activation and not admitted:
+            if not grant.fresh_session and (
+                aborted or outcome.get("delivery") in CLOSED_DELIVERIES
+            ):
+                self._quarantine(run, transcript)
+            return
+        self._preserve(run, transcript)
+
+    def _preserve(self, run: DispatchRun, transcript: Path) -> None:
+        """Append the session's head to its chain as ``preserved``."""
+        try:
+            head = transcript_head(transcript)
+        except (OSError, ValueError) as exc:
+            self._note(run, "history_unrecorded", {"reason": str(exc)})
+            return
+        if head is None:
+            self._note(run, "history_unrecorded", {"reason": "no complete transcript entry"})
+            return
+        store = self._require_store()
+        session_id = run.grant.session_id
+        now = utc_now()
+        with store.transaction():
+            previous = store.get(KIND_SESSION, session_id)
+            document = preserved_document(previous, head, run.dispatch_id, now)
+            store.put(KIND_SESSION, session_id, STATE_PRESERVED, document, now)
+            self._note(
+                run,
+                "history_preserved",
+                {
+                    "sha256": head.sha256,
+                    "through": head.through,
+                    "bytes": head.size,
+                    "entries": head.entries,
+                    "link": document["link"],
+                },
+            )
+
+    def _quarantine(self, run: DispatchRun, transcript: Path) -> None:
+        """Move what a closed attempt appended to an existing target beyond its trusted head
+        into the launcher's quarantine, leaving the transcript at the head (D31)."""
+        trusted = run.trusted
+        run_user = self._run_user
+        grant = run.grant
+        if trusted is None or run_user is None:
+            self._note(run, "quarantine_failed", {"reason": "no trusted head was read at start"})
+            return
+        self._quarantine_beyond(
+            grant.session_id,
+            grant.dispatch_id,
+            trusted,
+            lambda kind, detail: self._note(run, kind, detail),
+            transcript=transcript,
+        )
+
+    def _quarantine_beyond(
+        self,
+        session_id: str,
+        dispatch_id: str,
+        trusted: TrustedHead | None,
+        note: Callable[[str, dict[str, Any]], object],
+        *,
+        transcript: Path | None = None,
+        named: bool = False,
+    ) -> None:
+        """Move what dispatch *dispatch_id* appended to session *session_id*'s transcript beyond
+        its trusted head into the launcher's quarantine, leaving the transcript at the head
+        (D31). *named* records the session in each record's detail."""
+        run_user = self._run_user
+        extra = {"session_id": session_id} if named else {}
+        if trusted is None or run_user is None:
+            note(
+                "quarantine_failed",
+                {**extra, "reason": "no trusted head of the session is recorded"},
+            )
+            return
+        path = transcript or transcript_path(
+            run_user.home, str(self.config.project_root), session_id
+        )
+        name = f"{session_id}-{dispatch_id}"
+        try:
+            record = quarantine_tail(
+                path,
+                head_bytes=trusted.size,
+                head_sha256=trusted.history.sha256,
+                directory=self.config.quarantine_dir,
+                name=name,
+                run_as=RunAs(run_user.uid, run_user.gid),
+            )
+        except QuarantineError as exc:
+            note("quarantine_failed", {**extra, "reason": exc.reason})
+            return
+        now = utc_now()
+        store = self._require_store()
+        with store.transaction():
+            if record["quarantine"] is not None:
+                store.put(
+                    KIND_QUARANTINE,
+                    name,
+                    "kept",
+                    {**record, "session_id": session_id, "dispatch_id": dispatch_id},
+                    now,
+                )
+            note("quarantined" if record["quarantine"] else "quarantine_empty", {**record, **extra})
+
+    def _retire_unresolved(self, row: ObjectRow) -> None:
+        """D31 at the close of an activation left uncertain (closed only once you resolve it,
+        ``--as discard``): on an existing target never admitted, what the attempt appended
+        beyond the session's trusted head is quarantined. An attempt already settled by its
+        own end (aborted, or its prompt shown not delivered) was quarantined then; a fresh
+        target's id is retired by the host."""
+        document = row.document
+        try:
+            grant = DispatchGrant.from_dict(document.get("grant"))
+        except ValueError:
+            return
+        outcome = document.get("outcome")
+        outcome = outcome if isinstance(outcome, Mapping) else {}
+        if (
+            not grant.is_activation
+            or grant.fresh_session
+            or outcome.get("admitted") is True
+            or outcome.get("delivery") != DeliveryOutcome.UNKNOWN.value
+        ):
+            return
+        with self._runs_lock:
+            run = self._runs.get(grant.dispatch_id)
+        if run is not None and run.live:
+            return  # its own end decides
+        if grant.transition_id is not None:
+            abort = self._abort_of(grant.transition_id)
+            if abort is not None and abort.get("state") == ABORT_ABORTED:
+                return
+        store = self._require_store()
+        if store.get(KIND_QUARANTINE, f"{grant.session_id}-{grant.dispatch_id}") is not None:
+            return
+        self._quarantine_beyond(
+            grant.session_id,
+            grant.dispatch_id,
+            TrustedHead.from_row(store.get(KIND_SESSION, grant.session_id)),
+            lambda kind, detail: self._append(
+                kind,
+                dispatch_id=grant.dispatch_id,
+                transition_id=grant.transition_id,
+                session_id=grant.session_id,
+                detail=detail,
+            ),
+            named=True,
+        )
 
     def _outcome(self, run: DispatchRun, ended: bool) -> dict[str, Any]:
         """The dispatch's outcome from evidence: R1's success rule on the final ``result``
@@ -1728,7 +2883,7 @@ class LauncherService:
     def _delivery(self, run: DispatchRun) -> DeliveryOutcome:
         """D32: only a positive record of prevention is ``not_released``."""
         tracker = run.tracker
-        if tracker.admitted_message_id is not None:
+        if tracker.admitted_message_id is not None and run.context_refused is None:
             return DeliveryOutcome.ADMITTED
         if run.prompt_state not in HANDED_OVER:
             return DeliveryOutcome.NOT_RELEASED
@@ -1774,6 +2929,8 @@ class LauncherService:
                 allowed, detail = run.gate.compaction(call.payload)
             self._note(run, "compaction", {**detail, "decided_ms": _elapsed_ms(call)})
             return ALLOW if allowed else block(str(detail["reason"]))
+        if call.event == INSTRUCTIONS_LOADED:
+            return self._instructions_loaded(run, call)
         # Every other event is recorded only. ConfigChange and a working directory outside
         # the tree freeze from Phase 5 (session_gate's session and configuration changes).
         recorded = {**event_detail(call.event, call.payload), "decided_ms": _elapsed_ms(call)}
@@ -1788,7 +2945,18 @@ class LauncherService:
         if verdict.allowed:
             self._note(run, "session_start", {**verdict.detail(), "decided_ms": _elapsed_ms(call)})
             return GateAnswer(ALLOW.decision, after=lambda: self._spawn(self._write_prompt, run))
-        # SessionStart cannot block a session, so the freeze is the gate (section 5.7).
+        # SessionStart cannot block a session, so the freeze is the gate (section 5.7). A
+        # rejected native /resume of an existing session keeps that session's id; what the
+        # process appended to its transcript is quarantined once the process ended (D31).
+        other = verdict.session_id
+        if (
+            verdict.source == "resume"
+            and other is not None
+            and other != run.grant.session_id
+            and TrustedHead.from_row(self._require_store().get(KIND_SESSION, other)) is not None
+        ):
+            with run.lock:
+                run.resumed_other = other
         self._freeze_for(
             run,
             "session_change_unauthorized",
@@ -1799,10 +2967,16 @@ class LauncherService:
         return block(verdict.reason or "unauthorized session change")
 
     def _prompt_submit(self, run: DispatchRun, call: GateCall) -> GateAnswer:
+        if run.grant.is_activation:
+            # Print mode emits init before the gate: it is waited for and compared (8.2).
+            run.tracker.wait_init(INIT_WAIT_SECONDS)
         with run.lock:
             verdict = run.gate.release_check(call.payload, self._release_facts(run), peer_ok=True)
             if verdict.passed and verdict.prompt_id is not None:
                 run.tracker.mark_released(verdict.prompt_id)
+            elif not verdict.passed and run.grant.is_activation:
+                # The refusal's code closes the activation (section 8.4 step 4).
+                run.fail(_refusal_code(run, verdict), f"The prompt was refused: {verdict.reason}.")
             kind = "prompt_released" if verdict.passed else "prompt_refused"
             self._note(run, kind, {**verdict.detail(), "decided_ms": _elapsed_ms(call)})
         if verdict.passed:
@@ -1813,9 +2987,7 @@ class LauncherService:
         """What the release check reads from the launcher's own state (caller holds the
         run's lock)."""
         row = self._require_store().get(KIND_DISPATCH, run.dispatch_id)
-        reached = self._time.reached(
-            to_unix_ns(run.grant.deadline_at), self._boot(), self.config.freeze_margin_ns
-        )
+        reached = self._time.reached(run.deadline_ns, self._boot(), self.config.freeze_margin_ns)
         tracker = run.tracker
         controls = () if run.frozen is None else (f"a freeze ({run.frozen})",)
         return ReleaseFacts(
@@ -1825,7 +2997,78 @@ class LauncherService:
             init_session_id=None if tracker.init is None else tracker.init_session_id,
             controls=controls,
             prompt_handed_over=run.prompt_state in HANDED_OVER,
+            context_problems=tuple(self._context_problems(run)) if run.grant.is_activation else (),
         )
+
+    def _context_problems(self, run: DispatchRun) -> list[str]:
+        """Section 6.4 steps 2 to 4 for an activation (the caller holds the run's lock):
+        every derived file unchanged, every file the session reports it loaded a signed piece,
+        and init within your signed context."""
+        context, derivation = run.context, run.derivation
+        if context is None or derivation is None:
+            return ["the activation's context was not derived at its start"]
+        found = [
+            f"{path} changed after the launch"
+            for path in context_inspector.changed_files(derivation)
+        ]
+        found.extend(context_inspector.loaded_problems(run.gate.loaded, context))
+        if run.gate.loaded_dropped:
+            found.append("the session reported more instruction files than the launcher keeps")
+        found.extend(context_inspector.init_problems(run.tracker.init_lists, derivation, context))
+        if run.context_refused is not None:
+            found.append(run.context_refused)
+        return found
+
+    def _instructions_loaded(self, run: DispatchRun, call: GateCall) -> GateAnswer:
+        """Record the file the session reports it loaded, with its digest now; for an
+        activation after the release, a file that is not a signed piece freezes the process
+        (``context_changed_after_release``)."""
+        path = call.payload.get("file_path")
+        digest = None
+        if isinstance(path, str) and path.startswith("/"):
+            digest = context_inspector.file_sha256(Path(path), context_inspector.MAX_PIECE_BYTES)
+        with run.lock:
+            record = run.gate.instructions_loaded(call.payload, digest)
+            context = run.context
+            problems = (
+                context_inspector.loaded_problems([record], context) if context is not None else []
+            )
+        self._note(
+            run,
+            "instructions_loaded",
+            {**record, "problems": problems[:3], "decided_ms": _elapsed_ms(call)},
+        )
+        if run.grant.is_activation and problems and record["after_release"]:
+            self._spawn(self._context_after_release, run, problems[0])
+        return ALLOW
+
+    def _check_init(self, run: DispatchRun) -> None:
+        """init of an activation: compared with your signed context. Before the release the
+        prompt gate refuses on a difference; after it the process is frozen."""
+        with run.lock:
+            context, derivation = run.context, run.derivation
+            released = run.gate.released is not None
+            if context is None or derivation is None:
+                return
+            problems = context_inspector.init_problems(run.tracker.init_lists, derivation, context)
+        if problems and released:
+            self._context_after_release(run, problems[0])
+
+    def _context_after_release(self, run: DispatchRun, reason: str) -> None:
+        """A difference after the release (section 6.4 step 3): the process is frozen at once
+        and ended, the dispatch fails ``context_changed_after_release``, nothing is admitted."""
+        with run.lock:
+            if run.context_refused is not None:
+                return
+            run.context_refused = reason
+        self._freeze_for(
+            run,
+            "context_changed_after_release",
+            ErrorCode.CONTEXT_CHANGED_AFTER_RELEASE,
+            f"The session's context changed after its prompt was released: {reason}.",
+            {"reason": reason},
+        )
+        self._kill(run, "context_changed_after_release")
 
     def _write_prompt(self, run: DispatchRun) -> None:
         """D5: hand the prompt's bytes over once ``SessionStart`` admitted the target and the
@@ -1845,7 +3088,7 @@ class LauncherService:
             if not verdict.passed:
                 run.prompt_state = PROMPT_WITHHELD
                 run.prompt = None
-                run.fail(ErrorCode.NOT_STARTED, f"The prompt was withheld: {verdict.reason}.")
+                run.fail(_refusal_code(run, verdict), f"The prompt was withheld: {verdict.reason}.")
                 self._note(run, "prompt_withheld", verdict.detail())
                 data = None
             else:
@@ -1918,15 +3161,17 @@ class LauncherService:
         if launched is None or run.exit_code is not None:
             return
         now = time.monotonic()
+        with run.lock:
+            deadline_ns = run.deadline_ns
         reached = self._time.reached(
-            to_unix_ns(run.grant.deadline_at),
+            deadline_ns,
             self._boot() + WATCH_AHEAD_NS,
             self.config.freeze_margin_ns,
         )
         if reached:
             with run.lock:
                 cause = run.step_cause or "deadline"
-            self._spawn_deadline(run, ErrorCode.EXECUTION_TIMEOUT, cause)
+            self._spawn_deadline(run, ErrorCode.EXECUTION_TIMEOUT, cause, deadline_ns)
         elif reached is None:
             margin = self.config.freeze_margin_ns / 1e9
             with run.lock:
@@ -1949,6 +3194,7 @@ class LauncherService:
                     run.gate.hold(None)
             if restored:
                 self._note(run, "work_reopened", {"cause": "time_bound_restored"})
+        self._check_allowance(run, now)
         self._check_programs(run)
         started = run.started_monotonic or now
         if not run.link_retired and now - started > LINK_FALLBACK_SECONDS:
@@ -1970,6 +3216,49 @@ class LauncherService:
                 run, "session_start_missing", {"ms": round(self._session_start_seconds * 1000)}
             )
             self._kill(run, "session_start_missing")
+
+    def _check_allowance(self, run: DispatchRun, now: float) -> None:
+        """Section 8.4 step 5: an activation whose first prompt was handed over with no
+        response within the start-up allowance (120 s in print mode, counted from the
+        process's start) is frozen and ended; its delivery stays ``unknown``, so the host
+        holds it uncertain and nothing is replayed."""
+        if not run.grant.is_activation:
+            return
+        allowance = self.config.activation_allowance_seconds
+        started = run.started_monotonic
+        with run.lock:
+            if (
+                started is None
+                or now - started < allowance
+                or run.prompt_state not in HANDED_OVER
+                or run.admission_recorded
+                or run.tracker.result is not None
+                or run.allowance_passed
+                or run.frozen is not None
+                or run.held is not None
+                or run.deadline_action
+                or run.aborted
+            ):
+                return
+            run.allowance_passed = True
+            run.gate.close("startup_allowance")
+            run.fail(
+                ErrorCode.OUTCOME_UNKNOWN,
+                f"No response to the first prompt within the start-up allowance "
+                f"({allowance:g} s); the launcher froze and ended the process. The prompt may "
+                "have reached the provider: its delivery is unknown.",
+            )
+        # Journal details carry integers only: the allowance in milliseconds.
+        self._note(run, "startup_allowance_passed", {"ms": round(allowance * 1000)})
+        self._spawn(self._end_unanswered, run)
+
+    def _end_unanswered(self, run: DispatchRun) -> None:
+        """The start-up allowance passed: B frozen (the kernel confirms), the exec service told
+        to freeze and end its tools, then its process ended (section 6.6's order)."""
+        self._freeze(run, "startup_allowance")
+        self._control_now(run, "freeze_tools")
+        self._control_now(run, "terminate_tools")
+        self._kill(run, "startup_allowance")
 
     def _check_programs(self, run: DispatchRun) -> None:
         """The backstop: freeze on any program in the dispatch's cgroup the launcher did not
@@ -2023,9 +3312,16 @@ class LauncherService:
             and argv[2] in scripts
         )
 
-    def _spawn_deadline(self, run: DispatchRun, code: ErrorCode, cause: str) -> None:
+    def _spawn_deadline(
+        self, run: DispatchRun, code: ErrorCode, cause: str, deadline_ns: int | None = None
+    ) -> None:
+        """Begin the deadline action once. For the deadline itself (*deadline_ns*, the one the
+        watch found reached), only while it is still the effective one: an extension committed
+        in between, under the same lock, wins (D30)."""
         with run.lock:
             if run.deadline_action:
+                return
+            if deadline_ns is not None and run.deadline_ns != deadline_ns:
                 return
             run.deadline_action = True
         self._spawn(self._deadline_action, run, code, cause)
@@ -2043,11 +3339,23 @@ class LauncherService:
             )
             run.fail(code, message)
         self._note(run, "work_closed", {"cause": cause})
-        self._freeze(run, cause)
-        lower = self._time.lower_ns(self._boot())
-        deadline = to_unix_ns(run.grant.deadline_at)
-        if lower is not None and lower > deadline:
-            self._note(run, "freeze_late", {"lateness_ns": lower - deadline, "cause": cause})
+        confirmed = self._freeze(run, cause)
+        with run.lock:
+            deadline = run.deadline_ns
+            instant = run.freeze_instant
+        if confirmed and instant is not None and instant.upper_ns > deadline:
+            # A confirmation that cannot be shown before the deadline (D4-15): its bound's
+            # U - deadline is the most it can be late, L - deadline (at least 0) the least.
+            # A freeze confirmed earlier, for another cause, is judged at its own instant.
+            self._note(
+                run,
+                "freeze_late",
+                {
+                    "lateness_ns": instant.upper_ns - deadline,
+                    "min_lateness_ns": max(0, instant.lower_ns - deadline),
+                    "cause": cause,
+                },
+            )
         # The exec service freezes the tools, then ends them, in that order (section 6.6).
         self._control_now(run, "freeze_tools")
         self._control_now(run, "terminate_tools")
@@ -2068,6 +3376,10 @@ class LauncherService:
             confirmed = cgroup.freeze(FREEZE_TIMEOUT_SECONDS) if cgroup is not None else False
         except CgroupError:
             confirmed = False
+        if confirmed:
+            instant = self._time.instant(self._boot())
+            with run.lock:
+                run.freeze_instant = instant
         self._note(
             run, "freeze_confirmed" if confirmed else "freeze_unconfirmed", {"reason": reason}
         )
@@ -2189,7 +3501,7 @@ class LauncherService:
         """Merge *changes* into the dispatch's document (a closed dispatch stays closed)."""
         store = self._require_store()
         now = utc_now()
-        with self._rows:
+        with store.transaction():
             row = store.get(KIND_DISPATCH, run.dispatch_id)
             if row is None:
                 return
@@ -2248,6 +3560,24 @@ class LauncherService:
                     detail={"delivery": delivery.value, "state": row.state},
                 )
             found.append({"dispatch_id": row.object_id, "delivery": delivery.value})
+        for row in store.objects(KIND_DRAIN, states=(DRAIN_APPLYING,), limit=100_000):
+            # A stand-in's drain the previous incarnation left applying: its process was in
+            # the cgroup the sweep killed, so the drain applied, its exit as the sweep shows.
+            entry = sweep.get(CGROUP_PREFIX + str(row.document.get("standin")))
+            empty = self._cgroup_problem is None and (entry is None or entry.get("killed") is True)
+            now = utc_now()
+            done = {
+                **row.document,
+                "state": DRAIN_APPLIED,
+                "launch_exit": "exit_confirmed" if empty else "exit_unknown",
+                "ended_at": format_time(now),
+                "settled_by": "launcher_restart",
+            }
+            with store.transaction():
+                self._put_drain(done, now, begun=False)
+                command_id = row.document.get("command_id")
+                if isinstance(command_id, str) and store.command(command_id) is not None:
+                    store.update_receipt(command_id, _drain_applied_receipt(command_id, done), now)
         for command in store.commands(state=ReceiptState.APPLYING.value, limit=100_000):
             # A start whose dispatch row was settled above is already answered.
             dispatch_id = command.envelope.get("payload", {}).get("dispatch_id")
@@ -2362,11 +3692,19 @@ class LauncherService:
             ),
             None,
         )
+        try:
+            home: Path | None = (
+                self._run_user.home if self._run_user is not None else self.config.run_user_home()
+            )
+        except ValueError:
+            home = None
+        derivation = context_inspector.derive(self.config.project_root, home)
         return {
             "boot_ns": self._boot(),
             "claude_code": self._claude_code,
             "builtin_tools_sha256": builtin,
-            "instructions": [],
+            "instructions": [piece.to_dict() for piece in derivation.pieces],
+            "derivation": derivation.to_dict(),
             "skills": [],
             "mcp_servers": [],
             "agents": [],
@@ -2383,6 +3721,7 @@ class LauncherService:
         except ValueError as exc:
             raise LauncherRefusalError(503, ErrorCode.SESSION_UNAVAILABLE, f"{exc}.") from None
         path = transcript_path(home, str(self.config.project_root), session_id)
+        process = self._session_process(session_id)
         with self._guard:
             row = store.get(KIND_SESSION, session_id)
             if row is not None and isinstance(row.document.get("history"), dict):
@@ -2390,6 +3729,7 @@ class LauncherService:
                     "session_id": session_id,
                     "present": path.is_file(),
                     "history": row.document["history"],
+                    "process": process,
                 }
             try:
                 info: os.stat_result | None = path.lstat()
@@ -2411,22 +3751,16 @@ class LauncherService:
                     503, ErrorCode.SESSION_UNAVAILABLE, f"The transcript cannot be read: {exc}."
                 ) from None
             if head is None:
-                return {"session_id": session_id, "present": False, "history": None}
+                return {
+                    "session_id": session_id,
+                    "present": False,
+                    "history": None,
+                    "process": process,
+                }
             history = HistoryHead(HistoryKind.PINNED_AT_ENROLLMENT, head.sha256, head.through)
             now = utc_now()
             with store.transaction():
-                store.put(
-                    KIND_SESSION,
-                    session_id,
-                    "pinned",
-                    {
-                        "history": history.to_dict(),
-                        "pinned_at": format_time(now),
-                        "bytes": head.size,
-                        "entries": head.entries,
-                    },
-                    now,
-                )
+                store.put(KIND_SESSION, session_id, STATE_PINNED, pinned_document(head, now), now)
                 self._append(
                     "session_enrolled",
                     session_id=session_id,
@@ -2439,7 +3773,210 @@ class LauncherService:
                     },
                 )
         self.log.info("session %s enrolled, its history pinned (%s)", session_id, head.sha256)
-        return {"session_id": session_id, "present": True, "history": history.to_dict()}
+        return {
+            "session_id": session_id,
+            "present": True,
+            "history": history.to_dict(),
+            "process": process,
+        }
+
+    def _session_process(self, session_id: str) -> dict[str, Any] | None:
+        """The live process of *session_id* the launcher supervises (a dispatch's run, or the
+        test profile's stand-in), or ``None``: in print mode a session has a process only while
+        a turn runs."""
+        for run in self._live_runs():
+            if run.grant.session_id == session_id:
+                launched = run.launched
+                return {
+                    "turn_running": True,
+                    "dispatch_id": run.dispatch_id,
+                    "incarnation": None if launched is None else launched.incarnation.to_dict(),
+                }
+        standin = self._standin_of(session_id)
+        return None if standin is None else standin.facts()
+
+    # --- the test profile's session stand-ins (IT-13c (f), (g)) ----------------------------
+
+    def test_session(self, document: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /l1/test/session``, under the test profile only: ``start`` a live stand-in
+        process for a session, ``restart`` it (a new incarnation), ``takeover`` (a new writer
+        generation of the same process), send it an ordinary ``input`` (one fixed line on its
+        standard input, which the fake CLI counts) or ``stop`` it. The answer is the session's
+        process as ``/l1/context`` reports it."""
+        if not self.config.test_profile:
+            raise LauncherRefusalError(404, ErrorCode.INVALID_REQUEST, "There is no such route.")
+        session_id = document.get("session_id")
+        op = document.get("op")
+        if (
+            set(document) != TEST_SESSION_KEYS
+            or not is_uuid(session_id)
+            or op not in TEST_SESSION_OPS
+        ):
+            raise LauncherRefusalError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "A stand-in takes session_id and op (start, restart, takeover, input or stop).",
+            )
+        session = str(session_id)
+        current = self._standin_of(session)
+        if op in {"takeover", "input"} and current is None:
+            raise LauncherRefusalError(
+                409, ErrorCode.INVALID_REQUEST, f"No stand-in of session {session} runs."
+            )
+        if op == "input" and current is not None:
+            self._write_standin(current)
+            return {"session_id": session, "process": current.facts()}
+        if op == "takeover" and current is not None:
+            with self._runs_lock:
+                current.writer_generation += 1
+                self._generations[session] = current.writer_generation
+            self._append("standin_takeover", session_id=session, detail=current.facts())
+            return {"session_id": session, "process": current.facts()}
+        if current is not None and op in {"restart", "stop"}:
+            self._end_standin(current, str(op))
+        if op == "stop":
+            return {"session_id": session, "process": None}
+        if current is not None and op == "start":
+            raise LauncherRefusalError(
+                409, ErrorCode.INVALID_REQUEST, f"A stand-in of session {session} already runs."
+            )
+        if any(run.grant.session_id == session for run in self._live_runs()):
+            raise LauncherRefusalError(
+                409, ErrorCode.SESSION_UNAVAILABLE, f"A turn of session {session} runs."
+            )
+        with self._runs_lock:
+            generation = self._generations.get(session, 0) + 1
+            self._generations[session] = generation
+            standin = StandIn(session, generation)
+            self._standins[session] = standin
+        self._launches.put(standin)
+        if not standin.ready.wait(START_WAIT_SECONDS) or standin.launched is None:
+            with self._runs_lock:
+                if self._standins.get(session) is standin:
+                    del self._standins[session]
+            raise LauncherRefusalError(
+                409,
+                ErrorCode.SESSION_UNAVAILABLE,
+                f"The stand-in of session {session} did not start: {standin.error}",
+            )
+        return {"session_id": session, "process": standin.facts()}
+
+    def _write_standin(self, standin: StandIn) -> None:
+        """One ordinary input to a live stand-in: :data:`STANDIN_INPUT` on its standard input,
+        recorded (``standin_input``)."""
+        launched = standin.launched
+        stream = None if launched is None else launched.process.stdin
+        try:
+            if stream is None:
+                raise OSError("the stand-in has no standard input")
+            with standin.lock:
+                if standin.ended:
+                    raise OSError("the stand-in has ended")
+                stream.write(STANDIN_INPUT)
+                stream.flush()
+        except OSError as exc:
+            raise LauncherRefusalError(
+                409,
+                ErrorCode.SESSION_UNAVAILABLE,
+                f"The stand-in of session {standin.session_id} took no input: {exc}",
+            ) from None
+        self._append(
+            "standin_input",
+            session_id=standin.session_id,
+            detail={"standin_id": standin.standin_id, "bytes": len(STANDIN_INPUT)},
+        )
+
+    def _standin_of(self, session_id: str) -> StandIn | None:
+        """The live stand-in of *session_id*, if any."""
+        with self._runs_lock:
+            standin = self._standins.get(session_id)
+        return standin if standin is not None and standin.live else None
+
+    def _launch_standin(self, standin: StandIn) -> None:
+        """Start a stand-in on the main loop: the fake CLI's persistent mode through its own
+        per-launch link, in its own cgroup, under the launch's Landlock rules, as the run
+        user."""
+        owner = self._owner
+        run_user = self._run_user
+        cgroup: Cgroup | None = None
+        try:
+            if owner is None or run_user is None or self._stopping.is_set():
+                raise LaunchError("helper", "the launcher is not ready to launch")
+            cgroup = owner.create_cgroup(standin.standin_id)
+            directory = owner.prepare(standin.standin_id, self.config.claude_bin)
+            standin.directory = directory
+            plan = LaunchPlan(
+                standin.standin_id,
+                (str(directory.exe), STANDIN_ARG, standin.session_id),
+                {**self._base_environment(), "PATH": f"{directory.bin_dir}:/usr/bin:/bin"},
+                self.config.project_root,
+                self.launch_rules(directory, run_user.home),
+                run_user,
+                cgroup,
+            )
+            launched = owner.launch(plan, require_main_thread=self._require_main_thread)
+            launched.directory = directory
+            standin.launched = launched
+            self._append(
+                "standin_started",
+                session_id=standin.session_id,
+                detail={**standin.facts(), "cgroup": cgroup.name},
+            )
+        except Exception as exc:  # a stand-in that cannot start is refused, never a crash
+            standin.error = f"{type(exc).__name__}: {exc}"
+            self.log.warning("the stand-in of %s did not start: %s", standin.session_id, exc)
+            if cgroup is not None:
+                cgroup.remove()
+            if owner is not None and standin.directory is not None:
+                owner.discard(standin.directory)
+        finally:
+            standin.ready.set()
+
+    def _end_standin(self, standin: StandIn, reason: str) -> bool:
+        """End a stand-in by its cgroup (once); ``True`` when the kernel confirmed it empty."""
+        with standin.lock:
+            if standin.exit_confirmed is not None:
+                return standin.exit_confirmed
+            with self._runs_lock:
+                standin.ended = True
+                if self._standins.get(standin.session_id) is standin:
+                    del self._standins[standin.session_id]
+            launched = standin.launched
+            if launched is None:
+                standin.exit_confirmed = True
+                return True
+            try:
+                confirmed = launched.cgroup.kill(KILL_TIMEOUT_SECONDS)
+            except (CgroupError, OSError) as exc:
+                self.log.warning("the stand-in's cgroup could not be killed: %s", exc)
+                confirmed = False
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                launched.process.wait(KILL_TIMEOUT_SECONDS)
+            for stream in (
+                launched.process.stdin,
+                launched.process.stdout,
+                launched.process.stderr,
+            ):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+            if confirmed:
+                launched.cgroup.remove()
+            if self._owner is not None and standin.directory is not None:
+                self._owner.discard(standin.directory)
+            standin.exit_confirmed = confirmed
+            self._append(
+                "standin_ended",
+                session_id=standin.session_id,
+                detail={
+                    "standin_id": standin.standin_id,
+                    "reason": reason,
+                    "exit_confirmed": confirmed,
+                    "incarnation": launched.incarnation.to_dict(),
+                    "writer_generation": standin.writer_generation,
+                },
+            )
+            return confirmed
 
     def _require_store(self) -> LauncherStore:
         if self._store is None:
@@ -2535,8 +4072,9 @@ def check_report(config: LauncherConfig) -> tuple[bool, dict[str, Any]]:
 
 def binding_problems(decision: OperatorDecision, grant: DispatchGrant) -> list[str]:
     """What in an activation's dispatch differs from your signed decision (section 6.4, D28):
-    the verdict and operation, the transition, engagement, thread, target, first task, the
-    prompt (the brief), the deadline (never after the signed cutoff) and the context."""
+    the verdict and operation, the transition, engagement, thread, selection revision, target,
+    first task, the prompt (the brief), the deadline (never after the signed cutoff) and the
+    context."""
     problems = []
     if decision.verdict is not DecisionVerdict.APPROVE or not decision.operation.is_transition:
         problems.append("operation")
@@ -2547,6 +4085,8 @@ def binding_problems(decision: OperatorDecision, grant: DispatchGrant) -> list[s
     source = decision.source
     if source is not None and source.codex_thread_id != grant.codex_thread_id:
         problems.append("codex_thread_id")
+    if source is not None and source.selection_revision != grant.selection_revision:
+        problems.append("selection_revision")
     target = decision.target
     if target is None or target.session_id != grant.session_id:
         problems.append("session_id")
@@ -2653,6 +4193,107 @@ def _write_file(path: Path, data: bytes, mode: int) -> None:
     finally:
         os.close(fd)
     temporary.replace(path)
+
+
+def _refusal_code(run: DispatchRun, verdict: ReleaseVerdict) -> ErrorCode:
+    """The code a refused release closes the dispatch with. An activation refused for a
+    difference from your signed context is ``context_changed``, and one refused for a cutoff
+    within the freeze margin ``cutoff_passed`` (section 8.4 step 4); every other refusal, and
+    every refusal of a plain dispatch, ``not_started``."""
+    if run.grant.is_activation:
+        failed = {name for name, _ in verdict.failures}
+        if CONTEXT in failed:
+            return ErrorCode.CONTEXT_CHANGED
+        if TIME in failed:
+            return ErrorCode.CUTOFF_PASSED
+    return ErrorCode.NOT_STARTED
+
+
+def _abort_receipt(command: LauncherCommand, record: Mapping[str, Any]) -> CommandReceipt:
+    """An abort's receipt from its record: ``applied`` once aborted, else ``not_applied`` with
+    its reason (``admitted``, ``stale_fence``)."""
+    detail = {
+        "delivery": record.get("delivery"),
+        "dispatch_id": record.get("dispatch_id"),
+        "at": record.get("at"),
+    }
+    if record.get("state") == ABORT_ABORTED:
+        return _receipt(command, ReceiptState.APPLIED, None, detail)
+    return _receipt(command, ReceiptState.NOT_APPLIED, str(record.get("reason")), detail)
+
+
+def _abort_settled(row: ObjectRow) -> dict[str, Any]:
+    """The abort of a dispatch with no live run here, from its record: one that was admitted
+    refuses it; one that never started, or ended without admission, is aborted with the
+    delivery its outcome states (``not_released`` when it never started)."""
+    outcome = row.document.get("outcome")
+    if isinstance(outcome, Mapping):
+        if outcome.get("admitted") is True or outcome.get("delivery") == "admitted":
+            return {
+                "state": ABORT_NOT_APPLIED,
+                "reason": "admitted",
+                "delivery": DeliveryOutcome.ADMITTED.value,
+            }
+        delivery = outcome.get("delivery")
+        return {
+            "state": ABORT_ABORTED,
+            "reason": "aborted_by_operator",
+            "delivery": delivery if isinstance(delivery, str) else DeliveryOutcome.UNKNOWN.value,
+        }
+    started = isinstance(row.document.get("start"), Mapping)
+    return {
+        "state": ABORT_ABORTED,
+        "reason": "aborted_by_operator",
+        "delivery": (DeliveryOutcome.UNKNOWN if started else DeliveryOutcome.NOT_RELEASED).value,
+    }
+
+
+def _pipe_pending(fd: int) -> int:
+    """Bytes waiting in a pipe (``FIONREAD``)."""
+    buffer = array.array("i", [0])
+    fcntl.ioctl(fd, termios.FIONREAD, buffer, True)
+    return int(buffer[0])
+
+
+def _drain_receipt(
+    command: LauncherCommand, record: Mapping[str, Any], *, revoking: bool = False
+) -> CommandReceipt:
+    """A drain command's answer from the drain's record: ``applied`` with the launch side's
+    exit; ``revoked`` for a revocation that found nothing; for a drain, ``not_applied`` with the
+    record's reason (``drain_revoked`` once revoked)."""
+    state = record.get("state")
+    detail = {
+        "drain_id": record.get("drain_id"),
+        "transition_id": record.get("transition_id"),
+        "state": state,
+        "reason": record.get("reason"),
+        "launch_exit": record.get("launch_exit"),
+    }
+    if state == DRAIN_APPLIED:
+        return _receipt(command, ReceiptState.APPLIED, None, detail)
+    if state == DRAIN_APPLYING:
+        return _receipt(command, ReceiptState.APPLYING, None, detail)
+    if state == DRAIN_REVOKED:
+        if revoking:
+            return _receipt(command, ReceiptState.REVOKED, None, detail)
+        return _receipt(command, ReceiptState.NOT_APPLIED, "drain_revoked", detail)
+    if revoking:
+        return _receipt(command, ReceiptState.APPLIED, None, detail)
+    return _receipt(command, ReceiptState.NOT_APPLIED, str(record.get("reason")), detail)
+
+
+def _drain_applied_receipt(command_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    """The final receipt of a drain applied after its ``applying`` answer."""
+    detail = {
+        "drain_id": record.get("drain_id"),
+        "transition_id": record.get("transition_id"),
+        "state": record.get("state"),
+        "reason": record.get("reason"),
+        "launch_exit": record.get("launch_exit"),
+    }
+    return CommandReceipt(
+        command_id, LauncherCommandKind.DRAIN_SESSION.value, ReceiptState.APPLIED, None, detail
+    ).to_dict()
 
 
 def _receipt(
