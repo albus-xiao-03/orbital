@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from collections.abc import Sequence
 from typing import Any
 
 from orbital_core.bridges.cli.utils import (
@@ -102,7 +103,7 @@ class ProposeCommand:
             help="print a fresh delimiter, a fresh request id and the current selection",
         )
         add_client_options(parser)
-        actions = parser.add_subparsers(dest="action", metavar="ACTION")
+        actions = parser.add_subparsers(dest="action", metavar="ACTION", parser_class=_ActionParser)
         for name, kind in PROPOSALS.items():
             proposal = actions.add_parser(
                 name,
@@ -313,3 +314,24 @@ def _refuse(request_id: str, message: str) -> int:
     was sent."""
     print_json(RequestOutcome.failure(request_id, ErrorCode.INVALID_REQUEST, message).to_dict())
     return EXIT_USAGE
+
+
+class _ActionParser(argparse.ArgumentParser):
+    """An action's parser, which matches its operands as Python 3.12 and later do.
+
+    On Python 3.11 an optional operand that follows another one matches nothing, together with
+    it, when an option comes next, so ``switch SESSION_ID --purpose P ... - --heredoc`` (the
+    attested form) would end with its ``-`` unrecognized. From 3.12 an operand that would match
+    nothing just before an option is left for the operands after it; this does the same on 3.11
+    and changes nothing later.
+    """
+
+    def _match_arguments_partial(
+        self, actions: Sequence[argparse.Action], arg_strings_pattern: str
+    ) -> list[int]:
+        counts = super()._match_arguments_partial(actions, arg_strings_pattern)
+        end = sum(counts)
+        if end < len(arg_strings_pattern) and arg_strings_pattern[end] == "O":
+            while counts and not counts[-1]:
+                counts.pop()
+        return counts
