@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -25,11 +26,13 @@ from orbital_core.bridges.models.engagement import Engagement
 from orbital_core.bridges.models.recovery_hold import RecoveryHold
 from orbital_core.bridges.models.selection_transition import SelectionTransition
 from orbital_core.bridges.models.session_request import SessionRequest
-from orbital_core.bridges.models.task_record import TaskRecord
+from orbital_core.bridges.models.task_record import TaskRecord, TerminationState
 from orbital_core.bridges.models.utils import format_time, new_id, parse_time, utc_now
 from orbital_core.host.store_schema import migrate
 
 LINKS = ("launcher", "executor", "relay")
+# Section 8.6, disk pressure: how often a store's ``probe`` writes at most.
+PROBE_SECONDS = 5.0
 
 
 class StorageUnavailableError(Exception):
@@ -229,6 +232,9 @@ class AuthorityStore:
         self.path = path
         self._lock = threading.RLock()
         self._depth = 0
+        # Section 8.6, disk pressure: the last failed write (when, why) until one commits.
+        self._unwritable: tuple[datetime, str] | None = None
+        self._probed: float | None = None
 
     @classmethod
     def open(cls, path: Path, *, release: str) -> AuthorityStore:
@@ -287,6 +293,7 @@ class AuthorityStore:
             try:
                 self._connection.execute("BEGIN IMMEDIATE")
             except sqlite3.Error as exc:
+                self._failed(exc)
                 raise StorageUnavailableError(f"the store cannot begin a write ({exc})") from None
             self._depth = 1
             try:
@@ -297,16 +304,47 @@ class AuthorityStore:
                 raise StoreIntegrityError(str(exc)) from None
             except sqlite3.Error as exc:
                 self._rollback()
+                self._failed(exc)
                 raise StorageUnavailableError(f"the store cannot be written ({exc})") from None
             except BaseException:
                 self._rollback()
                 raise
+            else:
+                self._unwritable = None
             finally:
                 self._depth = 0
 
     def _rollback(self) -> None:
         with suppress(sqlite3.Error):
             self._connection.execute("ROLLBACK")
+
+    # --- disk pressure (section 8.6) ------------------------------------------------
+
+    def condition(self) -> dict[str, Any]:
+        """Whether the store can be written, as its last write found it: ``writable``,
+        and while it cannot be, ``since`` (its first failed write) and ``detail`` (the
+        last one)."""
+        found = self._unwritable
+        if found is None:
+            return {"writable": True, "since": None, "detail": None}
+        return {"writable": False, "since": format_time(found[0]), "detail": found[1]}
+
+    def probe(self) -> dict[str, Any]:
+        """At most every :data:`PROBE_SECONDS`, a write of the probe's time and nothing
+        else, so a store that can no longer be written is found while nothing else
+        writes, and one that can again is found so; then :meth:`condition`."""
+        now = time.monotonic()
+        with self._lock:
+            if self._probed is None or now - self._probed >= PROBE_SECONDS:
+                self._probed = now
+                with suppress(StorageUnavailableError), self.transaction():
+                    self._set_meta("probed_at", format_time(utc_now()))
+        return self.condition()
+
+    def _failed(self, exc: sqlite3.Error) -> None:
+        """A write failed: the store cannot be written until a write commits."""
+        since = utc_now() if self._unwritable is None else self._unwritable[0]
+        self._unwritable = (since, str(exc))
 
     def _execute(self, sql: str, parameters: tuple[Any, ...] = ()) -> sqlite3.Cursor:
         with self._lock:
@@ -317,6 +355,8 @@ class AuthorityStore:
             except sqlite3.IntegrityError:
                 raise
             except sqlite3.Error as exc:
+                if self._depth:
+                    self._failed(exc)
                 raise StorageUnavailableError(f"the store failed ({exc})") from None
 
     def _one(self, sql: str, parameters: tuple[Any, ...] = ()) -> tuple[Any, ...] | None:
@@ -783,6 +823,23 @@ class AuthorityStore:
         )
         return [TaskRecord.from_dict(_load(row[0])) for row in rows]
 
+    def tasks_to_reconcile(self) -> list[TaskRecord]:
+        """Section 8.6 at a host start: the tasks an earlier epoch left dispatched and not
+        settled, and the settled ones whose termination is still pending, oldest first."""
+        rows = self._all(
+            "SELECT document FROM tasks WHERE (settled_at IS NULL AND dispatch_state IN "
+            "('committed', 'opened', 'launched', 'running')) OR (dispatch_state = 'settled' "
+            "AND document LIKE ?) ORDER BY accepted_at, rowid",
+            ('%"termination":{"leftovers_ended":%,"state":"pending"%',),
+        )
+        found = [TaskRecord.from_dict(_load(row[0])) for row in rows]
+        return [
+            task
+            for task in found
+            if task.dispatch_id is not None
+            and (not task.is_settled or task.termination.state is TerminationState.PENDING)
+        ]
+
     def settled_tasks_beyond(self, retained: int) -> list[TaskRecord]:
         """Settled, unpruned tasks older than the *retained* most recent ones (D15)."""
         rows = self._all(
@@ -877,6 +934,15 @@ class AuthorityStore:
         )
         found = [RecoveryHold.from_dict(_load(row[0])) for row in rows]
         return [hold for hold in found if hold.transition_id == transition_id]
+
+    def holds_of_task(self, task_id: str) -> list[RecoveryHold]:
+        """Every hold naming *task_id*, open or released, oldest first."""
+        rows = self._all(
+            "SELECT document FROM holds WHERE document LIKE ? ORDER BY opened_at, rowid",
+            (f'%"task_id":"{task_id}"%',),
+        )
+        found = [RecoveryHold.from_dict(_load(row[0])) for row in rows]
+        return [hold for hold in found if hold.task_id == task_id]
 
     # --- drains (D33) ----------------------------------------------------------------------
 
@@ -993,6 +1059,86 @@ class AuthorityStore:
     def set_record_sequence(self, link: str, sequence: int) -> None:
         self._execute("UPDATE links SET last_record_sequence = ? WHERE link = ?", (sequence, link))
 
+    def rebase_link(
+        self,
+        link: str,
+        *,
+        instance_id: str,
+        epoch: str,
+        record_sequence: int,
+        command_sequence: int,
+        at: datetime,
+        document: Mapping[str, Any],
+    ) -> None:
+        """Your resolution of a link's integrity failure: the component's record as it now
+        is becomes the baseline, and the next command is numbered after its last."""
+        self._execute(
+            "UPDATE links SET instance_id = ?, epoch = ?, last_record_sequence = ?, "
+            "last_sequence_sent = MAX(last_sequence_sent, ?), updated_at = ?, document = ? "
+            "WHERE link = ?",
+            (
+                instance_id,
+                epoch,
+                record_sequence,
+                command_sequence,
+                format_time(at),
+                _dump(document),
+                link,
+            ),
+        )
+
+    # --- notices (section 8.6, record integrity) -------------------------------------------
+
+    def insert_notice(
+        self,
+        *,
+        link: str,
+        record_instance: str,
+        record_sequence: int,
+        kind: str,
+        dispatch_id: str | None,
+        transition_id: str | None,
+        at: datetime,
+        document: Mapping[str, Any],
+    ) -> bool:
+        """Keep one of a component's records as a notice (once: a record read again is the
+        same notice); ``True`` when it is new."""
+        cursor = self._execute(
+            "INSERT OR IGNORE INTO notices (link, record_instance, record_sequence, kind, "
+            "dispatch_id, transition_id, received_at, document) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                link,
+                record_instance,
+                record_sequence,
+                kind,
+                dispatch_id,
+                transition_id,
+                format_time(at),
+                _dump(document),
+            ),
+        )
+        return cursor.rowcount == 1
+
+    def admission_notice(self, dispatch_id: str) -> dict[str, Any] | None:
+        """The first admission notice kept for *dispatch_id*, if any."""
+        row = self._one(
+            "SELECT document FROM notices WHERE dispatch_id = ? AND kind = 'admission' "
+            "ORDER BY received_at, rowid LIMIT 1",
+            (dispatch_id,),
+        )
+        return None if row is None else _load(row[0])
+
+    def notice_count(self, kind: str, *, since: datetime | None = None) -> int:
+        """How many notices of *kind* were kept (since *since*, when given)."""
+        if since is None:
+            row = self._one("SELECT COUNT(*) FROM notices WHERE kind = ?", (kind,))
+        else:
+            row = self._one(
+                "SELECT COUNT(*) FROM notices WHERE kind = ? AND received_at >= ?",
+                (kind, format_time(since)),
+            )
+        return 0 if row is None else int(row[0])
+
     def insert_command(
         self,
         command_id: str,
@@ -1026,6 +1172,19 @@ class AuthorityStore:
     def command(self, command_id: str) -> CommandRow | None:
         rows = self._commands("WHERE command_id = ?", (command_id,))
         return rows[0] if rows else None
+
+    def commands_for(self, dispatch_id: str) -> list[CommandRow]:
+        """Every command recorded for *dispatch_id*, on any link, oldest first."""
+        rows = self._commands(
+            "WHERE document LIKE ? ORDER BY recorded_at, sequence",
+            (f'%"dispatch_id":"{dispatch_id}"%',),
+        )
+        return [
+            row
+            for row in rows
+            if isinstance(row.document.get("payload"), dict)
+            and row.document["payload"].get("dispatch_id") == dispatch_id
+        ]
 
     def unanswered_commands(self, link: str) -> list[CommandRow]:
         return self._commands("WHERE link = ? AND receipt IS NULL ORDER BY sequence", (link,))
@@ -1086,6 +1245,20 @@ class AuthorityStore:
             "SELECT seq, at, kind, epoch, subject, detail FROM timeline WHERE seq > ? "
             "ORDER BY seq LIMIT ?",
             (after, limit),
+        )
+        return [
+            TimelineEntry(
+                int(row[0]), _required_time(row[1]), row[2], row[3], row[4], _load(row[5])
+            )
+            for row in rows
+        ]
+
+    def timeline_of(self, kind: str, epoch: str) -> list[TimelineEntry]:
+        """Every timeline entry of *kind* recorded in *epoch*, oldest first."""
+        rows = self._all(
+            "SELECT seq, at, kind, epoch, subject, detail FROM timeline "
+            "WHERE kind = ? AND epoch = ? ORDER BY seq",
+            (kind, epoch),
         )
         return [
             TimelineEntry(
