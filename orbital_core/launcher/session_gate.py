@@ -8,8 +8,8 @@ process of a dispatch's own incarnation can pass a gate. Answering never waits o
 network; whatever a decision needs beyond the launcher's own state (suspending the exec token
 at the exec service) runs after the answer.
 
-:class:`DispatchGate` holds one dispatch's gate state and its rules (Phase 2: the start and
-prompt gates; activations' context, aborts, session and configuration changes come later):
+:class:`DispatchGate` holds one dispatch's gate state and its rules (the start and prompt
+gates, an activation's context; session and configuration changes come in Phase 5):
 
 - ``SessionStart`` records ``session_id``, ``source`` and ``transcript_path``. It is allowed
   only for the dispatch's target with the expected source (``startup`` for a creation,
@@ -20,7 +20,12 @@ prompt gates; activations' context, aborts, session and configuration changes co
 - ``UserPromptSubmit`` releases the prompt only when the release check passes (section 8.2,
   step 3): binding, process, session, prompt, context, time and control, each from the
   launcher's own records. Its ``prompt_id`` is recorded as the released prompt. Otherwise
-  the gate refuses with the first condition that failed (exit 2).
+  the gate refuses with the first condition that failed (exit 2). For an activation the
+  context condition is the context inspector's comparison with your signed context, which the
+  launcher evaluates and passes in (``ReleaseFacts.context_problems``).
+- ``InstructionsLoaded`` records each instruction file the session reports it loaded, with
+  the digest the launcher read when the hook arrived: the comparison's evidence that a file
+  the managed settings exclude was loaded anyway.
 - ``PreToolUse`` and ``PostToolUse`` record each call (tool, ``tool_use_id``, the input's
   digest, the prompt id) and block once new work is closed or for another session.
   ``PreCompact`` blocks outside the authorized session or once new work is closed. The other
@@ -66,8 +71,10 @@ USER_PROMPT_SUBMIT = "UserPromptSubmit"
 PRE_TOOL_USE = "PreToolUse"
 POST_TOOL_USE = "PostToolUse"
 PRE_COMPACT = "PreCompact"
+INSTRUCTIONS_LOADED = "InstructionsLoaded"
 RECORDED_EVENTS = frozenset(
     {
+        INSTRUCTIONS_LOADED,
         "SessionEnd",
         "Stop",
         "StopFailure",
@@ -99,6 +106,8 @@ CONTEXT = "context"
 TIME = "time"
 CONTROL = "control"
 CONDITIONS = (BINDING, PROCESS, SESSION, PROMPT, CONTEXT, TIME, CONTROL)
+# How many InstructionsLoaded records one dispatch keeps; past them the context check fails.
+MAX_LOADED = 256
 
 
 class Decision(StrEnum):
@@ -218,6 +227,7 @@ class ReleaseFacts:
     init_session_id: str | None
     controls: tuple[str, ...] = ()
     prompt_handed_over: bool = True
+    context_problems: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -232,6 +242,8 @@ class DispatchGate:
     refusals: int = 0
     closed: str | None = None
     held: str | None = None
+    loaded: list[dict[str, Any]] = field(default_factory=list)
+    loaded_dropped: int = 0
 
     @property
     def target(self) -> str:
@@ -329,10 +341,10 @@ class DispatchGate:
                 failures.append((PROMPT, "the prompt's digest is not the dispatch's"))
             elif reserved_prefix(prompt.decode("utf-8", errors="replace")):
                 failures.append((PROMPT, "the prompt's first line is a local command"))
-        if grant.is_activation:
-            failures.append((CONTEXT, "an activation's context check is not available"))
-        elif facts.init_session_id is not None and facts.init_session_id != self.target:
+        if facts.init_session_id is not None and facts.init_session_id != self.target:
             failures.append((CONTEXT, "init reports another session"))
+        if grant.is_activation:
+            failures.extend((CONTEXT, problem) for problem in facts.context_problems)
         if facts.time_ok is None:
             failures.append((TIME, "the launcher has no time bound"))
         elif not facts.time_ok:
@@ -362,6 +374,27 @@ class DispatchGate:
             if transcript != f"{self.target}.jsonl":
                 failures.append((SESSION, "the transcript path does not name the target"))
         return failures
+
+    # --- InstructionsLoaded ----------------------------------------------------------------------
+
+    def instructions_loaded(self, payload: Mapping[str, Any], sha256: str | None) -> dict[str, Any]:
+        """Record one ``InstructionsLoaded``: the file the session reports it loaded and its
+        digest as the launcher read it when the hook arrived (*sha256*, ``None`` when it could
+        not be read), never its text."""
+        record: dict[str, Any] = {
+            "path": _text(payload.get("file_path")),
+            "sha256": sha256,
+            "session_id": _text(payload.get("session_id")),
+            "after_release": self.released is not None,
+        }
+        for name in ("memory_type", "load_reason"):
+            value = payload.get(name)
+            record[name] = value if isinstance(value, str) and len(value) <= 64 else None
+        if len(self.loaded) < MAX_LOADED:
+            self.loaded.append(record)
+        else:
+            self.loaded_dropped += 1
+        return record
 
     # --- tool calls and compaction ---------------------------------------------------------------
 
