@@ -12,8 +12,17 @@ commands started:
   the record before it runs, in its own cgroup leaf, as the tool user.
 - **The control path.** The launcher reaches the exec service directly with the dispatch's
   control token: ``suspend_token`` (a gate froze the process: later commands are refused),
-  ``freeze_tools`` (the kernel's ``frozen 1``), ``terminate_tools`` and ``root_ended``. It works
-  while the host is unreachable.
+  ``freeze_tools`` (the kernel's ``frozen 1``), ``terminate_tools``, ``root_ended``, and an
+  extension's ``deadline_prepare`` and ``deadline_commit``. It works while the host is
+  unreachable.
+- **Extensions (D30).** Each dispatch keeps the ``deadline_at`` it was opened with and its
+  effective deadline. ``deadline_prepare`` (the launcher's control path, or the host's executor
+  link: the same message by either, idempotent by decision id) is recorded ``prepared`` only for
+  a live dispatch whose effective deadline is the one replaced, before the exec service's own
+  fence; a prepared extension changes nothing. ``deadline_commit`` moves the effective deadline
+  only for a prepared extension and only before that fence and before the deadline action has
+  begun; a later notice is recorded ``commit_late`` and revives nothing. So the exec service
+  works past the old deadline only with the commit notice in hand before its fence.
 - **Leftovers (D17).** When the root ends (``root_ended``, or the host's ``close_tools``), the
   token closes. Processes still running are leftovers: the dispatch is ``draining`` until the
   earlier of the leftover grace after the root's end and the deadline (frozen first at the
@@ -23,8 +32,12 @@ commands started:
   confirmed after the kill: ``leftover_running``, which stays until it is.
 - **The time bound.** A discontinuity the executor sees invalidates its bound: new work closes
   at once; if no exchange with the host restores it within m, the dispatch's tools are frozen
-  and ended (``time_bound_lost``). The autonomous freeze of running tools at the deadline,
-  when the control path fails, is the deadline's own enforcement (a later phase).
+  and ended (``time_bound_lost``).
+- **The deadline, on the exec service's own bound (section 6.6).** When U(t) reaches the
+  effective deadline minus m, it acts with no message from anyone: new work closes, the
+  dispatch's tools are frozen (the kernel's ``frozen 1``), then ended (SIGTERM unless frozen,
+  5 s, the kill). A freeze confirmed when U is already past the deadline (one that cannot be
+  shown on time) is recorded ``freeze_late`` with its lateness.
 
 Every change is written to the dispatch's record before it acts (intent before effect); the
 record's points carry the bound [L, U] on the host's clock.
@@ -118,7 +131,16 @@ OPEN_KEYS = frozenset(
         "deadline_at",
     }
 )
-CONTROL_OPERATIONS = frozenset({"suspend_token", "freeze_tools", "terminate_tools", "root_ended"})
+EXTENSION_OPERATIONS = frozenset({"deadline_prepare", "deadline_commit"})
+CONTROL_OPERATIONS = (
+    frozenset({"suspend_token", "freeze_tools", "terminate_tools", "root_ended"})
+    | EXTENSION_OPERATIONS
+)
+EXTENSION_KEYS = frozenset({"dispatch_id", "decision_id", "old_deadline", "new_deadline"})
+# An extension's states in a dispatch's record (D30).
+EXTENSION_PREPARED = "prepared"
+EXTENSION_COMMITTED = "committed"
+EXTENSION_LATE = "commit_late"
 FREEZE_TIMEOUT_SECONDS = 1.0
 TERM_SECONDS = 5.0
 KILL_TIMEOUT_SECONDS = 5.0
@@ -165,6 +187,11 @@ class DispatchTools:
         self.session_id = session_id
         self.deadline_at = deadline_at
         self.deadline_ns = to_unix_ns(deadline_at)
+        # The deadline enforced: open_tools' until a commit notice moves it in time (D30).
+        self.effective_at = deadline_at
+        self.effective_ns = self.deadline_ns
+        self.extensions: dict[str, dict[str, Any]] = {}
+        self.deadline_begun = False
         self.exec_digest = exec_digest
         self.control_digest = control_digest
         self.command_id = command_id
@@ -220,6 +247,9 @@ class DispatchTools:
             "termination": self.termination.to_dict(),
             "cgroup": None if self.tree.cgroup is None else self.tree.cgroup.name,
             "evidence": "kernel" if self.tree.kernel else "sessions",
+            "effective_deadline_at": format_time(self.effective_at),
+            "deadline_begun": self.deadline_begun,
+            "extensions": [dict(record) for record in self.extensions.values()],
         }
 
 
@@ -508,13 +538,208 @@ class TaskSupervisor:
         # A dispatch an earlier incarnation had: its tools were ended at this one's start.
         return None, ("applied", None, _stored_summary(stored))
 
+    # --- extensions (section 6.6, D30) ----------------------------------------------------------
+
+    def extension_command(self, operation: str, payload: Mapping[str, Any]) -> Outcome:
+        """The host's copy of ``deadline_prepare`` or ``deadline_commit`` over the executor
+        link: ``applied`` when the extension is prepared or adopted, else ``refused`` with the
+        reason. The same message as the launcher's, by decision id."""
+        try:
+            extension = _Extension.parse(payload)
+        except ValueError as exc:
+            return "refused", "invalid_payload", {"message": str(exc)}
+        with self._lock:
+            dispatch = self._dispatches.get(extension.dispatch_id)
+        if dispatch is None:
+            stored = self.registry.dispatch(extension.dispatch_id)
+            if stored is None:
+                return "refused", "dispatch_unknown", {"dispatch_id": extension.dispatch_id}
+            # An earlier incarnation's dispatch: its tools ended at this one's start, and its
+            # record keeps what it held (prepared or committed) for reconciliation by id.
+            return "refused", "dispatch_lost", _stored_extension(stored, extension.decision_id)
+        answer = self._extend(dispatch, operation, extension, "host")
+        if answer["adopted" if operation == "deadline_commit" else "prepared"]:
+            return "applied", None, answer
+        return "refused", str(answer["reason"]), answer
+
+    def _extend(
+        self, dispatch: DispatchTools, operation: str, extension: _Extension, via: str
+    ) -> dict[str, Any]:
+        if operation == "deadline_prepare":
+            return self._prepare_extension(dispatch, extension, via)
+        return self._commit_extension(dispatch, extension, via)
+
+    def _prepare_extension(
+        self, dispatch: DispatchTools, extension: _Extension, via: str
+    ) -> dict[str, Any]:
+        """Record the extension prepared, before this service's fence; it changes nothing."""
+        decision_id = extension.decision_id
+        boot = self._boot()
+        with dispatch.lock:
+            known = dispatch.extensions.get(decision_id)
+            if known is not None:
+                if not extension.same_as(known):
+                    reason: str | None = "extension_conflict"
+                else:
+                    # Prepared before (or committed since): a copy has no second effect.
+                    return self._extension_answer(dispatch, decision_id, prepared=True)
+            elif dispatch.state not in (OPEN, DRAINING):
+                reason = "dispatch_ended"
+            elif extension.old_ns != dispatch.effective_ns:
+                reason = "deadline_mismatch"
+            else:
+                reached = self.time.reached(
+                    dispatch.effective_ns, boot + WATCH_AHEAD_NS, self.config.freeze_margin_ns
+                )
+                if reached is None:
+                    reason = ErrorCode.TIME_BOUND_UNAVAILABLE.value
+                elif reached or dispatch.deadline_begun:
+                    reason = "deadline_reached"
+                else:
+                    reason = None
+                    instant = self.time.instant(boot)
+                    dispatch.extensions[decision_id] = {
+                        **extension.fields(),
+                        "state": EXTENSION_PREPARED,
+                        "prepared_via": via,
+                        "prepared_at": format_time(utc_now()),
+                        "prepared": None if instant is None else instant.to_dict(),
+                        "committed_via": None,
+                        "committed_at": None,
+                        "committed": None,
+                        "late": None,
+                    }
+                    self._save(dispatch)
+        if reason is not None:
+            self.append(
+                "deadline_prepare_refused",
+                dispatch=dispatch,
+                detail={"decision_id": decision_id, "reason": reason, "via": via},
+            )
+            return self._extension_answer(dispatch, decision_id, prepared=False, reason=reason)
+        self.append(
+            "deadline_prepared",
+            dispatch=dispatch,
+            detail={**extension.fields(), "via": via},
+        )
+        return self._extension_answer(dispatch, decision_id, prepared=True)
+
+    def _commit_extension(
+        self, dispatch: DispatchTools, extension: _Extension, via: str
+    ) -> dict[str, Any]:
+        """Adopt a prepared extension's deadline, only before this service's fence and before
+        its deadline action began; a later notice is recorded and revives nothing."""
+        decision_id = extension.decision_id
+        boot = self._boot()
+        with dispatch.lock:
+            known = dispatch.extensions.get(decision_id)
+            if known is None:
+                reason: str | None = "not_prepared"
+            elif not extension.same_as(known):
+                reason = "extension_conflict"
+            elif known["state"] == EXTENSION_COMMITTED:
+                return self._extension_answer(dispatch, decision_id, adopted=True)
+            elif known["state"] == EXTENSION_LATE:
+                return self._extension_answer(
+                    dispatch, decision_id, adopted=False, reason="deadline_reached"
+                )
+            else:
+                reached = self.time.reached(
+                    dispatch.effective_ns, boot + WATCH_AHEAD_NS, self.config.freeze_margin_ns
+                )
+                instant = self.time.instant(boot)
+                late = (
+                    dispatch.deadline_begun
+                    or dispatch.frozen is not None
+                    or dispatch.state not in (OPEN, DRAINING)
+                    or reached is not False
+                )
+                stamp = {
+                    "via": via,
+                    "at": format_time(utc_now()),
+                    "bound": None if instant is None else instant.to_dict(),
+                }
+                if late:
+                    reason = "deadline_reached"
+                    known["state"] = EXTENSION_LATE
+                    known["late"] = {
+                        **stamp,
+                        "cause": "time_bound_unavailable" if reached is None else "fence_passed",
+                    }
+                else:
+                    reason = None
+                    known.update(
+                        state=EXTENSION_COMMITTED,
+                        committed_via=via,
+                        committed_at=stamp["at"],
+                        committed=stamp["bound"],
+                    )
+                    dispatch.effective_at = extension.new_deadline
+                    dispatch.effective_ns = extension.new_ns
+                self._save(dispatch)
+                kind = "deadline_commit_late" if late else "deadline_committed"
+                detail = {**extension.fields(), "via": via}
+                if late:
+                    detail["cause"] = known["late"]["cause"]
+        if known is None or reason in ("not_prepared", "extension_conflict"):
+            self.append(
+                "deadline_commit_refused",
+                dispatch=dispatch,
+                detail={"decision_id": decision_id, "reason": reason, "via": via},
+            )
+            return self._extension_answer(dispatch, decision_id, adopted=False, reason=reason)
+        self.append(kind, dispatch=dispatch, detail=detail)
+        return self._extension_answer(dispatch, decision_id, adopted=reason is None, reason=reason)
+
+    def _extension_answer(
+        self,
+        dispatch: DispatchTools,
+        decision_id: str,
+        *,
+        prepared: bool | None = None,
+        adopted: bool | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        with dispatch.lock:
+            record = dispatch.extensions.get(decision_id)
+            answer: dict[str, Any] = {
+                "decision_id": decision_id,
+                "state": None if record is None else record["state"],
+                "reason": reason,
+                "effective_deadline_at": format_time(dispatch.effective_at),
+            }
+        if prepared is not None:
+            answer["prepared"] = prepared
+        if adopted is not None:
+            answer["adopted"] = adopted
+        return answer
+
     # --- the control path (/e1/control) -------------------------------------------------------
 
-    def control(self, token: str, operation: str, dispatch_id: str) -> dict[str, Any]:
-        """One operation of the launcher's, under the dispatch's control token."""
+    def control(
+        self,
+        token: str,
+        operation: str,
+        dispatch_id: str,
+        fields: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """One operation of the launcher's, under the dispatch's control token; an extension's
+        operations carry *fields* (decision id, old and new deadline)."""
         if operation not in CONTROL_OPERATIONS:
             raise ExecutorRefusalError(
                 400, ErrorCode.INVALID_REQUEST, f"Unknown control operation {operation!r}."
+            )
+        extension: _Extension | None = None
+        if operation in EXTENSION_OPERATIONS:
+            try:
+                extension = _Extension.parse({**(fields or {}), "dispatch_id": dispatch_id})
+            except ValueError as exc:
+                raise ExecutorRefusalError(
+                    400, ErrorCode.INVALID_REQUEST, f"The extension is invalid: {exc}."
+                ) from None
+        elif fields:
+            raise ExecutorRefusalError(
+                400, ErrorCode.INVALID_REQUEST, f"{operation} carries no other fields."
             )
         digest = token_sha256(token)
         with self._lock:
@@ -534,6 +759,14 @@ class TaskSupervisor:
                 401, ErrorCode.UNAUTHORIZED, "The control token belongs to another dispatch."
             )
         detail: dict[str, Any] = {}
+        if extension is not None:
+            answer = self._extend(dispatch, operation, extension, "control")
+            self.append(
+                "control",
+                dispatch=dispatch,
+                detail={"op": operation, "decision_id": extension.decision_id, **answer},
+            )
+            return {"op": operation, "applied": True, **answer, "dispatch": self._summary(dispatch)}
         if operation == "suspend_token":
             self._suspend(dispatch, "launcher_suspend")
         elif operation == "freeze_tools":
@@ -579,7 +812,7 @@ class TaskSupervisor:
                 "The exec token is suspended: the dispatch was frozen.",
             )
         reached = self.time.reached(
-            dispatch.deadline_ns, self._boot(), self.config.freeze_margin_ns
+            dispatch.effective_ns, self._boot(), self.config.freeze_margin_ns
         )
         if reached is None or dispatch.work_closed == "time_bound_unavailable":
             raise ExecutorRefusalError(
@@ -724,7 +957,41 @@ class TaskSupervisor:
                 dispatch=dispatch,
                 detail={"cause": cause, "evidence": dispatch.document()["evidence"]},
             )
+            if confirmed:
+                self._check_late(dispatch, cause)
         return confirmed
+
+    def _check_late(self, dispatch: DispatchTools, cause: str) -> None:
+        """The tools' first freeze, confirmed when U is already past the effective deadline,
+        cannot be shown on time: ``freeze_late``, with the lateness the bound allows (at most
+        U - deadline, at least L - deadline) (section 6.6). Without a bound nothing is stated
+        here: the confirmation's own record has no bound, so its timeliness is unknown."""
+        instant = self.time.instant(self._boot())
+        with dispatch.lock:
+            deadline_ns = dispatch.effective_ns
+            deadline_at = dispatch.effective_at
+        if instant is None or instant.upper_ns <= deadline_ns:
+            return
+        self.append(
+            "freeze_late",
+            dispatch=dispatch,
+            detail={
+                "cause": cause,
+                "deadline_at": format_time(deadline_at),
+                "lateness_ns": instant.upper_ns - deadline_ns,
+                "min_lateness_ns": max(0, instant.lower_ns - deadline_ns),
+            },
+        )
+
+    def _deadline_action(self, dispatch: DispatchTools, deadline_ns: int) -> None:
+        """Section 6.6 at the deadline, on this service's own bound with no message (D4-8):
+        new work is closed (already), the tools are frozen, then ended."""
+        with dispatch.lock:
+            live = dispatch.state in (OPEN, DRAINING) and dispatch.effective_ns == deadline_ns
+        if not live:
+            return
+        self._freeze(dispatch, "deadline")
+        self._terminate(dispatch, "deadline")
 
     def _root_ended(self, dispatch: DispatchTools, how: str) -> None:
         """The root ended (or the host closed the dispatch): the token closes, and what the
@@ -861,10 +1128,12 @@ class TaskSupervisor:
         if dispatch.state not in (OPEN, DRAINING):
             return
         now = time.monotonic()
+        with dispatch.lock:
+            deadline_ns = dispatch.effective_ns
         # Two watch rounds ahead of U: the closure comes at the latest when U reaches the
         # cutoff minus m, however the rounds fall (section 6.6).
         reached = self.time.reached(
-            dispatch.deadline_ns, self._boot() + WATCH_AHEAD_NS, self.config.freeze_margin_ns
+            deadline_ns, self._boot() + WATCH_AHEAD_NS, self.config.freeze_margin_ns
         )
         if reached is None:
             with dispatch.lock:
@@ -881,11 +1150,15 @@ class TaskSupervisor:
         if reached:
             with dispatch.lock:
                 dispatch.lost_since = None
+                if dispatch.effective_ns != deadline_ns:
+                    return  # a commit notice moved the deadline in time, meanwhile
+                begin = not dispatch.deadline_begun
+                if begin:
+                    dispatch.deadline_begun = True
+                    self._save(dispatch)
             self._close_work(dispatch, "deadline")
-            if dispatch.state == DRAINING:
-                # D17: at the deadline the leftovers are frozen first, then ended.
-                self._freeze(dispatch, "deadline")
-                self._spawn(self._terminate, dispatch, "deadline")
+            if begin:
+                self._spawn(self._deadline_action, dispatch, deadline_ns)
             return
         with dispatch.lock:
             dispatch.lost_since = None
@@ -947,6 +1220,7 @@ class TaskSupervisor:
                 "frozen": dispatch.frozen,
                 "work_closed": dispatch.work_closed,
                 "termination": dispatch.termination.to_dict(),
+                "effective_deadline_at": format_time(dispatch.effective_at),
             }
 
     def live_ids(self) -> list[str]:
@@ -1040,6 +1314,66 @@ def _tool_counts(tools: list[ToolRow], alive: set[str] | None) -> dict[str, int]
             for tool in tools
         ),
         "failed": sum(tool.state == TOOL_FAILED for tool in tools),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _Extension:
+    """An extension message: the decision, the dispatch, the deadline replaced and the new
+    one (D30)."""
+
+    dispatch_id: str
+    decision_id: str
+    old_deadline: datetime
+    new_deadline: datetime
+
+    @property
+    def old_ns(self) -> int:
+        return to_unix_ns(self.old_deadline)
+
+    @property
+    def new_ns(self) -> int:
+        return to_unix_ns(self.new_deadline)
+
+    @classmethod
+    def parse(cls, payload: Mapping[str, Any]) -> _Extension:
+        what = "the extension"
+        require_exact_keys(payload, EXTENSION_KEYS, what)
+        extension = cls(
+            read_uuid(payload, "dispatch_id", what),
+            read_uuid(payload, "decision_id", what),
+            read_time(payload, "old_deadline", what),
+            read_time(payload, "new_deadline", what),
+        )
+        if extension.new_deadline <= extension.old_deadline:
+            raise ValueError("the new deadline must be later than the one it replaces")
+        return extension
+
+    def fields(self) -> dict[str, str]:
+        return {
+            "decision_id": self.decision_id,
+            "old_deadline": format_time(self.old_deadline),
+            "new_deadline": format_time(self.new_deadline),
+        }
+
+    def same_as(self, record: Mapping[str, Any]) -> bool:
+        return record.get("old_deadline") == format_time(self.old_deadline) and record.get(
+            "new_deadline"
+        ) == format_time(self.new_deadline)
+
+
+def _stored_extension(row: DispatchRow, decision_id: str) -> dict[str, Any]:
+    """What an earlier incarnation's record holds for an extension (prepared, committed or
+    nothing), for the host's reconciliation by decision id."""
+    found = row.document.get("extensions")
+    records = [item for item in found if isinstance(item, dict)] if isinstance(found, list) else []
+    record = next((item for item in records if item.get("decision_id") == decision_id), None)
+    return {
+        "decision_id": decision_id,
+        "state": None if record is None else record.get("state"),
+        "dispatch": _stored_summary(row),
+        "effective_deadline_at": row.document.get("effective_deadline_at")
+        or row.document.get("deadline_at"),
     }
 
 
