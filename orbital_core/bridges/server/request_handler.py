@@ -28,6 +28,7 @@ from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.utils import is_uuid
 from orbital_core.bridges.server.errors import ExecutorRefusalError
+from orbital_core.bridges.server.executor_store_schema import ExecutorStoreError
 from orbital_core.bridges.server.json_request_handler import (
     JsonHttpServer,
     JsonRequestHandler,
@@ -81,6 +82,13 @@ class ExecutorRequestHandler(JsonRequestHandler):
             return self._route(request)
         except ExecutorRefusalError as refusal:
             raise RequestError(refusal.status, refusal.code, str(refusal)) from None
+        except ExecutorStoreError as exc:
+            # A failed write refuses the operation whole (section 8.6): nothing applied.
+            raise RequestError(
+                503,
+                ErrorCode.STORAGE_UNAVAILABLE,
+                f"The executor's record failed ({exc}); nothing was applied.",
+            ) from None
 
     def _route(self, request: Request) -> Reply:
         executor = self.executor
