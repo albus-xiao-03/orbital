@@ -130,6 +130,9 @@ class HostService:
                 transition_id=row.transition_id,
             )
         self._upkeep()
+        # Section 6.6: what the previous epoch left past event 1 is reconciled from the
+        # launcher's record before the servers take anything.
+        authority.resume_transitions()
         self._agent = AgentServer(
             (config.agent_host, config.agent_port),
             authority,
