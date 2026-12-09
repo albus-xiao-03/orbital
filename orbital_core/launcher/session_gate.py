@@ -9,7 +9,7 @@ network; whatever a decision needs beyond the launcher's own state (suspending t
 at the exec service) runs after the answer.
 
 :class:`DispatchGate` holds one dispatch's gate state and its rules (the start and prompt
-gates, an activation's context; session and configuration changes come in Phase 5):
+gates, an activation's context, configuration and working-directory changes):
 
 - ``SessionStart`` records ``session_id``, ``source`` and ``transcript_path``. It is allowed
   only for the dispatch's target with the expected source (``startup`` for a creation,
@@ -28,8 +28,18 @@ gates, an activation's context; session and configuration changes come in Phase 
   the managed settings exclude was loaded anyway.
 - ``PreToolUse`` and ``PostToolUse`` record each call (tool, ``tool_use_id``, the input's
   digest, the prompt id) and block once new work is closed or for another session.
-  ``PreCompact`` blocks outside the authorized session or once new work is closed. The other
-  events are recorded only.
+  ``PreCompact`` blocks outside the authorized session or once new work is closed.
+- ``ConfigChange``: any change of Claude Code's configuration during the session is
+  unauthorized; it closes new work and the launcher freezes the process (``config_changed``,
+  which the host holds). The answer blocks the change where the CLI lets a hook block it.
+- ``CwdChanged`` and ``WorktreeCreate``: a working directory outside the project tree (the
+  payload's ``cwd``, and the worktree's or new directory's path where the CLI sends one) closes
+  new work and the launcher freezes the process (``cwd_outside_tree``); so a linked worktree
+  must live inside the project tree, as Claude Code's own under ``.claude/worktrees/`` do.
+  Inside it they are recorded.
+- ``SubagentStart`` and ``SubagentStop`` are recorded, with whether they name the dispatch's
+  session: the caller is a process of the dispatch's cgroup, so a subagent they report runs
+  inside the supervised process. The other events are recorded only.
 
 Every rule reads the launcher's records, never the agent's word: a hook's payload is
 evidence of what the CLI reports, compared with what the launcher holds.
@@ -72,22 +82,34 @@ PRE_TOOL_USE = "PreToolUse"
 POST_TOOL_USE = "PostToolUse"
 PRE_COMPACT = "PreCompact"
 INSTRUCTIONS_LOADED = "InstructionsLoaded"
+CONFIG_CHANGE = "ConfigChange"
+CWD_CHANGED = "CwdChanged"
+WORKTREE_CREATE = "WorktreeCreate"
+SUBAGENT_START = "SubagentStart"
+SUBAGENT_STOP = "SubagentStop"
 RECORDED_EVENTS = frozenset(
     {
         INSTRUCTIONS_LOADED,
         "SessionEnd",
         "Stop",
         "StopFailure",
-        "SubagentStart",
-        "SubagentStop",
-        "ConfigChange",
-        "CwdChanged",
-        "WorktreeCreate",
+        SUBAGENT_START,
+        SUBAGENT_STOP,
         "Notification",
     }
 )
 TOOL_EVENTS = frozenset({PRE_TOOL_USE, POST_TOOL_USE})
-EVENTS = frozenset({SESSION_START, USER_PROMPT_SUBMIT, PRE_COMPACT}) | TOOL_EVENTS | RECORDED_EVENTS
+DIRECTORY_EVENTS = frozenset({CWD_CHANGED, WORKTREE_CREATE})
+EVENTS = (
+    frozenset({SESSION_START, USER_PROMPT_SUBMIT, PRE_COMPACT, CONFIG_CHANGE})
+    | TOOL_EVENTS
+    | DIRECTORY_EVENTS
+    | RECORDED_EVENTS
+)
+# The payload's fields that can name a working directory: ``cwd`` is every hook's; the others
+# are read only where the CLI sends them.
+DIRECTORY_FIELDS = ("cwd", "new_cwd", "worktree_path", "path")
+SUBAGENT_EVENTS = frozenset({SUBAGENT_START, SUBAGENT_STOP})
 
 SOURCE_STARTUP = "startup"
 SOURCE_RESUME = "resume"
@@ -418,6 +440,50 @@ class DispatchGate:
         detail["reason"] = reason
         return reason is None, detail
 
+    # --- ConfigChange, CwdChanged, WorktreeCreate ----------------------------------------------
+
+    def config_change(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Section 5.7: a configuration change during the session is never authorized; it
+        closes new work (the launcher freezes the process). The record, never the file."""
+        file_path = payload.get("file_path")
+        detail: dict[str, Any] = {
+            "session_id": _text(payload.get("session_id")),
+            "source": _short(payload.get("source")),
+            "file_sha256": None if not isinstance(file_path, str) else _digest(file_path),
+            "allowed": False,
+            "reason": "a configuration change during the session",
+        }
+        self.close("config_changed")
+        return detail
+
+    def working_directory(
+        self, event: str, payload: Mapping[str, Any], project_root: Path
+    ) -> tuple[bool, dict[str, Any]]:
+        """Section 5.7: a working directory outside the project tree closes new work (the
+        launcher freezes the process); inside it, the event is recorded. Each field is
+        resolved, so a link inside the tree that leads out of it is outside."""
+        outside = [
+            name
+            for name in DIRECTORY_FIELDS
+            if isinstance(payload.get(name), str) and not _inside(str(payload[name]), project_root)
+        ]
+        detail = {
+            **event_detail(event, payload),
+            "outside": outside,
+            "allowed": not outside,
+            "reason": f"{', '.join(outside)} outside the project tree" if outside else None,
+        }
+        if outside:
+            self.close("cwd_outside_tree")
+        return not outside, detail
+
+    def subagent(self, event: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """A subagent's start or stop: recorded with whether it names the dispatch's session
+        (its tools are the tool rule's: another session's are blocked)."""
+        detail = event_detail(event, payload)
+        detail["under_session"] = detail["session_id"] == self.target
+        return detail
+
     def compaction(self, payload: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
         session_id = _text(payload.get("session_id"))
         reason = None
@@ -455,6 +521,24 @@ def event_detail(event: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(cwd, str):
         detail["cwd_sha256"] = hashlib.sha256(cwd.encode("utf-8")).hexdigest()
     return detail
+
+
+def _short(value: object) -> str | None:
+    """A short name from a payload (at most 200 characters), else ``None``."""
+    return value if isinstance(value, str) and len(value) <= 200 else None
+
+
+def _inside(directory: str, project_root: Path) -> bool:
+    """Whether *directory* (absolute) lies in the project tree once resolved."""
+    path = Path(directory)
+    if not path.is_absolute():
+        return False
+    try:
+        resolved = path.resolve()
+        root = project_root.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return resolved == root or root in resolved.parents
 
 
 def _text(value: object) -> str | None:
