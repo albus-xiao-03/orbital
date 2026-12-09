@@ -15,33 +15,25 @@ from orbital_core.bridges.utils import (
     join_path,
 )
 from orbital_core.host.authority_store import AuthorityStore
-from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkError, LinkFacts
+from orbital_core.host.launcher_link import CheckedLink
+from orbital_core.host.utils import HostClock, LinkClient, LinkError
 
 
-class ExecutorLink(ComponentLink):
+class ExecutorLink(CheckedLink):
     """Hello, lease, the tool commands and the executor's state, as the host keeps them.
 
     Every command is recorded with the link's next sequence number and the executor's epoch
     before it is sent (intent before effect, section 8.6); a lost answer is asked for by the
     command's id before anything else is sent. A command carries token digests only, never a
-    token.
+    token. Its record is evidence only (section 8.6: a restored executor store can show an
+    earlier sequence although a later command ran), so its hello is checked only for a
+    command the host has no record of (row 6).
     """
 
-    def __init__(self, client: LinkClient, clock: HostClock, store: AuthorityStore) -> None:
-        super().__init__("executor", EXECUTOR_PREFIX, client, clock)
-        self._store = store
+    RECORD_CHECKED = False
 
-    def hello(self) -> LinkFacts:
-        facts = super().hello()
-        with self._store.transaction():
-            self._store.update_link(
-                "executor",
-                instance_id=facts.instance_id,
-                epoch=facts.epoch,
-                at=utc_now(),
-                document=facts.document,
-            )
-        return facts
+    def __init__(self, client: LinkClient, clock: HostClock, store: AuthorityStore) -> None:
+        super().__init__("executor", EXECUTOR_PREFIX, client, clock, store)
 
     @property
     def tools_available(self) -> bool:
@@ -54,6 +46,7 @@ class ExecutorLink(ComponentLink):
         self, kind: ExecutorCommandKind, payload: dict[str, Any]
     ) -> tuple[ExecutorCommand, CommandReceipt | None]:
         """Record and send one command; the receipt is ``None`` when the answer was lost."""
+        self._refuse_if_failed()
         facts = self.facts if self.facts is not None else self.hello()
         command_id = new_id()
         stamp = HostClockStamp.from_dict(self.clock_stamp())
