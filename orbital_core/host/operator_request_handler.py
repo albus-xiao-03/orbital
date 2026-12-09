@@ -42,13 +42,17 @@ from orbital_core.bridges.utils import (
     path_segments,
 )
 from orbital_core.host.decision_verifier import MAX_DOCUMENT_BYTES
-from orbital_core.host.session_authority import AuthorityError, SessionAuthority
-from orbital_core.host.utils import unix_peer_uid
+from orbital_core.host.session_authority import SessionAuthority
+from orbital_core.host.utils import AuthorityError, unix_peer_uid
 
 if TYPE_CHECKING:
     from orbital_core.host.operator_server import OperatorServer
 
 MAX_PAGE = 500
+# The task routes this socket adds (section 6.6): the deadline as the host shows it, and an
+# independent instrument's evidence of an effect after it.
+TASK_DEADLINE = "deadline"
+TASK_INSTRUMENT_EVIDENCE = "instrument-evidence"
 
 
 class OperatorRequestHandler(JsonRequestHandler):
@@ -113,7 +117,11 @@ class OperatorRequestHandler(JsonRequestHandler):
             task = request.query_value("task")
             if not is_task_id(task) or task is None:
                 raise RequestError(400, ErrorCode.INVALID_REQUEST, "task must be a task id.")
-            return Reply(200, authority.extension_document(task))
+            order = {
+                name: request.query_value(name)
+                for name in ("to", "decision_id", "decided_by", "approval_expires")
+            }
+            return Reply(200, authority.extension_document(task, order))
         if path == DECISION_DOCUMENTS_PATH:
             self.require_method(request, "POST")
             return Reply(200, authority.issue_document(request.json()))
@@ -137,6 +145,12 @@ class OperatorRequestHandler(JsonRequestHandler):
         if task is not None and len(task) == 1:
             self.require_method(request, "GET")
             return Reply(200, authority.task(_id(task[0], "task")).to_dict())
+        if task is not None and len(task) == 2 and task[1] == TASK_DEADLINE:
+            self.require_method(request, "GET")
+            return Reply(200, authority.deadline_document(_id(task[0], "task")))
+        if task is not None and len(task) == 2 and task[1] == TASK_INSTRUMENT_EVIDENCE:
+            self.require_method(request, "POST")
+            return Reply(200, authority.instrument_evidence(_id(task[0], "task"), request.json()))
         found = path_segments(path, OPERATOR_REQUESTS_PATH + "/")
         if found is not None and len(found) == 1:
             self.require_method(request, "GET")
