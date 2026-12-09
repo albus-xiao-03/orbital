@@ -129,6 +129,37 @@ class CommandRow:
 
 
 @dataclass(frozen=True, slots=True)
+class DrainRow:
+    """A's drain (D33): the authority to end A bound to a transition, as the host recorded it
+    and as the launcher's evidence settles it. *document* keeps the incarnation and writer
+    generation it is bound to, the commands sent for it, the launcher's outcome and the
+    evidence that released its hold."""
+
+    drain_id: str
+    transition_id: str
+    session_id: str
+    state: str
+    created_at: datetime
+    updated_at: datetime
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionRow:
+    """An extension (section 6.6, D30) as the host recorded and followed it. *outcome* is the
+    task's ``ExtensionOutcome``; *document* keeps both deadlines, the epoch it was recorded
+    under, whether it was sent, the commands sent for it, the launcher's record, the exec
+    service's answers to the relay and each side's facts."""
+
+    decision_id: str
+    task_id: str
+    dispatch_id: str
+    outcome: str
+    recorded_at: datetime
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class TimelineEntry:
     seq: int
     at: datetime
@@ -165,6 +196,29 @@ def _time(text: str | None) -> datetime | None:
 
 def _required_time(text: str) -> datetime:
     return parse_time(text, "a stored time")
+
+
+def _drain_row(row: Any) -> DrainRow:
+    return DrainRow(
+        drain_id=row[0],
+        transition_id=row[1],
+        session_id=row[2],
+        state=row[3],
+        created_at=_required_time(row[4]),
+        updated_at=_required_time(row[5]),
+        document=_load(row[6]),
+    )
+
+
+def _extension_row(row: Any) -> ExtensionRow:
+    return ExtensionRow(
+        decision_id=row[0],
+        task_id=row[1],
+        dispatch_id=row[2],
+        outcome=row[3],
+        recorded_at=_required_time(row[4]),
+        document=_load(row[5]),
+    )
 
 
 class AuthorityStore:
@@ -814,6 +868,98 @@ class AuthorityStore:
     def open_holds(self) -> list[RecoveryHold]:
         rows = self._all("SELECT document FROM holds WHERE is_open = 1 ORDER BY opened_at, rowid")
         return [RecoveryHold.from_dict(_load(row[0])) for row in rows]
+
+    def holds_of(self, transition_id: str) -> list[RecoveryHold]:
+        """Every hold naming *transition_id*, open or released, oldest first."""
+        rows = self._all(
+            "SELECT document FROM holds WHERE document LIKE ? ORDER BY opened_at, rowid",
+            (f'%"transition_id":"{transition_id}"%',),
+        )
+        found = [RecoveryHold.from_dict(_load(row[0])) for row in rows]
+        return [hold for hold in found if hold.transition_id == transition_id]
+
+    # --- drains (D33) ----------------------------------------------------------------------
+
+    def put_drain(self, drain: DrainRow) -> None:
+        self._execute(
+            "INSERT INTO drains (drain_id, transition_id, session_id, state, created_at, "
+            "updated_at, document) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (drain_id) DO "
+            "UPDATE SET state = excluded.state, updated_at = excluded.updated_at, "
+            "document = excluded.document",
+            (
+                drain.drain_id,
+                drain.transition_id,
+                drain.session_id,
+                drain.state,
+                format_time(drain.created_at),
+                format_time(drain.updated_at),
+                _dump(drain.document),
+            ),
+        )
+
+    def drain(self, drain_id: str) -> DrainRow | None:
+        row = self._one(
+            "SELECT drain_id, transition_id, session_id, state, created_at, updated_at, "
+            "document FROM drains WHERE drain_id = ?",
+            (drain_id,),
+        )
+        return None if row is None else _drain_row(row)
+
+    def drains_of(self, transition_id: str) -> list[DrainRow]:
+        """Every drain recorded for *transition_id*, oldest first."""
+        rows = self._all(
+            "SELECT drain_id, transition_id, session_id, state, created_at, updated_at, "
+            "document FROM drains WHERE transition_id = ? ORDER BY created_at, rowid",
+            (transition_id,),
+        )
+        return [_drain_row(row) for row in rows]
+
+    # --- extensions (section 6.6, D30) ---------------------------------------------------
+
+    def put_extension(self, extension: ExtensionRow) -> None:
+        """Insert or update an extension's row; its task, dispatch and time recorded stay."""
+        self._execute(
+            "INSERT INTO extensions (decision_id, task_id, dispatch_id, outcome, recorded_at, "
+            "document) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (decision_id) DO UPDATE SET outcome = excluded.outcome, "
+            "document = excluded.document",
+            (
+                extension.decision_id,
+                extension.task_id,
+                extension.dispatch_id,
+                extension.outcome,
+                format_time(extension.recorded_at),
+                _dump(extension.document),
+            ),
+        )
+
+    def extension(self, decision_id: str) -> ExtensionRow | None:
+        row = self._one(
+            "SELECT decision_id, task_id, dispatch_id, outcome, recorded_at, document "
+            "FROM extensions WHERE decision_id = ?",
+            (decision_id,),
+        )
+        return None if row is None else _extension_row(row)
+
+    def extensions_of(self, task_id: str) -> list[ExtensionRow]:
+        """Every extension recorded for *task_id*, oldest first."""
+        rows = self._all(
+            "SELECT decision_id, task_id, dispatch_id, outcome, recorded_at, document "
+            "FROM extensions WHERE task_id = ? "
+            "ORDER BY recorded_at, rowid",
+            (task_id,),
+        )
+        return [_extension_row(row) for row in rows]
+
+    def extensions_in(self, outcome: str) -> list[ExtensionRow]:
+        """Every extension whose outcome is *outcome*, oldest first."""
+        rows = self._all(
+            "SELECT decision_id, task_id, dispatch_id, outcome, recorded_at, document "
+            "FROM extensions WHERE outcome = ? "
+            "ORDER BY recorded_at, rowid",
+            (outcome,),
+        )
+        return [_extension_row(row) for row in rows]
 
     # --- links and commands --------------------------------------------------------------
 
