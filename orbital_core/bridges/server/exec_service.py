@@ -12,7 +12,9 @@ D17, D18, D29).
   ``message``).
 - ``POST /e1/control`` with ``Authorization: Bearer <control token>``: one operation of the
   launcher's, ``{"v": 1, "op", "dispatch_id"}`` (``suspend_token``, ``freeze_tools``,
-  ``terminate_tools``, ``root_ended``), answered with the dispatch's state.
+  ``terminate_tools``, ``root_ended``), answered with the dispatch's state; an extension's
+  ``deadline_prepare`` and ``deadline_commit`` also carry ``decision_id``, ``old_deadline`` and
+  ``new_deadline`` (D30), answered with ``prepared`` or ``adopted`` and the reason.
 
 Both tokens are per dispatch, and reach the executor only as digests (``open_tools``); the
 executor key authorizes nothing here. A connection that closes before ``exit`` ends its
@@ -41,12 +43,17 @@ from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.utils import is_uuid
 from orbital_core.bridges.server.errors import ExecutorRefusalError
 from orbital_core.bridges.server.json_request_handler import parse_content_length
-from orbital_core.bridges.server.task_supervisor import DispatchTools, TaskSupervisor
+from orbital_core.bridges.server.task_supervisor import (
+    EXTENSION_OPERATIONS,
+    DispatchTools,
+    TaskSupervisor,
+)
 from orbital_core.bridges.server.utils import EXECUTOR_SERVICE, bearer_token
 from orbital_core.bridges.utils import EXEC_PREFIX, decode_json_object, join_path
 
 RUN_PATH = join_path(EXEC_PREFIX, "run")
 CONTROL_PATH = join_path(EXEC_PREFIX, "control")
+EXTENSION_FIELDS = frozenset({"decision_id", "old_deadline", "new_deadline"})
 PROTOCOL_VERSION = 1
 NDJSON_CONTENT_TYPE = "application/x-ndjson"
 JSON_CONTENT_TYPE = "application/json; charset=utf-8"
@@ -263,17 +270,26 @@ class ExecRequestHandler(BaseHTTPRequestHandler):
         version = document.get("v")
         operation = document.get("op")
         dispatch_id = document.get("dispatch_id")
+        allowed = {"v", "op", "dispatch_id"}
+        if operation in EXTENSION_OPERATIONS:
+            allowed |= EXTENSION_FIELDS
         if (
             isinstance(version, bool)
             or version != PROTOCOL_VERSION
             or not isinstance(operation, str)
             or not is_uuid(dispatch_id)
-            or set(document) - {"v", "op", "dispatch_id"}
+            or set(document) - allowed
         ):
             raise ExecutorRefusalError(
-                400, ErrorCode.INVALID_REQUEST, "A control request is {v: 1, op, dispatch_id}."
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "A control request is {v: 1, op, dispatch_id}; an extension's also carries "
+                "decision_id, old_deadline and new_deadline.",
             )
-        answer = self.exec_server.supervisor.control(token, operation, str(dispatch_id))
+        fields = {key: document[key] for key in EXTENSION_FIELDS if key in document}
+        answer = self.exec_server.supervisor.control(
+            token, operation, str(dispatch_id), fields or None
+        )
         self._json(200, {"v": PROTOCOL_VERSION, **answer})
 
     def _json(self, status: int, document: Mapping[str, Any]) -> None:
