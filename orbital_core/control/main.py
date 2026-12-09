@@ -17,12 +17,14 @@ from orbital_core.control import (
     deadline_command,
     decide_command,
     engagement_command,
+    history_command,
     launcher_command,
     recover_command,
     requests_command,
     select_command,
     sessions_command,
     status_command,
+    timeline_command,
     transition_command,
 )
 from orbital_core.control.control_client import ControlClient, ControlError
@@ -54,6 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     transition_command.register(commands)
     launcher_command.register(commands)
     recover_command.register(commands)
+    history_command.register(commands)
+    timeline_command.register(commands)
     return parser
 
 
