@@ -109,7 +109,7 @@ from orbital_core.bridges.models.launcher_command import (
     LauncherCommandKind,
     ReceiptState,
 )
-from orbital_core.bridges.models.operator_decision import OperatorDecision
+from orbital_core.bridges.models.operator_decision import DecisionOperation, OperatorDecision
 from orbital_core.bridges.models.time_bound import (
     KEPT_MEASUREMENTS,
     BoundedInstant,
@@ -154,6 +154,7 @@ from orbital_core.launcher.history_chain import (
     STATE_PINNED,
     STATE_PRESERVED,
     TrustedHead,
+    adopted_document,
     history_problem,
     pinned_document,
     preserved_document,
@@ -235,6 +236,9 @@ KIND_TRANSITION = "transition"
 KIND_DRAIN = "drain"
 KIND_EXTENSION = "extension"
 KIND_QUARANTINE = "quarantine"
+# An id the host's reconciliation read found never opened (section 8.6): never opened after.
+KIND_TOMBSTONE = "tombstone"
+STATE_NEVER_OPENED = "never_opened"
 NOT_RECEIVED = "not_received"
 MAX_DISPATCH_RECORDS = 500
 HASH_CHUNK = 1024 * 1024
@@ -264,6 +268,8 @@ PROMPT_FAILED = "write_failed"
 HANDED_OVER = (PROMPT_WRITING, PROMPT_WRITTEN, PROMPT_FAILED)
 
 START_KEYS = frozenset({"dispatch_id", "prompt", "exec_token", "control_token"})
+# A close_dispatch that carries your signed adoption (section 8.4 step 8).
+ADOPTION_KEYS = frozenset({"dispatch_id", "adoption", "signature"})
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,128}")
 LAUNCH_ARGS = (
     "-p",
@@ -1030,6 +1036,7 @@ class LauncherService:
             },
             "last_command_sequence": store.last_sequence(),
             "last_record_sequence": store.last_record_sequence(),
+            "store": store.condition(),
         }
 
     def lease(self, document: Mapping[str, Any]) -> dict[str, Any]:
@@ -1049,15 +1056,13 @@ class LauncherService:
                 "A lease needs authorization_epoch and host_instance_id.",
             )
         stamp = _stamp(document.get("clock"))
+        store = self._require_store()
         with self._guard:
             self._observe(stamp)
             previous = self._lease
-            self._lease = {
-                "authorization_epoch": authorization_epoch,
-                "host_instance_id": host_instance,
-                "at": format_time(utc_now()),
-            }
             if previous is None or previous["authorization_epoch"] != authorization_epoch:
+                # Recorded before it is held: a lease whose epoch the record cannot show is
+                # refused (storage_unavailable), the earlier one kept.
                 self._append(
                     "host_epoch",
                     detail={
@@ -1066,11 +1071,18 @@ class LauncherService:
                         "previous": None if previous is None else previous["authorization_epoch"],
                     },
                 )
+            self._lease = {
+                "authorization_epoch": authorization_epoch,
+                "host_instance_id": host_instance,
+                "at": format_time(utc_now()),
+            }
         return {
             "boot_ns": self._boot(),
             "epoch": self.epoch,
             "accepted": True,
             "time_bound": self._time_summary(),
+            # Section 8.6, disk pressure: whether the record can be written, probed.
+            "store": store.probe(),
         }
 
     # --- /l1/commands --------------------------------------------------------------------------
@@ -1169,6 +1181,15 @@ class LauncherService:
         except ValueError as exc:
             return _receipt(
                 command, ReceiptState.REFUSED, "invalid_payload", {"message": str(exc)}
+            ), None
+        if store.get(KIND_TOMBSTONE, grant.dispatch_id) is not None:
+            # The host reconciled this id as never opened (section 8.6): an opening still in
+            # flight then is refused, so no dispatch opens behind the host's back.
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "dispatch_tombstoned",
+                {"dispatch_id": grant.dispatch_id},
             ), None
         existing = store.get(KIND_DISPATCH, grant.dispatch_id)
         if existing is not None:
@@ -1296,6 +1317,8 @@ class LauncherService:
         store = self._require_store()
         payload = command.payload
         dispatch_id = payload.get("dispatch_id")
+        if set(payload) == ADOPTION_KEYS and is_uuid(dispatch_id):
+            return self._close_adopted(command, str(dispatch_id))
         if set(payload) != {"dispatch_id"} or not is_uuid(dispatch_id):
             return _receipt(
                 command,
@@ -1328,6 +1351,138 @@ class LauncherService:
                 detail={"command_id": command.command_id},
             )
             self._retire_unresolved(existing)
+
+        return _receipt(command, ReceiptState.APPLIED, None, detail), effect
+
+    def _close_adopted(
+        self, command: LauncherCommand, dispatch_id: str
+    ) -> tuple[CommandReceipt, _Effect | None]:
+        """``close_dispatch`` with your signed adoption (section 8.4 step 8, ``--as adopt``):
+        an activation left uncertain closes without quarantine, and its session's trusted
+        head is re-pinned at the transcript as it now is, what the attempt may have added
+        included, as the decision you signed shows it. Refused with nothing changed unless
+        the signature verifies, the decision is of the current authorization epoch and
+        selects exactly that session at exactly the transcript's current head, and the
+        attempt is an activation whose process ended unadmitted, its delivery unknown. Once
+        closed, a repeat is applied only if the session holds the head adopted."""
+        store = self._require_store()
+        existing = store.get(KIND_DISPATCH, dispatch_id)
+        if existing is None:
+            return _receipt(
+                command, ReceiptState.REFUSED, "dispatch_unknown", {"dispatch_id": dispatch_id}
+            ), None
+        payload = command.payload
+        try:
+            raw = decode_base64(payload.get("adoption"), "the adoption", limit=MAX_DECISION_BYTES)
+            checked = check_signed_decision(
+                raw,
+                str(payload.get("signature") or ""),
+                trusted_signers=self.config.trusted_signers_path,
+                ssh_keygen=self.config.ssh_keygen,
+                now=self._host_now(),
+                skew=timedelta(seconds=self.config.clock_skew_seconds),
+            )
+            grant = DispatchGrant.from_dict(existing.document.get("grant"))
+        except DecisionCheckError as exc:
+            return _refused(command, exc.code, exc.message), None
+        except ValueError as exc:
+            return _refused(command, ErrorCode.DECISION_INVALID, str(exc)), None
+        decision = checked.decision
+        lease = self._lease
+        if lease is None or lease["authorization_epoch"] != decision.authorization_epoch:
+            return _refused(
+                command,
+                ErrorCode.EPOCH_SUPERSEDED,
+                f"the adoption belongs to authorization epoch {decision.authorization_epoch}, "
+                "not the current one",
+            ), None
+        problem = adoption_problem(decision, grant, existing.document)
+        if problem is not None:
+            return _refused(command, ErrorCode.DECISION_MISMATCH, problem), None
+        with self._runs_lock:
+            run = self._runs.get(dispatch_id)
+        if (run is not None and run.live) or self._session_process(grant.session_id):
+            return _refused(
+                command, ErrorCode.SESSION_UNAVAILABLE, "a process still holds the session"
+            ), None
+        try:
+            home = self.config.run_user_home()
+            head = transcript_head(
+                transcript_path(home, str(self.config.project_root), grant.session_id)
+            )
+        except (OSError, ValueError) as exc:
+            return _refused(
+                command, ErrorCode.SESSION_UNAVAILABLE, f"the transcript cannot be read: {exc}"
+            ), None
+        signed = decision.context.history if decision.context is not None else None
+        if (
+            head is None
+            or signed is None
+            or (head.sha256, head.through) != (signed.sha256, signed.through)
+        ):
+            return _refused(
+                command,
+                ErrorCode.HISTORY_MISMATCH,
+                "the transcript is not at the head your adoption pins",
+            ), None
+        detail = {
+            "dispatch_id": dispatch_id,
+            "state": STATE_CLOSED,
+            "adopted_by": decision.decision_id,
+        }
+        if existing.state == STATE_CLOSED:
+            trusted = TrustedHead.from_row(store.get(KIND_SESSION, grant.session_id))
+            if (
+                trusted is not None
+                and trusted.covers(head)
+                and trusted.history.kind is HistoryKind.PINNED_AT_ENROLLMENT
+            ):
+                return _receipt(command, ReceiptState.APPLIED, None, detail), None
+            return _refused(
+                command,
+                ErrorCode.HISTORY_MISMATCH,
+                "the attempt was closed before, what it added not adopted",
+            ), None
+        now = utc_now()
+
+        def effect() -> None:
+            with store.transaction():
+                current = store.get(KIND_DISPATCH, existing.object_id)
+                document = dict(existing.document if current is None else current.document)
+                document["closed_at"] = format_time(now)
+                document["closed_by"] = command.command_id
+                document["state_at_close"] = existing.state if current is None else current.state
+                document["adopted_by"] = decision.decision_id
+                store.put(KIND_DISPATCH, existing.object_id, STATE_CLOSED, document, now)
+                previous = store.get(KIND_SESSION, grant.session_id)
+                pinned = adopted_document(previous, head, dispatch_id, decision.decision_id, now)
+                store.put(KIND_SESSION, grant.session_id, STATE_PINNED, pinned, now)
+            self._append(
+                "dispatch_closed",
+                dispatch_id=dispatch_id,
+                transition_id=grant.transition_id,
+                detail={"command_id": command.command_id, "adopted_by": decision.decision_id},
+            )
+            self._append(
+                "session_adopted",
+                dispatch_id=dispatch_id,
+                transition_id=grant.transition_id,
+                session_id=grant.session_id,
+                detail={
+                    "decision_id": decision.decision_id,
+                    "kind": HistoryKind.PINNED_AT_ENROLLMENT.value,
+                    "sha256": head.sha256,
+                    "through": head.through,
+                    "bytes": head.size,
+                    "entries": head.entries,
+                },
+            )
+            self.log.info(
+                "session %s adopted as it is (decision %s, attempt %s)",
+                grant.session_id,
+                decision.decision_id,
+                dispatch_id,
+            )
 
         return _receipt(command, ReceiptState.APPLIED, None, detail), effect
 
@@ -3662,14 +3817,41 @@ class LauncherService:
 
     # --- reads ---------------------------------------------------------------------------------
 
-    def dispatch_document(self, dispatch_id: str) -> dict[str, Any]:
+    def dispatch_document(self, dispatch_id: str, *, reconcile: bool = False) -> dict[str, Any]:
+        """``GET /l1/dispatches/<id>``. With *reconcile*, the host's reconciliation read
+        (section 8.6): under the command guard, so no opening interleaves, an id never opened
+        is tombstoned in the same transaction and answered ``never_opened``; an opening of it
+        still in flight is refused from then on. A plain read never writes: it shows a
+        tombstone that exists, and answers 404 for an id it does not know."""
         store = self._require_store()
-        row = store.get(KIND_DISPATCH, dispatch_id)
+        row: ObjectRow | None
+        if reconcile:
+            now = utc_now()
+            with self._guard, store.transaction():
+                row, created = store.read_or_tombstone(
+                    KIND_DISPATCH,
+                    dispatch_id,
+                    tombstone_kind=KIND_TOMBSTONE,
+                    state=STATE_NEVER_OPENED,
+                    document={"dispatch_id": dispatch_id, "tombstoned_at": format_time(now)},
+                    at=now,
+                )
+                if created:
+                    self._append("dispatch_tombstoned", dispatch_id=dispatch_id)
+        else:
+            row = store.get(KIND_DISPATCH, dispatch_id) or store.get(KIND_TOMBSTONE, dispatch_id)
         if row is None:
             raise LauncherRefusalError(
                 404, ErrorCode.INVALID_REQUEST, f"No dispatch with id {dispatch_id} was opened."
             )
         records = store.records(dispatch_id=dispatch_id, limit=MAX_DISPATCH_RECORDS)
+        if row.kind == KIND_TOMBSTONE:
+            # Never opened: the tombstone and its record, no grant to show.
+            return {
+                "boot_ns": self._boot(),
+                "dispatch": row.to_dict(),
+                "records": [record.to_dict() for record in records],
+            }
         return {
             "boot_ns": self._boot(),
             "dispatch": _public(row),
@@ -3725,9 +3907,15 @@ class LauncherService:
             "last_sequence": store.last_record_sequence(),
         }
 
-    def context_document(self, session_id: str | None) -> dict[str, Any]:
+    def context_document(self, session_id: str | None, *, as_is: bool = False) -> dict[str, Any]:
         """What a session would load beyond the brief and Claude Code's own system prompt,
-        and, for an existing session, its history head (section 6.4)."""
+        and, for an existing session, its history head (section 6.4); *as_is*, the head of
+        its transcript as it is, for an adoption's document (:meth:`_session_as_is`)."""
+        session: dict[str, Any] | None = None
+        if session_id is not None and as_is:
+            session = self._session_as_is(session_id)
+        elif session_id is not None:
+            session = self._session_context(session_id)
         settings, _ = self._settings()
         records, _ = self._qualification(settings)
         builtin = next(
@@ -3757,7 +3945,53 @@ class LauncherService:
             "output_style": "default",
             "managed_hooks": MANAGED_HOOKS,
             "added_context": [],
-            "session": None if session_id is None else self._session_context(session_id),
+            "session": session,
+        }
+
+    def _session_as_is(self, session_id: str) -> dict[str, Any]:
+        """Session *session_id*'s transcript as it is, for an adoption's document (section
+        8.4 step 8): its head as ``pinned_at_enrollment``, what an attempt left uncertain may
+        have added included, beside the trusted head the record holds. A read only: nothing
+        is pinned until your signed adoption reaches the launcher (``close_dispatch``)."""
+        store = self._require_store()
+        try:
+            home = self.config.run_user_home()
+        except ValueError as exc:
+            raise LauncherRefusalError(503, ErrorCode.SESSION_UNAVAILABLE, f"{exc}.") from None
+        path = transcript_path(home, str(self.config.project_root), session_id)
+        process = self._session_process(session_id)
+        with self._guard:
+            trusted = TrustedHead.from_row(store.get(KIND_SESSION, session_id))
+            try:
+                info: os.stat_result | None = path.lstat()
+            except FileNotFoundError:
+                info = None
+            except OSError as exc:
+                raise LauncherRefusalError(
+                    503, ErrorCode.SESSION_UNAVAILABLE, f"The transcript cannot be read: {exc}."
+                ) from None
+            if info is not None and not stat.S_ISREG(info.st_mode):
+                raise LauncherRefusalError(
+                    503, ErrorCode.SESSION_UNAVAILABLE, "The transcript is not a regular file."
+                )
+            try:
+                head = None if info is None else transcript_head(path)
+            except (OSError, ValueError) as exc:
+                raise LauncherRefusalError(
+                    503, ErrorCode.SESSION_UNAVAILABLE, f"The transcript cannot be read: {exc}."
+                ) from None
+        history = (
+            None
+            if head is None
+            else HistoryHead(HistoryKind.PINNED_AT_ENROLLMENT, head.sha256, head.through)
+        )
+        return {
+            "session_id": session_id,
+            "present": head is not None,
+            "history": None if history is None else history.to_dict(),
+            "trusted": None if trusted is None else trusted.history.to_dict(),
+            "process": process,
+            "as_is": True,
         }
 
     def _session_context(self, session_id: str) -> dict[str, Any]:
@@ -4340,6 +4574,37 @@ def _drain_applied_receipt(command_id: str, record: Mapping[str, Any]) -> dict[s
     return CommandReceipt(
         command_id, LauncherCommandKind.DRAIN_SESSION.value, ReceiptState.APPLIED, None, detail
     ).to_dict()
+
+
+def adoption_problem(
+    decision: OperatorDecision, grant: DispatchGrant, document: Mapping[str, Any]
+) -> str | None:
+    """Why your signed *decision* does not adopt the uncertain attempt of *grant* (section
+    8.4 step 8), or ``None``; *document* is the attempt's dispatch record."""
+    if (
+        decision.operation is not DecisionOperation.SELECT_EXISTING
+        or decision.verdict is not DecisionVerdict.APPROVE
+    ):
+        return "the decision is not an approved selection of an existing session"
+    target = decision.target
+    if target is None or target.fresh or target.session_id != grant.session_id:
+        return "the decision does not select the attempt's session"
+    history = None if decision.context is None else decision.context.history
+    if history is None or history.kind is not HistoryKind.PINNED_AT_ENROLLMENT:
+        return "the decision pins no history of the transcript as it is"
+    if not grant.is_activation:
+        return "the dispatch is not an activation"
+    outcome = document.get("outcome")
+    if not isinstance(outcome, Mapping):
+        return "the attempt has no recorded outcome"
+    if outcome.get("admitted") is True or outcome.get("delivery") != DeliveryOutcome.UNKNOWN:
+        return "the attempt's delivery is not unknown"
+    return None
+
+
+def _refused(command: LauncherCommand, code: ErrorCode, message: str) -> CommandReceipt:
+    """A refusal receipt with the code as its reason."""
+    return _receipt(command, ReceiptState.REFUSED, code.value, {"message": message})
 
 
 def _receipt(
