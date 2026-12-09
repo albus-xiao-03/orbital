@@ -2,7 +2,8 @@
 
 A decision is checked before anything acts on it, and the first failing check is the answer:
 
-1. a known ``decision_id`` returns the stored response (identical bytes only);
+1. a known ``decision_id`` returns the stored response (identical bytes only), unless a host
+   restart superseded that decision, whose bytes are then refused (``epoch_superseded``);
 2. the document version is implemented and it has no unknown field (``decision_unsupported``);
 3. ``authorization_epoch`` is the current epoch (``epoch_superseded``);
 4. the signature verifies for ``decided_by`` in namespace ``orbital-decision@v1``, trusted as
@@ -49,6 +50,8 @@ from orbital_core.host.authority_store import AuthorityStore, DecisionRow, Issue
 
 MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
 DEFAULT_SKEW = timedelta(seconds=300)
+# A recorded decision's state once a host restart superseded it (section 6.6).
+SUPERSEDED_STATE = "superseded"
 # The operations whose document needs the target's existing history (section 6.4).
 _EXISTING_TARGET = {DecisionOperation.SWITCH, DecisionOperation.SELECT_EXISTING}
 _FRESH_TARGET = {DecisionOperation.CREATE, DecisionOperation.CREATE_AND_SELECT}
@@ -275,6 +278,19 @@ class DecisionVerifier:
 
     @staticmethod
     def _match_request(decision: OperatorDecision, request: SessionRequest) -> None:
+        if decision.operation is DecisionOperation.CANCEL_DEFERRED:
+            # A cancellation carries no brief or purpose: it names its request and the
+            # transition that request's approval opened, in the request's engagement (D4-9).
+            if (decision.engagement_id, decision.transition_id) != (
+                request.engagement_id,
+                request.transition_id,
+            ):
+                raise DecisionRefusedError(
+                    ErrorCode.DECISION_MISMATCH,
+                    f"the cancellation does not match request {request.request_id}'s engagement "
+                    "and approved transition",
+                )
+            return
         mismatches = []
         expected_kind = _REQUEST_KINDS.get(decision.operation)
         if expected_kind is not None and request.kind is not expected_kind:
@@ -331,11 +347,19 @@ class DecisionVerifier:
 
 
 def _known(decision_id: str, raw: bytes, store: AuthorityStore) -> Replay | None:
-    """Step 1: the stored response of a recorded decision with these exact bytes."""
+    """Step 1: the stored response of a recorded decision with these exact bytes. A decision a
+    host restart superseded (section 6.6) is not answered as applied: its bytes belong to an
+    earlier epoch, and its request answers again under a new document."""
     stored = store.decision(decision_id)
     if stored is None:
         return None
     if stored.document == raw:
+        if stored.state == SUPERSEDED_STATE:
+            raise DecisionRefusedError(
+                ErrorCode.EPOCH_SUPERSEDED,
+                "the decision was superseded when the host service restarted; fetch a new "
+                "document for its request and sign it",
+            )
         return Replay(stored.response)
     raise DecisionRefusedError(
         ErrorCode.DECISION_INVALID,
