@@ -5,8 +5,9 @@ carries the epoch it was issued in, and a document from another epoch is refused
 (``epoch_superseded``), so a document prepared before a restart is signed again. A decision
 recorded but not yet applied when the epoch ends is superseded: one that has not reached the
 authority to end A (event 2) is closed here, and its request, if it answered one, returns to
-``pending``. One that reached that authority is left to the reconciliation of the launcher's
-record (section 6.6's four cases), which runs before anything new is decided.
+``pending`` with a new request expiry. One that reached that authority is left to the
+reconciliation of the launcher's record (section 6.6's four cases, the transition
+coordinator's), which runs before anything new is decided.
 """
 
 from __future__ import annotations
@@ -15,10 +16,12 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from orbital_core.bridges.models.request_state import RequestState
+from orbital_core.bridges.models.selection_transition import SelectionTransition
+from orbital_core.bridges.models.session_request import SessionRequest
 from orbital_core.bridges.models.transition_event import TransitionClosure, TransitionEvent
 from orbital_core.bridges.models.utils import is_epoch, new_id
 from orbital_core.host.authority_store import AuthorityStore
-from orbital_core.host.utils import new_epoch
+from orbital_core.host.utils import REQUEST_LIFETIME, new_epoch
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,10 +71,9 @@ def begin_epoch(
 def supersede_unapplied(store: AuthorityStore, epoch: str, at: datetime) -> list[str]:
     """Close every open transition still at ``decision_verified`` as ``superseded``.
 
-    Its decision is marked superseded, and a request it answered returns to ``pending`` with
-    the decision and the transition listed as superseded (section 6.3), so a new document gets
-    a new transition id and, by default, the superseded decision's cutoff. Returns the ids of
-    the superseded decisions. Call it inside a transaction.
+    Its decision is marked superseded, and a request it answered returns to ``pending``
+    (:func:`return_to_pending`). Returns the ids of the superseded decisions. Call it inside a
+    transaction.
     """
     superseded: list[str] = []
     for transition in store.open_transitions():
@@ -83,24 +85,7 @@ def supersede_unapplied(store: AuthorityStore, epoch: str, at: datetime) -> list
         store.update_transition(closed, {"reason": "epoch_superseded", "epoch": epoch})
         store.set_decision_state(transition.decision_id, "superseded")
         superseded.append(transition.decision_id)
-        if transition.request_id is not None:
-            request = store.request(transition.request_id)
-            if request is not None and request.state is RequestState.APPROVED:
-                store.put_request(
-                    request.with_state(
-                        RequestState.PENDING,
-                        transition_id=None,
-                        decision_id=None,
-                        superseded_decision_ids=(
-                            *request.superseded_decision_ids,
-                            transition.decision_id,
-                        ),
-                        earlier_transition_ids=(
-                            *request.earlier_transition_ids,
-                            transition.transition_id,
-                        ),
-                    )
-                )
+        return_to_pending(store, transition, at)
         store.record(
             "decision_superseded",
             at,
@@ -109,3 +94,33 @@ def supersede_unapplied(store: AuthorityStore, epoch: str, at: datetime) -> list
             detail={"transition_id": transition.transition_id, "request_id": transition.request_id},
         )
     return superseded
+
+
+def return_to_pending(
+    store: AuthorityStore, transition: SelectionTransition, at: datetime
+) -> SessionRequest | None:
+    """Return the request a superseded transition answered to ``pending`` (sections 6.3 and
+    6.6): with a new request expiry, and the decision and the transition listed as superseded,
+    so a new document gets a new transition id and, by default, the superseded decision's
+    cutoff. ``None`` when the transition answered no request still approved for it. Call it
+    inside a transaction.
+    """
+    if transition.request_id is None:
+        return None
+    request = store.request(transition.request_id)
+    if (
+        request is None
+        or request.state is not RequestState.APPROVED
+        or request.transition_id != transition.transition_id
+    ):
+        return None
+    pending = request.with_state(
+        RequestState.PENDING,
+        transition_id=None,
+        decision_id=None,
+        request_expires_at=at + REQUEST_LIFETIME,
+        superseded_decision_ids=(*request.superseded_decision_ids, transition.decision_id),
+        earlier_transition_ids=(*request.earlier_transition_ids, transition.transition_id),
+    )
+    store.put_request(pending)
+    return pending
