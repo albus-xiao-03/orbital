@@ -29,6 +29,7 @@ from orbital_core.host.host_config import HostConfig
 from orbital_core.host.host_lock import HostLock
 from orbital_core.host.launcher_link import LauncherLink
 from orbital_core.host.operator_server import OperatorServer
+from orbital_core.host.recovery_reconciler import ReconcilingAuthority
 from orbital_core.host.session_authority import SessionAuthority
 from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkError
 
@@ -112,7 +113,7 @@ class HostService:
             store,
         )
         self._links = [launcher, executor, relay]
-        authority = SessionAuthority(
+        authority = ReconcilingAuthority(
             store,
             epoch,
             verifier,
@@ -130,8 +131,10 @@ class HostService:
                 transition_id=row.transition_id,
             )
         self._upkeep()
-        # Section 6.6: what the previous epoch left past event 1 is reconciled from the
-        # launcher's record before the servers take anything.
+        # Sections 6.6 and 8.6: what the previous epoch left (past event 1, and every
+        # dispatch it carried) is reconciled from the launcher's record before the servers
+        # take anything; a restore of the store detected at the first hello applies 6.6's
+        # restore rule.
         authority.resume_transitions()
         self._agent = AgentServer(
             (config.agent_host, config.agent_port),
@@ -211,6 +214,10 @@ class HostService:
         for thread in self._threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=10)
+        if self._authority is not None:
+            # Every dispatcher ends at its next step, before the store closes; what they
+            # carried stays as recorded, for the next start to reconcile (section 8.6).
+            self._authority.close()
         self._close()
         self._stopped.set()
 
@@ -266,5 +273,8 @@ class HostService:
             if link.name in self._reported_down:
                 self._reported_down.discard(link.name)
                 self.log.info("the %s link is up", link.name)
+        # Section 8.6, disk pressure: the host's own store probed, as each component
+        # probes its own at the lease.
+        authority.store.probe()
         if authority.store.unreported_attestation_uses():
             authority.report_attestations()
