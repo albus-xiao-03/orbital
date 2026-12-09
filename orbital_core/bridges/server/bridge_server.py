@@ -35,6 +35,7 @@ from typing import Any
 from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
 from orbital_core.bridges.auth.nonce_cache import NonceCache
 from orbital_core.bridges.executor.claude_code_executor import ClaudeCodeExecutor
+from orbital_core.bridges.executor.process_inspector import KnownPrograms, ProcessInspector
 from orbital_core.bridges.executor.process_runner import ProcessRunner
 from orbital_core.bridges.executor.utils.claude_code_executor import ToolUser
 from orbital_core.bridges.executor.utils.process_runner import boot_id, set_child_subreaper
@@ -219,6 +220,8 @@ class BridgeServer:
             user = ToolUser.lookup(config.tool_user)
         except ValueError as exc:
             raise ExecutorStartError(str(exc)) from None
+        if config.tool_home is not None:
+            user = ToolUser(user.name, user.uid, user.gid, user.groups, config.tool_home)
         try:
             shell = shutil.which(config.worker_shell, path=config.tool_path)
         except ValueError:
@@ -257,6 +260,12 @@ class BridgeServer:
             boot_clock=self._boot_clock,
             clock=self._clock,
             log=self.log,
+            inspector=ProcessInspector(
+                KnownPrograms(config.tool_path),
+                tool_uid=user.uid,
+                tool_path=config.tool_path,
+                config_dir=user.home / ".claude",
+            ),
         )
         self._supervisor = supervisor
         lost = supervisor.reconcile(swept)
@@ -460,7 +469,11 @@ class BridgeServer:
             "shell": self._shell,
             "lease": self._lease,
             "time_bound": self._time_summary(),
-            "tools": {"available": open_ok, "dispatches": supervisor.live_ids()},
+            "tools": {
+                "available": open_ok and not supervisor.foreign_running,
+                "dispatches": supervisor.live_ids(),
+            },
+            "claude_processes": supervisor.claude_processes(),
             "last_command_sequence": registry.last_sequence(),
             "last_record_sequence": registry.last_record_sequence(),
         }
