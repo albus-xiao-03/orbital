@@ -13,10 +13,14 @@ Codex's requests (``create_and_select`` and ``switch``) are validated and record
 input, a create reserving its fresh session's id; one is open at a time, and it closes on your
 answer, its withdrawal, its expiry or a change of the selection it starts from (sections 6.3 and
 8.3). Decisions applied here: ``engagement_create``, ``engagement_close``, ``credential_rotate``,
-the denial of a request, and the consumption of an approved ``select_existing``, ``create``,
+the denial of a request, the consumption of an approved ``select_existing``, ``create``,
 ``create_and_select`` or ``switch`` (its event 1: the transition is recorded at
-``decision_verified`` and waits, a fresh target's id reserved; the selection stays as it is). A
-task is validated and taken in (its attestation consumed and bound to it); its dispatcher then
+``decision_verified``, a fresh target's id reserved; :class:`TransitionCoordinator` carries
+it from there to its commit or its closure, section 8.4), ``cancel_deferred`` (a transition
+still waiting for the authority to end A), ``recover_resolve`` (an ``activation_uncertain``
+hold, discarded) and ``extend_deadline`` (a running task's deadline, carried to the launcher
+and the exec service by a thread of its own, section 6.6). A task is validated and taken in
+(its attestation consumed and bound to it); its dispatcher then
 carries it through its capacity step, its commitment, the executor's ``open_tools`` and the
 launcher's ``open_dispatch`` and ``start``, follows the launcher's record to its settlement,
 closes the dispatch at both and releases the slot once termination is verified (sections 8.1 and
@@ -25,13 +29,13 @@ closes the dispatch at both and releases the slot once termination is verified (
 
 from __future__ import annotations
 
-import hashlib
+import json
 import logging
 import secrets
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, Self
 
@@ -61,6 +65,7 @@ from orbital_core.bridges.models.executor_command import ExecutorCommandKind
 from orbital_core.bridges.models.hold_kind import HoldKind
 from orbital_core.bridges.models.launcher_command import (
     CommandReceipt,
+    LauncherCommand,
     LauncherCommandKind,
     ReceiptState,
 )
@@ -70,6 +75,7 @@ from orbital_core.bridges.models.operator_decision import (
     DecisionSource,
     DecisionTarget,
     EngagementSpec,
+    ExtensionSpec,
     FirstTask,
     OperatorDecision,
 )
@@ -87,12 +93,17 @@ from orbital_core.bridges.models.selection_transition import SelectionTransition
 from orbital_core.bridges.models.session_request import SessionRequest
 from orbital_core.bridges.models.session_state import SessionState
 from orbital_core.bridges.models.task_record import (
+    DeadlineExtension,
+    EndpointEnforcement,
+    EnforcementState,
+    ExtensionOutcome,
     TaskOrigin,
     TaskRecord,
     Termination,
     TerminationState,
 )
 from orbital_core.bridges.models.task_status import TaskStatus
+from orbital_core.bridges.models.time_bound import BoundedInstant, to_unix_ns
 from orbital_core.bridges.models.transition_event import TransitionClosure, TransitionEvent
 from orbital_core.bridges.models.transition_kind import TransitionKind
 from orbital_core.bridges.models.utils import (
@@ -115,6 +126,8 @@ from orbital_core.host.authority_store import (
     AuthorityStore,
     CredentialRow,
     DecisionRow,
+    DrainRow,
+    ExtensionRow,
     IssuedDocument,
     SelectionRow,
     StorageUnavailableError,
@@ -132,7 +145,24 @@ from orbital_core.host.decision_verifier import (
 )
 from orbital_core.host.executor_link import ExecutorLink
 from orbital_core.host.launcher_link import LauncherLink
-from orbital_core.host.utils import LinkError, new_credential
+from orbital_core.host.transition_coordinator import (
+    TransitionCoordinator,
+    check_resolution,
+    is_waiting,
+)
+from orbital_core.host.utils import (
+    COMMAND_BUDGET_SECONDS,
+    DISPATCH_POLL_SECONDS,
+    REQUEST_LIFETIME,
+    TOKEN_BYTES,
+    AuthorityError,
+    DispatchRun,
+    HeldError,
+    LinkError,
+    StoppingError,
+    new_credential,
+    token_digest,
+)
 
 LOG = logging.getLogger("orbital.host.authority")
 
@@ -145,7 +175,7 @@ DEFAULT_PURPOSE = "selected by the operator"
 MAX_LIST = 500
 DELEGATE = "delegate"
 # Codex's requests (section 7.5): the attested command of each kind, and the operation of the
-# decision answering it; a pending request expires 900 s after it was recorded (D13).
+# decision answering it.
 PROPOSE_OPERATIONS = {
     RequestKind.CREATE_AND_SELECT: "propose create",
     RequestKind.SWITCH: "propose switch",
@@ -155,7 +185,6 @@ REQUEST_OPERATIONS = {
     RequestKind.CREATE_AND_SELECT: DecisionOperation.CREATE_AND_SELECT,
     RequestKind.SWITCH: DecisionOperation.SWITCH,
 }
-REQUEST_LIFETIME = timedelta(seconds=900)
 # The attested form reads the brief from its here-document: the one positional argument is "-".
 ATTESTED_ARGUMENTS = ("-",)
 # The relay's answers to a consumption report that a retry cannot change (404, 409).
@@ -164,13 +193,27 @@ FINAL_REPORT_REFUSALS = frozenset({404, 409})
 # (input_reserved_prefix; section 8.2 step 3). The launcher's release check applies the same
 # rule; Phase F's F-1 lists any other prefix.
 RESERVED_PREFIXES = ("/",)
-# The dispatcher (sections 8.1 and 8.2): how often it asks, how long it waits for a link at the
-# commitment, how long it asks for a command's lost answer; tokens of 32 random bytes.
-DISPATCH_POLL_SECONDS = 0.5
+# How long the dispatcher waits for a link at the commitment (section 8.1 step 3).
 LINK_WAIT_SECONDS = 5.0
-COMMAND_BUDGET_SECONDS = 30.0
-TOKEN_BYTES = 32
 WAITING_STATES = frozenset({DispatchState.ACCEPTED, DispatchState.DEFERRED})
+# An extension applies to a task whose process the launcher started (section 6.6).
+EXTENSION_RUNNING = frozenset({DispatchState.LAUNCHED, DispatchState.RUNNING})
+# The launcher's record of an extension, once final: its one outcome (D30).
+EXTENSION_FINAL = {
+    "applied": ExtensionOutcome.APPLIED,
+    "refused": ExtensionOutcome.REFUSED,
+    "not_propagated": ExtensionOutcome.NOT_PROPAGATED,
+}
+# The host's relay of a prepare is a copy (the launcher's own exchange decides): tried this long.
+PREPARE_RELAY_SECONDS = 5.0
+# The launcher's deadline action, by its cause; the exec service's freeze at a deadline.
+LAUNCHER_DEADLINE_CAUSES = frozenset({"deadline", "time_basis_stepped", "time_bound_lost"})
+WORKER_DEADLINE_CAUSES = frozenset({"deadline", "launcher_freeze", "time_bound_lost"})
+RECORD_PAGE = 500
+RECORD_PAGES = 40
+# What an independent instrument can report (section 6.6's two failures kept apart).
+BREACH_EFFECTS = frozenset({"write", "submission"})
+INSTRUMENT_EFFECTS = BREACH_EFFECTS | {"response"}
 # The launcher's records that end a dispatch's process, its launch, or (at a launcher's
 # restart) the dispatch a previous incarnation ran.
 ENDED_RECORDS = frozenset({"process_ended", "launch_failed", "dispatch_lost"})
@@ -184,28 +227,6 @@ FAILED_CLOSURES = frozenset(
         TransitionClosure.UNKNOWN,
     }
 )
-
-
-class AuthorityError(Exception):
-    """A refusal: *code*, whose HTTP status the handlers answer with, and *message*.
-
-    *reason* refines ``server_busy`` (``working``, ``draining``, ``transition_pending``, ...);
-    ``/v2/`` documents carry it, ``/v1/`` documents never do.
-    """
-
-    def __init__(
-        self,
-        code: ErrorCode,
-        message: str,
-        *,
-        task_id: str | None = None,
-        reason: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.task_id = task_id
-        self.reason = reason
 
 
 class CoordinatorKey(MessageAuthenticator):
@@ -486,40 +507,7 @@ class _Applied:
     key_changed: bool = False
 
 
-class _StoppingError(Exception):
-    """The host stops dispatching: the dispatch stays as recorded."""
-
-
-class _HeldError(Exception):
-    """A hold was opened: the dispatch waits for reconciliation (section 8.6)."""
-
-
-@dataclass(slots=True)
-class _Run:
-    """One dispatch as its dispatcher carries it. The prompt and both tokens live only here,
-    from the commitment until the launcher answered ``start``; the host never stores a token."""
-
-    task_id: str
-    dispatch_id: str
-    grant: DispatchGrant
-    prompt: bytes | None
-    exec_token: str | None
-    control_token: str | None
-    exec_digest: str
-    control_digest: str
-    tools_maybe_open: bool = False
-    dispatch_maybe_open: bool = False
-    process_possible: bool = False
-    start_unconfirmed: bool = False
-    launch_empty: bool = True
-    launcher_seq: int = 0
-    running: bool = False
-    admitted: bool = False
-    leftovers_noted: bool = False
-    holds: set[str] = field(default_factory=set)
-
-
-class SessionAuthority:
+class SessionAuthority(TransitionCoordinator):
     """The host's authority: one lock over the store's engagements, selections and tasks."""
 
     def __init__(
@@ -554,6 +542,8 @@ class SessionAuthority:
         self._closing = threading.Event()
         # R2's capacity step (section 8.1 step 2), empty in R1a; fixtures hold it.
         self.capacity_step: Callable[[TaskRecord], None] = _no_capacity
+        # Called with X right before 2a's transaction, no lock held; fixtures hold it.
+        self.before_authority: Callable[[SelectionTransition], None] = _no_authority_hook
         self._reload_key()
 
     @property
@@ -710,6 +700,8 @@ class SessionAuthority:
         return {
             "transition": transition.to_dict(),
             "events": self._store.transition_events(transition_id),
+            "drains": [_drain_view(row) for row in self._store.drains_of(transition_id)],
+            "holds": [hold.to_dict() for hold in self._store.holds_of(transition_id)],
         }
 
     def requests_document(self, state: str | None, limit: int) -> dict[str, Any]:
@@ -925,6 +917,8 @@ class SessionAuthority:
         refusal = working.state.task_refusal
         if refusal is not None or selection is None:
             code, reason = refusal if refusal is not None else (ErrorCode.NO_SELECTION, None)
+            if working.state is WorkingState.HELD:
+                reason = working.reason
             raise AuthorityError(code, _refusal_message(working), task_id=task_id, reason=reason)
         # 7. The links are up and the CLI mode is qualified.
         self._require_links(bound=bound, task_id=task_id)
@@ -1411,10 +1405,10 @@ class SessionAuthority:
     def _refresh_requests(self, now: datetime) -> None:
         """Close the open request that time or the selection has ended (section 6.3, D13): a
         pending one past its expiry (``expired``) or whose source selection is no longer current
-        (``stale``); an approved one whose transition still waits at ``decision_verified``,
-        once its signed cutoff (``cutoff_passed``) or its approval's expiry (``expired``) has
-        passed, its transition closed with it. Called under the lock; a store that cannot be
-        written leaves it for the next call."""
+        (``stale``); an approved one whose transition still waits for the authority to end A
+        (``is_waiting``), once its signed cutoff (``cutoff_passed``) or its approval's expiry
+        (``expired``) has passed, its transition closed with it. Called under the lock; a
+        store that cannot be written leaves it for the next call."""
         engagement = self._store.open_engagement()
         if engagement is None:
             return
@@ -1445,7 +1439,7 @@ class SessionAuthority:
         if request.state is not RequestState.APPROVED or request.transition_id is None:
             return None
         transition = self._store.transition(request.transition_id)
-        if transition is None or transition.event is not TransitionEvent.DECISION_VERIFIED:
+        if transition is None or not is_waiting(transition):
             return None
         decision = self._recorded_decision(request.decision_id)
         if decision is None or decision.first_task is None:
@@ -1466,12 +1460,12 @@ class SessionAuthority:
         closure: TransitionClosure = TransitionClosure.CANCELLED,
         **changes: Any,
     ) -> SessionRequest:
-        """Close an open request in *state*: its transition, if it still waits at
-        ``decision_verified``, with *closure*, and a create's reserved session id retired
-        (D31). Call it in a transaction."""
+        """Close an open request in *state*: its transition, if it still waits for the
+        authority to end A (``is_waiting``), with *closure*, and a create's reserved session
+        id retired (D31). Call it in a transaction."""
         if request.state is RequestState.APPROVED and request.transition_id is not None:
             transition = self._store.transition(request.transition_id)
-            if transition is not None and transition.event is TransitionEvent.DECISION_VERIFIED:
+            if transition is not None and is_waiting(transition):
                 self._close_transition(transition, closure, now, reason)
         if request.new_session_id is not None:
             reserved = self._store.session(request.new_session_id)
@@ -1554,6 +1548,10 @@ class SessionAuthority:
                 return self._issue_select(order, decision_id, decided_by)
             case DecisionOperation.CREATE:
                 return self._issue_create(order, decision_id, decided_by)
+            case DecisionOperation.CANCEL_DEFERRED:
+                return self._issue_cancel(order, decision_id, decided_by)
+            case DecisionOperation.RECOVER_RESOLVE:
+                return self._issue_resolve(order, decision_id, decided_by)
         raise AuthorityError(
             ErrorCode.DECISION_UNSUPPORTED,
             f"A {operation} document is not available from this host service yet.",
@@ -1671,13 +1669,37 @@ class SessionAuthority:
                 return superseded.first_task.execution_cutoff_at
         return timedelta(seconds=request.execution_timeout_seconds)
 
-    def extension_document(self, task_id: str) -> dict[str, Any]:
-        """``GET /v2/operator/decision-documents/extension``: not available yet."""
-        self.task(task_id)
-        raise AuthorityError(
-            ErrorCode.DECISION_UNSUPPORTED,
-            "Extending a deadline is not available from this host service yet.",
-        )
+    def extension_document(self, task_id: str, order: Mapping[str, Any]) -> dict[str, Any]:
+        """``GET /v2/operator/decision-documents/extension?task=&to=``: the canonical
+        ``extend_deadline`` for a running task, recorded as issued (section 6.6): the task's
+        dispatch, the deadline it has now (the one you saw) and ``to``, the new one. The
+        approval expires by default 30 minutes from now, never after ``to`` (not capped at the
+        current deadline, so a signature arriving after it is refused ``deadline_passed``, as
+        section 6.6 names it). An extension section 6.6 would refuse is refused here already."""
+        decision_id, decided_by = _order_identity(order)
+        to = _order_time(order.get("to"), "to")
+        with self._lock:
+            now = self._now()
+            task = self.task(task_id)
+            dispatch_id, deadline = self._extension_refusal(task, None, now)
+            if to <= deadline:
+                raise AuthorityError(
+                    ErrorCode.INVALID_REQUEST,
+                    f"to must be later than the task's deadline, {format_time(deadline)}.",
+                    task_id=task_id,
+                )
+            decision = OperatorDecision(
+                decision_id=decision_id,
+                operation=DecisionOperation.EXTEND_DEADLINE,
+                verdict=DecisionVerdict.APPROVE,
+                engagement_id=task.engagement_id,
+                authorization_epoch=self._epoch.value,
+                approval_expires_at=_approval_time(order, now, to),
+                decided_by=decided_by,
+                decided_at=now,
+                extension=ExtensionSpec(task_id, dispatch_id, deadline, to),
+            )
+            return self._render(decision, now)
 
     def _issue_engagement_create(
         self, order: Mapping[str, Any], decision_id: str, decided_by: str
@@ -1743,6 +1765,92 @@ class SessionAuthority:
                     approval_expires_at=approval,
                     decided_by=decided_by,
                     decided_at=now,
+                ),
+                now,
+            )
+
+    def _issue_cancel(
+        self, order: Mapping[str, Any], decision_id: str, decided_by: str
+    ) -> dict[str, Any]:
+        """``cancel_deferred``'s document (D4-9): it names the request and its approved
+        transition while that transition waits for the authority to end its source. After the
+        authority nothing is issued (``transition_pending``): the drain stands, and the abort is
+        the control."""
+        request_id = _order_text(order, "request_id")
+        if not is_uuid(request_id):
+            raise AuthorityError(ErrorCode.INVALID_REQUEST, "request_id must be a canonical UUID.")
+        with self._lock:
+            now = self._now()
+            self._refresh_requests(now)
+            request = self._store.request(request_id)
+            if request is None:
+                raise AuthorityError(
+                    ErrorCode.REQUEST_NOT_FOUND, f"No request with id {request_id} is known."
+                )
+            transition = (
+                None
+                if request.transition_id is None
+                else self._store.transition(request.transition_id)
+            )
+            if (
+                request.state is not RequestState.APPROVED
+                or transition is None
+                or not transition.is_open
+            ):
+                raise AuthorityError(
+                    ErrorCode.REQUEST_NOT_PENDING,
+                    f"Request {request_id} has no approved change waiting "
+                    f"(it is {request.state.value}).",
+                )
+            if not is_waiting(transition):
+                raise AuthorityError(
+                    ErrorCode.TRANSITION_PENDING,
+                    f"Transition {transition.transition_id} holds the authority to end its "
+                    f"source ({transition.event.value}); the drain stands. Abort the "
+                    "transition instead (orbital-control transition abort).",
+                )
+            return self._render(
+                OperatorDecision(
+                    decision_id=decision_id,
+                    operation=DecisionOperation.CANCEL_DEFERRED,
+                    verdict=DecisionVerdict.APPROVE,
+                    engagement_id=request.engagement_id,
+                    authorization_epoch=self._epoch.value,
+                    approval_expires_at=_approval_time(order, now, None),
+                    decided_by=decided_by,
+                    decided_at=now,
+                    request_id=request_id,
+                    transition_id=transition.transition_id,
+                ),
+                now,
+            )
+
+    def _issue_resolve(
+        self, order: Mapping[str, Any], decision_id: str, decided_by: str
+    ) -> dict[str, Any]:
+        """``recover_resolve``'s document: the hold and your resolution. This release resolves
+        an ``activation_uncertain`` hold as ``discard`` (section 8.4 step 8, D4-10); ``adopt``
+        and the other holds come with the recovery of a later phase."""
+        hold_id = _order_text(order, "hold_id")
+        resolution = _order_text(order, "resolution")
+        if not is_uuid(hold_id):
+            raise AuthorityError(ErrorCode.INVALID_REQUEST, "hold_id must be a canonical UUID.")
+        check_resolution(resolution)
+        with self._lock:
+            now = self._now()
+            _, transition = self._uncertain_hold(hold_id)
+            return self._render(
+                OperatorDecision(
+                    decision_id=decision_id,
+                    operation=DecisionOperation.RECOVER_RESOLVE,
+                    verdict=DecisionVerdict.APPROVE,
+                    engagement_id=transition.engagement_id,
+                    authorization_epoch=self._epoch.value,
+                    approval_expires_at=_approval_time(order, now, None),
+                    decided_by=decided_by,
+                    decided_at=now,
+                    hold_id=hold_id,
+                    resolution=resolution,
                 ),
                 now,
             )
@@ -1903,6 +2011,9 @@ class SessionAuthority:
                 ErrorCode.PAYLOAD_TOO_LARGE,
                 f"The document would exceed {MAX_DOCUMENT_BYTES} bytes.",
             )
+        # A transition's document reserves its id (never reused); a cancellation only names
+        # the approved X it cancels, so its row reserves nothing.
+        reserved = decision.transition_id if decision.operation.is_transition else None
         with self._store.transaction():
             self._store.insert_issued(
                 IssuedDocument(
@@ -1910,7 +2021,7 @@ class SessionAuthority:
                     operation=decision.operation.value,
                     epoch=self._epoch.value,
                     request_id=decision.request_id,
-                    transition_id=decision.transition_id,
+                    transition_id=reserved,
                     issued_at=now,
                     document=raw,
                 )
@@ -1975,6 +2086,13 @@ class SessionAuthority:
                 ErrorCode.INVALID_REQUEST, f"This route takes a signed {only} document only."
             )
         qualified = self._launcher.qualified()
+        if first.decision.operation is DecisionOperation.RECOVER_RESOLVE:
+            # Reconciliation by X comes first (section 8.4 step 8), before the lock.
+            try:
+                self._reconcile_resolution(first.decision)
+            except AuthorityError as exc:
+                self._record_refusal(raw, exc.code)
+                raise
         with self._lock:
             self._refresh_requests(self._now())
             try:
@@ -1989,6 +2107,11 @@ class SessionAuthority:
                 return applied.response
             if applied.key_changed:
                 self._reload_key()
+        self.drive_transitions()
+        if first.decision.operation is DecisionOperation.EXTEND_DEADLINE:
+            self._begin_extension(first.decision.decision_id)
+        if first.decision.operation is DecisionOperation.RECOVER_RESOLVE:
+            self._retire_discarded(applied.stored)
         return applied.shown
 
     def _apply_checked(self, first: AuthenticatedDecision, qualified: bool) -> _Applied | Replay:
@@ -2050,6 +2173,12 @@ class SessionAuthority:
                 return self._apply_create(decision, now)
             case DecisionOperation.CREATE_AND_SELECT | DecisionOperation.SWITCH:
                 return self._apply_request(decision, now)
+            case DecisionOperation.CANCEL_DEFERRED:
+                return self._apply_cancel(decision, now)
+            case DecisionOperation.EXTEND_DEADLINE:
+                return self._apply_extend(decision, now)
+            case DecisionOperation.RECOVER_RESOLVE:
+                return self._apply_resolve(decision, now)
         raise AuthorityError(
             ErrorCode.DECISION_UNSUPPORTED,
             f"A {decision.operation} decision is not applied by this host service yet.",
@@ -2455,6 +2584,688 @@ class SessionAuthority:
         stored["request"] = approved.summary()
         return _Applied(stored, stored, "verified")
 
+    def _apply_cancel(self, decision: OperatorDecision, now: datetime) -> _Applied:
+        """``cancel_deferred`` (D4-9): the approved transition closes ``cancelled`` with its
+        request while it waits for the authority to end A; after that the drain stands."""
+        closed = self._cancel_waiting(decision, now)
+        stored = _decision_answer(decision, "cancelled")
+        stored["transition"] = closed.to_dict()
+        request = None if closed.request_id is None else self._store.request(closed.request_id)
+        if request is not None:
+            stored["request"] = request.summary()
+        return _Applied(stored, stored, "cancelled")
+
+    def _apply_resolve(self, decision: OperatorDecision, now: datetime) -> _Applied:
+        """``recover_resolve`` (section 8.4 step 8): an ``activation_uncertain`` hold resolved
+        ``discard`` (D4-10). The previous selection is kept and X closes ``discarded``, its
+        delivery staying ``unknown``; a fresh target's id is retired, an existing one kept; the
+        hold is released by this decision. The launcher then retires the attempt's dispatch,
+        an existing target's additions quarantined (D31)."""
+        closed = self._discard_uncertain(decision, now)
+        stored = _decision_answer(decision, "discarded")
+        stored["hold_id"] = decision.hold_id
+        stored["transition"] = closed.to_dict()
+        return _Applied(stored, stored, "discarded")
+
+    # --- extensions (section 6.6, D30) ---------------------------------------------------------
+
+    def _extension_refusal(
+        self, task: TaskRecord, spec: ExtensionSpec | None, now: datetime
+    ) -> tuple[str, datetime]:
+        """Section 6.6's refusals, in its order, raised: the task running, the dispatch and
+        the deadline you saw its current ones, that deadline not passed by the host's clock
+        (synchronized, or "passed" means nothing), and no other extension of the task still
+        unknown. Returns the task's dispatch id and deadline."""
+        dispatch_id = task.dispatch_id
+        deadline = task.deadline_at
+        if (
+            task.is_settled
+            or task.dispatch_state not in EXTENSION_RUNNING
+            or dispatch_id is None
+            or deadline is None
+        ):
+            raise AuthorityError(
+                ErrorCode.STALE_DECISION,
+                f"Task {task.task_id} is not running (it is {task.dispatch_state.value}); "
+                "nothing was extended.",
+                task_id=task.task_id,
+                reason="task_not_running",
+            )
+        if spec is not None and spec.dispatch_id != dispatch_id:
+            raise AuthorityError(
+                ErrorCode.STALE_DECISION,
+                f"The extension names dispatch {spec.dispatch_id}, not the task's {dispatch_id}.",
+                task_id=task.task_id,
+                reason="dispatch_mismatch",
+            )
+        if spec is not None and spec.deadline_seen != deadline:
+            raise AuthorityError(
+                ErrorCode.STALE_DECISION,
+                f"The deadline you saw, {format_time(spec.deadline_seen)}, is not the task's "
+                f"current one, {format_time(deadline)}; nothing was extended.",
+                task_id=task.task_id,
+                reason="stale_deadline",
+            )
+        if not self._synchronized():
+            raise AuthorityError(
+                ErrorCode.TIME_BOUND_UNAVAILABLE,
+                "The host's clock is not synchronized, so it cannot tell whether the deadline "
+                "passed; nothing was extended.",
+                task_id=task.task_id,
+            )
+        if now >= deadline:
+            raise AuthorityError(
+                ErrorCode.DEADLINE_PASSED,
+                f"The deadline {format_time(deadline)} has passed by the host's clock; nothing "
+                "was extended.",
+                task_id=task.task_id,
+            )
+        for row in self._store.extensions_of(task.task_id):
+            if row.outcome == ExtensionOutcome.SENT.value:
+                raise AuthorityError(
+                    ErrorCode.EXTENSION_PENDING,
+                    f"Extension {row.decision_id} of the task is still unknown; one at a time.",
+                    task_id=task.task_id,
+                )
+        return dispatch_id, deadline
+
+    def _apply_extend(self, decision: OperatorDecision, now: datetime) -> _Applied:
+        """``extend_deadline`` by section 6.6's rules: recorded ``sent`` on the task and in its
+        own row, in the decision's transaction. The follower, started once the lock is
+        released, carries it to the launcher's one outcome; nothing here moves a deadline."""
+        spec = decision.extension
+        if spec is None:
+            raise AuthorityError(ErrorCode.DECISION_INVALID, "The document carries no extension.")
+        task = self.task(spec.task_id)
+        if task.engagement_id != decision.engagement_id:
+            raise AuthorityError(
+                ErrorCode.DECISION_MISMATCH,
+                f"The document's engagement is not task {task.task_id}'s.",
+                task_id=task.task_id,
+            )
+        dispatch_id, _ = self._extension_refusal(task, spec, now)
+        extension = DeadlineExtension(
+            decision_id=decision.decision_id,
+            deadline_seen=spec.deadline_seen,
+            new_deadline=spec.new_deadline,
+            outcome=ExtensionOutcome.SENT,
+            recorded_at=now,
+        )
+        self._store.put_task(
+            task.with_changes(deadline_extensions=(*task.deadline_extensions, extension))
+        )
+        self._store.put_extension(
+            ExtensionRow(
+                decision_id=decision.decision_id,
+                task_id=task.task_id,
+                dispatch_id=dispatch_id,
+                outcome=ExtensionOutcome.SENT.value,
+                recorded_at=now,
+                document={
+                    "epoch": self._epoch.value,
+                    "old_deadline": format_time(spec.deadline_seen),
+                    "new_deadline": format_time(spec.new_deadline),
+                    "sent": False,
+                    "sent_at": None,
+                    "commands": [],
+                    "launcher": None,
+                    "relay": {},
+                    "reason": None,
+                    "decided_at": None,
+                },
+            )
+        )
+        self._store.record(
+            "extension_recorded",
+            now,
+            epoch=self._epoch.value,
+            subject=task.task_id,
+            detail={
+                "decision_id": decision.decision_id,
+                "dispatch_id": dispatch_id,
+                "old_deadline": format_time(spec.deadline_seen),
+                "new_deadline": format_time(spec.new_deadline),
+            },
+        )
+        stored = _decision_answer(decision, ExtensionOutcome.SENT.value)
+        stored["task_id"] = task.task_id
+        stored["extension"] = extension.to_dict()
+        return _Applied(stored, stored, ExtensionOutcome.SENT.value)
+
+    def resume_transitions(self) -> None:
+        """Section 6.6 at a host start: the transitions (the coordinator's), then every
+        extension still ``sent``. One never sent is refused by the host (``superseded``: its
+        decision belongs to an earlier epoch, which sends nothing more); one sent is followed
+        by its decision id, the launcher's record deciding."""
+        super().resume_transitions()
+        for row in self._store.extensions_in(ExtensionOutcome.SENT.value):
+            if row.document.get("sent"):
+                self._begin_extension(row.decision_id)
+            else:
+                self._finish_extension(
+                    row.decision_id, ExtensionOutcome.REFUSED, "superseded", None
+                )
+
+    def _begin_extension(self, decision_id: str) -> None:
+        """Carry an extension to its outcome on a thread of its own, kept with the dispatchers
+        (so :meth:`close` waits for it)."""
+        with self._dispatch_lock:
+            if self._closing.is_set() or decision_id in self._dispatchers:
+                return
+            thread = threading.Thread(
+                target=self._extension_thread,
+                args=(decision_id,),
+                name=f"orbital-host-extension-{decision_id[:8]}",
+                daemon=True,
+            )
+            self._dispatchers[decision_id] = thread
+        thread.start()
+
+    def _extension_thread(self, decision_id: str) -> None:
+        try:
+            self._carry_extension(decision_id)
+        except StoppingError:
+            LOG.info("extensions stopped; extension %s stays as recorded", decision_id)
+        except StorageUnavailableError as exc:
+            LOG.warning("the store failed while extension %s was carried: %s", decision_id, exc)
+        except Exception:
+            LOG.exception("extension %s failed", decision_id)
+        finally:
+            with self._dispatch_lock:
+                self._dispatchers.pop(decision_id, None)
+
+    def _carry_extension(self, decision_id: str) -> None:
+        """Section 6.6 at the host. ``set_deadline`` goes to the launcher only while it holds
+        this epoch's lease, recorded sent before the first copy leaves; never sent by the time
+        the host's clock passes the old deadline, the extension is ``refused`` by the host
+        itself (``not_sent``). Once sent, the prepare is relayed over the executor link, and
+        the launcher's record, asked by the decision id, decides the one outcome: a copy it
+        never received is sent again, also past the old deadline, where the launcher's fence
+        refuses and records it. Nothing the host does raises the deadline. An ``applied``
+        commit is relayed until the exec service answers."""
+        row = self._store.extension(decision_id)
+        if row is None or row.outcome != ExtensionOutcome.SENT.value:
+            return
+        old = parse_time(str(row.document.get("old_deadline")), "old_deadline")
+        payload = {
+            "dispatch_id": row.dispatch_id,
+            "decision_id": decision_id,
+            "old_deadline": str(row.document.get("old_deadline")),
+            "new_deadline": str(row.document.get("new_deadline")),
+        }
+        launcher = self._launcher
+        command: LauncherCommand | None = None
+        if not row.document.get("sent"):
+            while not (launcher.up and self._leased()):
+                if self._now() >= old:
+                    self._finish_extension(decision_id, ExtensionOutcome.REFUSED, "not_sent", None)
+                    return
+                self._sleep(DISPATCH_POLL_SECONDS)
+            if self._now() >= old:
+                self._finish_extension(decision_id, ExtensionOutcome.REFUSED, "not_sent", None)
+                return
+            self._extension_sent(decision_id)
+            command = self._send_extension(decision_id, payload, None)
+            self._relay_extension(
+                decision_id,
+                ExecutorCommandKind.DEADLINE_PREPARE,
+                payload,
+                lambda: False,
+                PREPARE_RELAY_SECONDS,
+            )
+        while True:
+            self._check_closing()
+            current = self._store.extension(decision_id)
+            if current is None or current.outcome != ExtensionOutcome.SENT.value:
+                return
+            try:
+                found = launcher.extension(decision_id)
+            except LinkError:
+                self._sleep(DISPATCH_POLL_SECONDS)
+                continue
+            state = found.get("state")
+            found_document = found.get("document")
+            document = found_document if isinstance(found_document, dict) else None
+            outcome = EXTENSION_FINAL.get(str(state))
+            if outcome is not None:
+                reason = None if document is None else document.get("reason")
+                self._finish_extension(
+                    decision_id, outcome, None if reason is None else str(reason), document
+                )
+                if outcome is ExtensionOutcome.APPLIED:
+                    self._relay_extension(
+                        decision_id,
+                        ExecutorCommandKind.DEADLINE_COMMIT,
+                        payload,
+                        lambda: self._require_task(row.task_id).is_settled,
+                        None,
+                    )
+                return
+            if state == "not_received" and launcher.up and self._leased():
+                command = self._send_extension(decision_id, payload, command)
+            self._sleep(DISPATCH_POLL_SECONDS)
+
+    def _extension_sent(self, decision_id: str) -> None:
+        """Recorded before the first copy leaves: from now on only the launcher's record can
+        state the outcome."""
+        now = self._now()
+        with self._lock:
+            row = self._store.extension(decision_id)
+            if row is None or row.document.get("sent"):
+                return
+            with self._store.transaction():
+                self._store.put_extension(
+                    replace(
+                        row, document={**row.document, "sent": True, "sent_at": format_time(now)}
+                    )
+                )
+                self._store.record(
+                    "extension_sent",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=row.task_id,
+                    detail={"decision_id": decision_id, "dispatch_id": row.dispatch_id},
+                )
+
+    def _send_extension(
+        self, decision_id: str, payload: dict[str, Any], command: LauncherCommand | None
+    ) -> LauncherCommand | None:
+        """``set_deadline``: the same command again while the launcher never received it,
+        otherwise a new one (the first, or after an earlier epoch's copy was not applied);
+        the launcher answers a known decision id from its record."""
+        launcher = self._launcher
+        if command is not None:
+            try:
+                status = launcher.command_status(command.command_id)
+            except LinkError:
+                return command
+            if status is None:
+                launcher.resend(command)
+                return command
+            if status.state is ReceiptState.REFUSED:
+                # Refused before any record of the extension (its payload): final.
+                self._finish_extension(
+                    decision_id, ExtensionOutcome.REFUSED, status.reason or "refused", None
+                )
+                return command
+            if status.state is not ReceiptState.NOT_APPLIED:
+                return command
+        try:
+            sent, _ = launcher.send(LauncherCommandKind.SET_DEADLINE, payload)
+        except LinkError:
+            return command
+        with self._lock:
+            row = self._store.extension(decision_id)
+            if row is not None:
+                commands = [*row.document.get("commands", []), sent.command_id]
+                with self._store.transaction():
+                    self._store.put_extension(
+                        replace(row, document={**row.document, "commands": commands})
+                    )
+        return sent
+
+    def _relay_extension(
+        self,
+        decision_id: str,
+        kind: ExecutorCommandKind,
+        payload: dict[str, Any],
+        stop: Callable[[], bool],
+        budget_seconds: float | None,
+    ) -> None:
+        """The host's copy of an extension message over the executor link (section 6.6), one
+        command asked for by its id until the exec service answers, *stop* says so or the
+        budget passes. Its answer is a fact kept in the extension's row; it never authorizes
+        anything (a late commit revives nothing there)."""
+        executor = self._executor
+        until = None if budget_seconds is None else time.monotonic() + budget_seconds
+        command = None
+        receipt = None
+        while True:
+            if command is None:
+                try:
+                    command, receipt = executor.send(kind, payload)
+                except LinkError:
+                    command = None
+            elif receipt is None or not receipt.state.is_final:
+                try:
+                    found = executor.command_status(command.command_id)
+                except LinkError:
+                    found = None
+                else:
+                    receipt = executor.resend(command) if found is None else found
+            if receipt is not None and receipt.state.is_final:
+                break
+            if (until is not None and time.monotonic() > until) or stop():
+                break
+            self._sleep(DISPATCH_POLL_SECONDS)
+        answer = (
+            None
+            if receipt is None or not receipt.state.is_final
+            else {
+                "state": receipt.state.value,
+                "reason": receipt.reason,
+                "detail": receipt.detail,
+            }
+        )
+        now = self._now()
+        with self._lock:
+            row = self._store.extension(decision_id)
+            if row is None:
+                return
+            relay = dict(row.document.get("relay") or {})
+            relay[kind.value] = {
+                "command_id": None if command is None else command.command_id,
+                "answer": answer,
+                "at": format_time(now),
+            }
+            with self._store.transaction():
+                self._store.put_extension(replace(row, document={**row.document, "relay": relay}))
+                self._store.record(
+                    "extension_relayed",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=row.task_id,
+                    detail={
+                        "decision_id": decision_id,
+                        "kind": kind.value,
+                        "answered": answer is not None,
+                        "state": None if answer is None else answer["state"],
+                        "reason": None if answer is None else answer["reason"],
+                    },
+                )
+
+    def _finish_extension(
+        self,
+        decision_id: str,
+        outcome: ExtensionOutcome,
+        reason: str | None,
+        launcher_document: dict[str, Any] | None,
+    ) -> None:
+        """The one outcome: on the extension's row, on the task's extension with the deadline
+        the launcher enforces, and, applied, the task's ``deadline_at`` moved; the decision's
+        recorded state follows."""
+        now = self._now()
+        with self._lock:
+            row = self._store.extension(decision_id)
+            if row is None or row.outcome != ExtensionOutcome.SENT.value:
+                return
+            task = self._require_task(row.task_id)
+            old = parse_time(str(row.document.get("old_deadline")), "old_deadline")
+            new = parse_time(str(row.document.get("new_deadline")), "new_deadline")
+            applied = outcome is ExtensionOutcome.APPLIED
+            refusal = (reason or "refused") if outcome is ExtensionOutcome.REFUSED else None
+            extensions = tuple(
+                replace(
+                    item,
+                    outcome=outcome,
+                    reason=refusal,
+                    launcher_deadline=new if applied else old,
+                )
+                if item.decision_id == decision_id
+                else item
+                for item in task.deadline_extensions
+            )
+            changes: dict[str, Any] = {"deadline_extensions": extensions}
+            if applied:
+                changes["deadline_at"] = new
+            with self._store.transaction():
+                self._store.put_task(task.with_changes(**changes))
+                self._store.put_extension(
+                    replace(
+                        row,
+                        outcome=outcome.value,
+                        document={
+                            **row.document,
+                            "launcher": launcher_document,
+                            "reason": reason,
+                            "decided_at": format_time(now),
+                        },
+                    )
+                )
+                self._store.set_decision_state(decision_id, outcome.value)
+                self._store.record(
+                    f"extension_{outcome.value}",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=row.task_id,
+                    detail={
+                        "decision_id": decision_id,
+                        "dispatch_id": row.dispatch_id,
+                        "reason": reason,
+                        "deadline_at": format_time(new if applied else old),
+                    },
+                )
+
+    def _extension_outcome(self, task_id: str) -> tuple[ExtensionRow, str | None] | None:
+        """The task's last extension and its outcome as the launcher's record states it now
+        (``None`` while it cannot be read): the host's row, or the launcher asked by the
+        decision id while the row says ``sent``."""
+        rows = self._store.extensions_of(task_id)
+        if not rows:
+            return None
+        last = rows[-1]
+        if last.outcome != ExtensionOutcome.SENT.value:
+            return last, last.outcome
+        try:
+            found = self._launcher.extension(last.decision_id)
+        except LinkError:
+            return last, None
+        state = str(found.get("state"))
+        return last, state if state in EXTENSION_FINAL else None
+
+    # --- the deadline as the host shows it (section 6.6) ------------------------------------
+
+    def deadline_document(self, task_id: str) -> dict[str, Any]:
+        """``GET /v2/tasks/<id>/deadline`` on the operator socket (an added read): the canonical
+        deadline as the host records it, the text section 6.6 shows for it, each extension with
+        the host's account of it, and each endpoint's enforcement."""
+        with self._lock:
+            task = self.task(task_id)
+            rows = self._store.extensions_of(task_id)
+            now = self._now()
+        pending = next(
+            (row for row in reversed(rows) if row.outcome == ExtensionOutcome.SENT.value), None
+        )
+        deadline = task.deadline_at
+        if pending is not None:
+            old = str(pending.document.get("old_deadline"))
+            new = str(pending.document.get("new_deadline"))
+            if pending.document.get("sent"):
+                text = (
+                    f"extension sent, outcome unknown: the deadline is {old}, or {new} if the "
+                    f"launcher committed it before {old}; the worker side enforces {new} only "
+                    "if it held the commit notice by then"
+                )
+            else:
+                text = f"extension recorded, not yet sent: the deadline is {old}"
+        elif task.is_settled:
+            text = f"settled {task.status.value}"
+        elif deadline is None:
+            text = "no deadline yet: the dispatch is not committed"
+        elif now >= deadline:
+            text = "deadline reached (enforced by the launcher), outcome pending"
+        else:
+            text = f"running; the deadline is {format_time(deadline)}"
+        recorded = {item.decision_id: item for item in task.deadline_extensions}
+        extensions = []
+        for row in rows:
+            item = recorded.get(row.decision_id)
+            extensions.append(
+                {
+                    "decision_id": row.decision_id,
+                    "outcome": row.outcome,
+                    "reason": row.document.get("reason"),
+                    "old_deadline": row.document.get("old_deadline"),
+                    "new_deadline": row.document.get("new_deadline"),
+                    "sent": bool(row.document.get("sent")),
+                    "recorded_at": format_time(row.recorded_at),
+                    "decided_at": row.document.get("decided_at"),
+                    "relay": row.document.get("relay") or {},
+                    "facts": None if item is None else item.to_dict(),
+                }
+            )
+        return {
+            "task_id": task.task_id,
+            "dispatch_id": task.dispatch_id,
+            "status": task.status.value,
+            "deadline_at": optional_time(deadline),
+            "text": text,
+            "extensions": extensions,
+            "enforcement": {
+                name: value.to_dict() for name, value in sorted(task.enforcement.items())
+            },
+        }
+
+    def instrument_evidence(self, task_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v2/tasks/<id>/instrument-evidence`` on the operator socket (an added route):
+        what an instrument outside the processes timestamped against the host's clock for one
+        endpoint (section 6.6: the write counter and the fake upstream in the fixtures, the
+        recording relay in Phase F). A project write or a new submission after the endpoint's
+        enforced deadline is a ``cutoff_breach`` (it outranks a late freeze); a response after
+        it to a request made before it is ``upstream_unknown``, kept in the evidence only."""
+        instrument = body.get("instrument")
+        endpoint = body.get("endpoint")
+        observations = body.get("observations")
+        if not isinstance(instrument, str) or not instrument.strip():
+            raise AuthorityError(ErrorCode.INVALID_REQUEST, "instrument must name the instrument.")
+        if endpoint not in ("launcher", "worker"):
+            raise AuthorityError(ErrorCode.INVALID_REQUEST, "endpoint must be launcher or worker.")
+        if not isinstance(observations, list) or not observations:
+            raise AuthorityError(ErrorCode.INVALID_REQUEST, "observations must be a list.")
+        parsed = [_observation(item) for item in observations]
+        now = self._now()
+        with self._lock:
+            task = self.task(task_id)
+            current = task.enforcement.get(str(endpoint))
+            deadline = (
+                current.deadline_at
+                if current is not None and current.deadline_at is not None
+                else task.deadline_at
+            )
+            if deadline is None:
+                raise AuthorityError(
+                    ErrorCode.INVALID_REQUEST,
+                    "The task has no deadline yet.",
+                    task_id=task_id,
+                )
+            breaches = [
+                item
+                for item in parsed
+                if item["effect"] in BREACH_EFFECTS and item["at"] > deadline
+            ]
+            unknown = [
+                item
+                for item in parsed
+                if item["effect"] == "response"
+                and item["at"] > deadline
+                and item["request_at"] is not None
+                and item["request_at"] <= deadline
+            ]
+            report = {
+                "instrument": instrument,
+                "deadline_at": format_time(deadline),
+                "observations": len(parsed),
+                "cutoff_breach": [_shown(item, deadline) for item in breaches],
+                "upstream_unknown": [_shown(item, deadline) for item in unknown],
+            }
+            reports = [*_evidence_reports(current), report]
+            evidence = canonical_json({"reports": reports}).decode("utf-8")
+            base = current or EndpointEnforcement(deadline_at=deadline)
+            breached = base.state is EnforcementState.CUTOFF_BREACH
+            if breaches or breached:
+                latenesses = [to_unix_ns(item["at"]) - to_unix_ns(deadline) for item in breaches]
+                effects = {str(item["effect"]) for item in breaches}
+                if breached:
+                    latenesses.append(base.lateness_ns or 0)
+                    effects |= set((base.cause or "").split(",")) - {""}
+                updated = replace(
+                    base,
+                    state=EnforcementState.CUTOFF_BREACH,
+                    lateness_ns=max(latenesses),
+                    cause=",".join(sorted(effects)),
+                    evidence=evidence,
+                )
+            else:
+                updated = replace(base, evidence=evidence)
+            enforcement = {**task.enforcement, str(endpoint): updated}
+            with self._store.transaction():
+                self._store.put_task(task.with_changes(enforcement=enforcement))
+                self._store.record(
+                    "instrument_evidence",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=task_id,
+                    detail={
+                        "endpoint": endpoint,
+                        "instrument": instrument,
+                        "cutoff_breach": len(breaches),
+                        "upstream_unknown": len(unknown),
+                    },
+                )
+        return {"task_id": task_id, "endpoint": endpoint, "enforcement": updated.to_dict()}
+
+    def _refresh_enforcement(self, run: DispatchRun) -> None:
+        """Each endpoint's enforcement of the deadline and each extension's facts, from the two
+        record streams (section 6.6): the deadline each side enforced, its points with their
+        bounds [L, U], a late freeze with its lateness and cause, and its exit. An endpoint
+        that never acted on a deadline has none; instrument evidence already on the task stays
+        (a breach outranks a late freeze). Unreadable records change nothing."""
+        dispatch_id = run.dispatch_id
+        launcher_records = _pages(
+            lambda after: self._launcher.state(
+                dispatch_id=dispatch_id, after=after, limit=RECORD_PAGE
+            )
+        )
+        executor_records = _pages(
+            lambda after: self._executor.state(
+                dispatch_id=dispatch_id, after=after, limit=RECORD_PAGE
+            )
+        )
+        try:
+            launcher_found = self._launcher.dispatch(dispatch_id)
+        except LinkError:
+            launcher_found = None
+        try:
+            executor_found = self._executor.dispatch(dispatch_id)
+        except LinkError:
+            executor_found = None
+        launcher_document = (
+            launcher_found.get("document") if isinstance(launcher_found, dict) else None
+        )
+        with self._lock:
+            task = self._require_task(run.task_id)
+            enforcement = dict(task.enforcement)
+            launcher_deadline = _launcher_deadline(launcher_document, run.grant.deadline_at)
+            worker_deadline = _worker_deadline(executor_found)
+            built = {
+                "launcher": None
+                if launcher_records is None
+                else _endpoint_enforcement(
+                    launcher_records,
+                    launcher_deadline,
+                    LAUNCHER_DEADLINE_CAUSES,
+                    "launcher",
+                ),
+                "worker": None
+                if executor_records is None or worker_deadline is None
+                else _endpoint_enforcement(
+                    executor_records, worker_deadline, WORKER_DEADLINE_CAUSES, "worker"
+                ),
+            }
+            for name, value in built.items():
+                if value is not None:
+                    enforcement[name] = _merged_enforcement(value, enforcement.get(name))
+            extensions = tuple(
+                _extension_facts(item, launcher_document, executor_found)
+                for item in task.deadline_extensions
+            )
+            if enforcement == dict(task.enforcement) and extensions == task.deadline_extensions:
+                return
+            with self._store.transaction():
+                self._store.put_task(
+                    task.with_changes(enforcement=enforcement, deadline_extensions=extensions)
+                )
+
     def _selection_kind(
         self, engagement_id: str, selection: SelectionRow | None, session_id: str
     ) -> TransitionKind:
@@ -2488,52 +3299,25 @@ class SessionAuthority:
 
     # --- transitions and holds -------------------------------------------------------------
 
-    def abort_transition(self, transition_id: str) -> dict[str, Any]:
-        """``POST /v2/operator/transitions/<id>/abort``: before the authority to end A is
-        recorded, X closes and A stays selected and usable (D27); the request it answered, if
-        any, closes ``cancelled``."""
-        with self._lock:
-            now = self._now()
-            transition = self._store.transition(transition_id)
-            if transition is None:
-                raise AuthorityError(
-                    ErrorCode.TRANSITION_NOT_FOUND,
-                    f"No transition with id {transition_id} is known.",
-                )
-            if transition.event is not TransitionEvent.DECISION_VERIFIED:
-                return {
-                    "transition_id": transition_id,
-                    "aborted": False,
-                    "not_applied": transition.event.value,
-                    "transition": transition.to_dict(),
-                }
-            with self._store.transaction():
-                closed = self._close_transition(
-                    transition, TransitionClosure.ABORTED, now, "aborted_by_operator"
-                )
-                request = (
-                    None
-                    if transition.request_id is None
-                    else self._store.request(transition.request_id)
-                )
-                if request is not None and request.state.is_open:
-                    self._close_request(request, RequestState.CANCELLED, now, "aborted_by_operator")
-            return {"transition_id": transition_id, "aborted": True, "transition": closed.to_dict()}
-
     def _close_transition(
         self,
         transition: SelectionTransition,
         closure: TransitionClosure,
         now: datetime,
         reason: str,
+        *,
+        retire_target: bool = True,
+        **changes: Any,
     ) -> SelectionTransition:
-        """Close an open transition that has not reached the authority to end A. Its existing
-        target keeps its id; a fresh target's id is retired with it (D31)."""
-        closed = transition.advanced(TransitionEvent.CLOSED, now, closure=closure)
+        """Close an open transition with *closure* and *changes* (its delivery, its processes).
+        It is retired; its existing target keeps its id, and a fresh target's id is retired
+        with it (D31) unless *retire_target* is false: a superseded request keeps its reserved
+        id for the document that answers it again. Call it in a transaction."""
+        closed = transition.advanced(TransitionEvent.CLOSED, now, closure=closure, **changes)
         self._store.update_transition(closed, {"reason": reason})
         self._store.set_decision_state(transition.decision_id, closure.value)
         self._store.retire(transition.transition_id, "transition", reason, now)
-        if transition.fresh:
+        if transition.fresh and retire_target:
             self._store.retire(transition.to_session_id, "session", reason, now)
             reserved = self._store.session(transition.to_session_id)
             if reserved is not None and reserved.state is SessionState.RESERVED:
@@ -2631,9 +3415,9 @@ class SessionAuthority:
     def _dispatch(self, task_id: str) -> None:
         try:
             self._carry(task_id)
-        except _StoppingError:
+        except StoppingError:
             LOG.info("dispatching stopped; task %s stays as recorded", task_id)
-        except _HeldError:
+        except HeldError:
             LOG.warning("task %s is held; its dispatch waits for reconciliation", task_id)
         except StorageUnavailableError as exc:
             LOG.warning("the store failed while task %s was dispatched: %s", task_id, exc)
@@ -2656,7 +3440,7 @@ class SessionAuthority:
         self._close_both(run)
         self._await_termination(run)
 
-    def _commit(self, task_id: str) -> _Run | None:
+    def _commit(self, task_id: str) -> DispatchRun | None:
         """Section 8.1 step 3: revalidate from the stored authorization, then record the
         dispatch id with ``deadline_at`` and take the slot, in one transaction under the
         lock. A failed revalidation closes the task before dispatch with its reason; a busy
@@ -2759,7 +3543,7 @@ class SessionAuthority:
             return "executor"
         return None
 
-    def _record_commitment(self, task: TaskRecord, now: datetime) -> _Run | None:
+    def _record_commitment(self, task: TaskRecord, now: datetime) -> DispatchRun | None:
         prompt = self._store.task_prompt(task.task_id)
         engagement = self._store.open_engagement()
         if prompt is None or engagement is None:
@@ -2784,7 +3568,7 @@ class SessionAuthority:
             prompt_sha256=task.prompt_sha256,
             prompt_bytes=len(data),
             deadline_at=deadline,
-            exec_token_sha256=_token_digest(exec_token),
+            exec_token_sha256=token_digest(exec_token),
             mode=LaunchMode.PRINT,
         )
         committed = task.with_changes(
@@ -2800,7 +3584,7 @@ class SessionAuthority:
                 detail={"dispatch_id": dispatch_id, "deadline_at": format_time(deadline)},
             )
         self._slot = task.task_id
-        return _Run(
+        return DispatchRun(
             task.task_id,
             dispatch_id,
             grant,
@@ -2808,10 +3592,10 @@ class SessionAuthority:
             exec_token,
             control_token,
             exec_digest=grant.exec_token_sha256,
-            control_digest=_token_digest(control_token),
+            control_digest=token_digest(control_token),
         )
 
-    def _announce(self, run: _Run) -> bool:
+    def _announce(self, run: DispatchRun) -> bool:
         """``open_tools``: the executor learns the dispatch's token digests and deadline
         before the launcher hears of the dispatch (trace 5.5 step 3)."""
         payload = {
@@ -2841,7 +3625,7 @@ class SessionAuthority:
         )
         return False
 
-    def _open(self, run: _Run) -> bool:
+    def _open(self, run: DispatchRun) -> bool:
         """``open_dispatch``: the launcher records the dispatch (section 8.2 step 1)."""
         launcher = self._launcher
         run.dispatch_maybe_open = True
@@ -2861,13 +3645,16 @@ class SessionAuthority:
                 task_id=run.task_id,
                 session_id=run.grant.session_id,
             )
-            raise _HeldError
+            raise HeldError
         if receipt.state is ReceiptState.APPLIED:
             self._update_task(run, dispatch_state=DispatchState.OPENED)
             self._note(run, "dispatch_opened", {"deadline_at": format_time(run.grant.deadline_at)})
+            if run.grant.is_activation:
+                self._activation_opened(run)
             return True
         run.dispatch_maybe_open = False
         reason = _reason(receipt)
+        run.refusal = reason
         self._not_started(
             run,
             ErrorCode.NOT_STARTED,
@@ -2876,7 +3663,7 @@ class SessionAuthority:
         )
         return False
 
-    def _start(self, run: _Run) -> bool:
+    def _start(self, run: DispatchRun) -> bool:
         """``start``: the prompt and both tokens go to the launcher, and only there; the host
         forgets the tokens and its copy of the prompt once the launcher answered."""
         if run.prompt is None or run.exec_token is None or run.control_token is None:
@@ -2911,11 +3698,12 @@ class SessionAuthority:
             return True
         run.process_possible = False
         reason = _reason(receipt)
+        run.refusal = reason
         code = _start_failure(reason)
         self._not_started(run, code, f"The launcher did not start the task ({reason}).", reason)
         return False
 
-    def _follow(self, run: _Run) -> dict[str, Any] | None:
+    def _follow(self, run: DispatchRun) -> dict[str, Any] | None:
         """The launcher's record of the dispatch, until its process ended: the release, the
         admission, then the outcome (``GET /l1/dispatches/<id>``). Never inferred from
         silence: an unreachable launcher is asked again. A ``start`` whose answer was never
@@ -2951,6 +3739,8 @@ class SessionAuthority:
                         "task_admitted",
                         {"provider_message_id": detail.get("provider_message_id")},
                     )
+                    if run.grant.is_activation:
+                        self._commit_activation(run, detail)
                 elif kind == "session_change_unauthorized":
                     self._retire_session_change(run, detail)
                 elif kind in ENDED_RECORDS:
@@ -2973,7 +3763,7 @@ class SessionAuthority:
                     return proven
             self._sleep(DISPATCH_POLL_SECONDS)
 
-    def _retire_session_change(self, run: _Run, detail: Mapping[str, Any]) -> None:
+    def _retire_session_change(self, run: DispatchRun, detail: Mapping[str, Any]) -> None:
         """Section 5.7's start gate: the launcher froze an unauthorized session change. An
         id the CLI allocated for it is recorded and retired, so it is never selected,
         created or adopted; an existing session the host knows keeps its id (its transcript's
@@ -3000,7 +3790,7 @@ class SessionAuthority:
                 },
             )
 
-    def _never_started(self, run: _Run) -> dict[str, Any] | None:
+    def _never_started(self, run: DispatchRun) -> dict[str, Any] | None:
         """Section 8.6's first case for a ``start`` left unanswered past the deadline: the
         dispatch closed (so a ``start`` still in flight is refused, ``dispatch_closed``) and
         its record holding no start: no process ran and the prompt never left. ``None``
@@ -3038,7 +3828,7 @@ class SessionAuthority:
             "cgroup_empty": True,
         }
 
-    def _settle(self, run: _Run, outcome: dict[str, Any] | None) -> None:
+    def _settle(self, run: DispatchRun, outcome: dict[str, Any] | None) -> None:
         """Section 8.2 steps 5 and 7: R1's success rule on the final ``result``, which must
         report the target session, as the launcher states the outcome; the delivery as its
         record establishes it."""
@@ -3064,6 +3854,7 @@ class SessionAuthority:
         response = outcome.get("response")
         message = outcome.get("message")
         changes: dict[str, Any]
+        settle_reason: str | None = None
         if code_text is None and isinstance(response, str) and reported:
             changes = {
                 "status": TaskStatus.SUCCEEDED,
@@ -3086,6 +3877,16 @@ class SessionAuthority:
                 code = ErrorCode.OUTCOME_UNKNOWN
                 message = "The launcher's record contradicts the admission the host recorded."
             text = message if isinstance(message, str) and message.strip() else code.value
+            if code is ErrorCode.EXECUTION_TIMEOUT:
+                last = self._extension_outcome(run.task_id)
+                if last is not None and last[1] == ExtensionOutcome.NOT_PROPAGATED.value:
+                    # IT-15: the task ends at the old deadline; the reason says why.
+                    settle_reason = "extension_not_propagated"
+                    text = (
+                        f"{text} Extension {last[0].decision_id} was not propagated "
+                        f"(extension_not_propagated): the deadline stayed "
+                        f"{last[0].document.get('old_deadline')}."
+                    )
             changes = {
                 "status": code.category,
                 "response": None,
@@ -3116,12 +3917,21 @@ class SessionAuthority:
                         "outcome_class": changes["outcome_class"].value,
                         "delivery": delivery.value,
                         "exit_code": outcome.get("exit_code"),
+                        "reason": settle_reason,
                     },
                 )
-        if changes["outcome_class"] is OutcomeClass.UNKNOWN:
+        self._refresh_enforcement(run)
+        if changes["outcome_class"] is OutcomeClass.UNKNOWN and not self._activation_uncertain(run):
             self._hold_once(run, HoldKind.OUTCOME_UNKNOWN, "the task's outcome is unknown")
 
-    def _not_started(self, run: _Run, code: ErrorCode, message: str, reason: str) -> None:
+    def _activation_uncertain(self, run: DispatchRun) -> bool:
+        """Whether an unknown outcome is an uncommitted activation's: X then waits in its own
+        hold, ``activation_uncertain``, instead of ``outcome_unknown`` (section 8.4 step 5 and
+        section 6.5's table); a committed activation's first task is an ordinary task."""
+        transition_id = run.grant.transition_id
+        return transition_id is not None and self._stays_uncertain(transition_id, run)
+
+    def _not_started(self, run: DispatchRun, code: ErrorCode, message: str, reason: str) -> None:
         """Settle a dispatched task whose prompt never left: the record proves it (section
         6.5, ``confirmed_failure``; delivery ``not_released``)."""
         now = self._now()
@@ -3155,13 +3965,18 @@ class SessionAuthority:
                     },
                 )
 
-    def _close_both(self, run: _Run) -> None:
-        """Section 8.2 step 7: the dispatch closes at the launcher and at the executor."""
+    def _close_both(self, run: DispatchRun, *, launcher_too: bool = True) -> None:
+        """Section 8.2 step 7: the dispatch closes at the launcher and at the executor. An
+        activation left uncertain keeps its dispatch open at the launcher (*launcher_too*
+        ``False``) until you resolve it: closing it there retires the attempt (D31)."""
         launcher = self._launcher
         executor = self._executor
         payload = {"dispatch_id": run.dispatch_id}
-        closed: dict[str, str | None] = {"launcher": None, "executor": None}
-        if run.dispatch_maybe_open:
+        closed: dict[str, str | None] = {
+            "launcher": None if launcher_too else "kept_until_resolved",
+            "executor": None,
+        }
+        if launcher_too and run.dispatch_maybe_open:
             receipt = self._deliver(
                 lambda: launcher.send(LauncherCommandKind.CLOSE_DISPATCH, payload),
                 launcher.resend,
@@ -3179,7 +3994,7 @@ class SessionAuthority:
             closed["executor"] = None if receipt is None else receipt.state.value
         self._note(run, "dispatch_closed", closed)
 
-    def _await_termination(self, run: _Run) -> None:
+    def _await_termination(self, run: DispatchRun) -> None:
         """Release the slot only when termination is verified (sections 6.7, 8.2 step 6): the
         launch side's cgroup empty, and the executor's tool tree ended."""
         if not run.process_possible:
@@ -3228,6 +4043,8 @@ class SessionAuthority:
                 and isinstance(termination, dict)
                 and termination.get("state") == "unverified"
             ):
+                if HoldKind.LEFTOVER_RUNNING.value not in run.holds:
+                    self._refresh_enforcement(run)  # the worker's exit: unknown
                 self._hold_once(
                     run,
                     HoldKind.LEFTOVER_RUNNING,
@@ -3235,7 +4052,7 @@ class SessionAuthority:
                 )
             self._sleep(DISPATCH_POLL_SECONDS)
 
-    def _terminated(self, run: _Run, leftovers_ended: int) -> None:
+    def _terminated(self, run: DispatchRun, leftovers_ended: int) -> None:
         now = self._now()
         with self._lock:
             task = self._require_task(run.task_id)
@@ -3254,6 +4071,8 @@ class SessionAuthority:
                 )
             if self._slot == run.task_id:
                 self._slot = None
+        if run.process_possible:
+            self._refresh_enforcement(run)  # both exits are known now
 
     def _deliver(
         self,
@@ -3282,13 +4101,13 @@ class SessionAuthority:
             receipt = resend(command) if found is None else found
         return receipt
 
-    def _update_task(self, run: _Run, **changes: Any) -> None:
+    def _update_task(self, run: DispatchRun, **changes: Any) -> None:
         with self._lock:
             task = self._require_task(run.task_id)
             with self._store.transaction():
                 self._store.put_task(task.with_changes(**changes))
 
-    def _note(self, run: _Run, kind: str, detail: Mapping[str, Any]) -> None:
+    def _note(self, run: DispatchRun, kind: str, detail: Mapping[str, Any]) -> None:
         with self._lock, self._store.transaction():
             self._store.record(
                 kind,
@@ -3298,7 +4117,7 @@ class SessionAuthority:
                 detail={"dispatch_id": run.dispatch_id, **detail},
             )
 
-    def _hold_once(self, run: _Run, kind: HoldKind, detail: str) -> None:
+    def _hold_once(self, run: DispatchRun, kind: HoldKind, detail: str) -> None:
         if kind.value in run.holds:
             return
         run.holds.add(kind.value)
@@ -3318,11 +4137,11 @@ class SessionAuthority:
 
     def _check_closing(self) -> None:
         if self._closing.is_set():
-            raise _StoppingError
+            raise StoppingError
 
     def _sleep(self, seconds: float) -> None:
         if self._closing.wait(seconds):
-            raise _StoppingError
+            raise StoppingError
 
     # --- state ---------------------------------------------------------------------------
 
@@ -3365,8 +4184,19 @@ class SessionAuthority:
         """The working state, exactly one (section 6.2): held, then unbound, then a transition,
         then a task in flight, then idle."""
         eid = engagement.engagement_id
-        holds = self._open_holds(eid)
+        transition = self._store.open_transition(eid)
+        holds = [
+            hold
+            for hold in self._open_holds(eid)
+            if not (
+                hold.kind is HoldKind.DRAIN_PENDING
+                and transition is not None
+                and hold.transition_id == transition.transition_id
+            )
+        ]
         if holds:
+            # A's drain hold of an open transition shows it activating; once the transition
+            # closed, the hold holds the selection (reason drain_pending, D33).
             first = min(holds, key=lambda hold: hold.opened_at)
             return WorkingSummary(
                 WorkingState.HELD, first.opened_at, task_id=first.task_id, reason=first.kind.value
@@ -3375,9 +4205,8 @@ class SessionAuthority:
             return WorkingSummary(WorkingState.UNBOUND, engagement.created_at)
         tasks = self._store.open_tasks(eid)
         running = tasks[0].task_id if tasks else None
-        transition = self._store.open_transition(eid)
         if transition is not None:
-            if transition.event is TransitionEvent.DECISION_VERIFIED:
+            if is_waiting(transition):
                 return WorkingSummary(
                     WorkingState.TRANSITION_PENDING,
                     transition.created_at,
@@ -3477,9 +4306,8 @@ def _no_capacity(task: TaskRecord) -> None:
     """R1a's capacity step: nothing to obtain (R2 obtains the executor's reservation)."""
 
 
-def _token_digest(token: str) -> str:
-    """SHA-256 of a token's ASCII text: what the launcher and the executor compare."""
-    return hashlib.sha256(token.encode("ascii")).hexdigest()
+def _no_authority_hook(transition: SelectionTransition) -> None:
+    """Nothing happens right before a transition's authority is recorded (fixtures act)."""
 
 
 def _reason(receipt: CommandReceipt) -> str:
@@ -3638,6 +4466,207 @@ def context_from_launcher(
     return context, listing
 
 
+def _pages(read: Callable[[int], dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Every record of a record stream's dispatch filter, page by page (``None`` when it
+    cannot be read)."""
+    records: list[dict[str, Any]] = []
+    after = 0
+    for _ in range(RECORD_PAGES):
+        try:
+            page = read(after)
+        except LinkError:
+            return None
+        found = [item for item in page.get("records") or [] if isinstance(item, dict)]
+        records.extend(found)
+        sequences = [item["sequence"] for item in found if isinstance(item.get("sequence"), int)]
+        if len(found) < RECORD_PAGE or not sequences:
+            return records
+        after = max(sequences)
+    return records
+
+
+def _record_bound(record: Mapping[str, Any] | None) -> BoundedInstant | None:
+    if record is None or record.get("bound") is None:
+        return None
+    try:
+        return BoundedInstant.from_dict(record.get("bound"))
+    except ValueError:
+        return None
+
+
+def _record_detail(record: Mapping[str, Any] | None) -> dict[str, Any]:
+    detail = None if record is None else record.get("detail")
+    return detail if isinstance(detail, dict) else {}
+
+
+def _endpoint_enforcement(
+    records: Sequence[Mapping[str, Any]],
+    deadline: datetime,
+    causes: frozenset[str],
+    endpoint: str,
+) -> EndpointEnforcement | None:
+    """One endpoint's enforcement of *deadline* from its records (section 6.6's six points):
+    ``None`` when it never acted on a deadline. ``freeze_late`` from its own record;
+    ``on_time`` when the freeze's confirmation has U at or before the deadline; ``unknown``
+    otherwise (no bound, the freeze unconfirmed)."""
+    first: dict[str, Mapping[str, Any]] = {}
+    acted = False
+    for record in records:
+        kind = str(record.get("kind"))
+        cause = _record_detail(record).get("cause") or _record_detail(record).get("reason")
+        if kind in {"work_closed", "freeze_requested"} and cause in causes:
+            acted = True
+        if kind not in first:
+            first[kind] = record
+    if not acted:
+        return None
+    exit_kind = "exit_confirmed" if endpoint == "launcher" else "termination_verified"
+    exit_record = first.get(exit_kind)
+    if endpoint == "launcher" and _record_detail(exit_record).get("populated") is not False:
+        exit_record = None
+    deadline_ns = to_unix_ns(deadline)
+    points: dict[str, BoundedInstant] = {"cutoff": BoundedInstant(deadline_ns, deadline_ns)}
+    closure = first.get("work_closed") or first.get("freeze_requested")
+    for name, point in (
+        ("closure", closure),
+        ("freeze_requested", first.get("freeze_requested")),
+        ("freeze_confirmed", first.get("freeze_confirmed")),
+        ("exit_confirmed", exit_record),
+    ):
+        bound = _record_bound(point)
+        if bound is not None:
+            points[name] = bound
+    late = first.get("freeze_late")
+    if late is not None:
+        detail = _record_detail(late)
+        lateness = detail.get("lateness_ns")
+        return EndpointEnforcement(
+            state=EnforcementState.FREEZE_LATE,
+            deadline_at=deadline,
+            points=points,
+            lateness_ns=lateness if isinstance(lateness, int) else 0,
+            cause=str(detail.get("cause") or "deadline"),
+        )
+    confirmed = points.get("freeze_confirmed")
+    if confirmed is not None and confirmed.upper_ns <= deadline_ns:
+        return EndpointEnforcement(
+            state=EnforcementState.ON_TIME, deadline_at=deadline, points=points
+        )
+    return EndpointEnforcement(state=EnforcementState.UNKNOWN, deadline_at=deadline, points=points)
+
+
+def _merged_enforcement(
+    built: EndpointEnforcement, existing: EndpointEnforcement | None
+) -> EndpointEnforcement:
+    """An instrument's breach outranks a late freeze; its evidence text stays either way."""
+    if existing is None:
+        return built
+    if existing.state is EnforcementState.CUTOFF_BREACH:
+        return replace(existing, deadline_at=built.deadline_at, points=built.points)
+    if existing.evidence is not None:
+        return replace(built, evidence=existing.evidence)
+    return built
+
+
+def _launcher_deadline(document: Mapping[str, Any] | None, granted: datetime) -> datetime:
+    """The deadline the launcher enforces: an extension's commit moved it (its dispatch row's
+    ``effective_deadline_at``), otherwise the granted one."""
+    found = None if document is None else document.get("effective_deadline_at")
+    if isinstance(found, str):
+        try:
+            return parse_time(found, "effective_deadline_at")
+        except ValueError:
+            return granted
+    return granted
+
+
+def _worker_deadline(found: Mapping[str, Any] | None) -> datetime | None:
+    """The deadline the exec service enforces: the one it adopted (``effective_deadline_at``)
+    or the one it opened the tools with."""
+    if found is None:
+        return None
+    for key in ("effective_deadline_at", "deadline_at"):
+        value = found.get(key)
+        if isinstance(value, str):
+            try:
+                return parse_time(value, key)
+            except ValueError:
+                continue
+    return None
+
+
+def _extension_facts(
+    item: DeadlineExtension,
+    launcher_document: Mapping[str, Any] | None,
+    executor_found: Mapping[str, Any] | None,
+) -> DeadlineExtension:
+    """Each side's facts for one extension, apart (section 6.6): the deadline the exec service
+    enforces for it (the new one only with its commit notice adopted) and each side's exit."""
+    changes: dict[str, Any] = {}
+    if executor_found is not None and item.outcome is not ExtensionOutcome.SENT:
+        held = executor_found.get("extensions")
+        records = (
+            [entry for entry in held if isinstance(entry, dict)] if isinstance(held, list) else []
+        )
+        record = next(
+            (entry for entry in records if entry.get("decision_id") == item.decision_id), None
+        )
+        adopted = record is not None and record.get("state") == "committed"
+        changes["worker_deadline"] = item.new_deadline if adopted else item.deadline_seen
+        termination = executor_found.get("termination")
+        state = termination.get("state") if isinstance(termination, dict) else None
+        if state == "verified":
+            changes["worker_exit"] = "exit_confirmed"
+        elif state == "unverified":
+            changes["worker_exit"] = "exit_unknown"
+    outcome = None if launcher_document is None else launcher_document.get("outcome")
+    if isinstance(outcome, dict) and item.outcome is not ExtensionOutcome.SENT:
+        empty = outcome.get("cgroup_empty")
+        changes["launcher_exit"] = "exit_confirmed" if empty is True else "exit_unknown"
+    return replace(item, **changes) if changes else item
+
+
+def _observation(value: object) -> dict[str, Any]:
+    """One instrument observation: ``effect`` (write, submission or response), ``at`` and,
+    for a response, the time of the request it answers (``request_at``)."""
+    if not isinstance(value, dict):
+        raise AuthorityError(ErrorCode.INVALID_REQUEST, "An observation must be an object.")
+    effect = value.get("effect")
+    if effect not in INSTRUMENT_EFFECTS:
+        raise AuthorityError(
+            ErrorCode.INVALID_REQUEST, "An observation's effect is write, submission or response."
+        )
+    at = _order_time(value.get("at"), "at")
+    request_at = value.get("request_at")
+    return {
+        "effect": effect,
+        "at": at,
+        "request_at": None if request_at is None else _order_time(request_at, "request_at"),
+    }
+
+
+def _shown(item: Mapping[str, Any], deadline: datetime) -> dict[str, Any]:
+    request_at = item.get("request_at")
+    return {
+        "effect": item["effect"],
+        "at": format_time(item["at"]),
+        "after_ns": to_unix_ns(item["at"]) - to_unix_ns(deadline),
+        "request_at": None if request_at is None else format_time(request_at),
+    }
+
+
+def _evidence_reports(current: EndpointEnforcement | None) -> list[Any]:
+    """The instrument reports already on an endpoint's enforcement (its evidence text)."""
+    if current is None or current.evidence is None:
+        return []
+    try:
+        parsed = json.loads(current.evidence)
+    except ValueError:
+        return [{"text": current.evidence}]
+    reports = parsed.get("reports") if isinstance(parsed, dict) else None
+    return list(reports) if isinstance(reports, list) else [parsed]
+
+
 def ceil_to_minute(moment: datetime) -> datetime:
     """*moment* rounded up to the whole minute (D13)."""
     floor = moment.replace(second=0, microsecond=0)
@@ -3742,6 +4771,20 @@ def _included_instructions(value: object) -> list[str] | None:
     raise AuthorityError(
         ErrorCode.INVALID_REQUEST, "instructions must be 'all' or a list of instruction paths."
     )
+
+
+def _drain_view(row: DrainRow) -> dict[str, Any]:
+    """A drain of A for the transition document: its state and release evidence."""
+    document = row.document
+    return {
+        "drain_id": row.drain_id,
+        "session_id": row.session_id,
+        "state": row.state,
+        "created_at": format_time(row.created_at),
+        "updated_at": format_time(row.updated_at),
+        "evidence": document.get("evidence"),
+        "outcome": document.get("outcome"),
+    }
 
 
 def _decision_answer(decision: OperatorDecision, state: str) -> dict[str, Any]:
