@@ -17,9 +17,9 @@ caller by its peer credentials, never by what the line says.
   call or the compaction).
 - No answer within :data:`ANSWER_TIMEOUT_SECONDS`, an unreachable socket, an unreadable answer
   or an unreadable payload: for the gating events, the same as ``block``. For the events that
-  only record, exit 0, since exit 2 on ``Stop`` or ``SubagentStop`` would make Claude Code
-  continue the turn: their record is missing, and the launcher treats a missing record as no
-  evidence.
+  only record (``InstructionsLoaded`` among them), exit 0, since exit 2 on ``Stop`` or
+  ``SubagentStop`` would make Claude Code continue the turn: their record is missing, and the
+  launcher treats a missing record as no evidence.
 
 Each of ORBITAL's hooks is also configured with ``onFailure: "block"`` and a 5 s timeout, so a
 crash of this command, or one that cannot start, blocks as exit 2 does.
@@ -56,6 +56,7 @@ EVENTS = GATING_EVENTS | frozenset(
         "SubagentStart",
         "SubagentStop",
         "ConfigChange",
+        "InstructionsLoaded",
         "CwdChanged",
         "WorktreeCreate",
         "Notification",
