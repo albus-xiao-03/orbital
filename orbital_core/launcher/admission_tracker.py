@@ -38,6 +38,7 @@ ADMISSION = "admission"
 RESPONSE_BEFORE_RELEASE = "response_before_release"
 SESSION_MISMATCH = "session_mismatch"
 RESULT = "result"
+MAX_INIT_NAMES = 1000
 UNREADABLE = "stdout_unreadable"
 
 
@@ -55,6 +56,9 @@ class AdmissionTracker:
 
     session_id: str
     init: dict[str, Any] | None = None
+    # What init lists by name (tools, MCP servers, agents, skills, plugins, slash commands,
+    # output style): an activation's context check compares it with your signed context.
+    init_lists: dict[str, Any] | None = None
     released_prompt_id: str | None = None
     admitted_message_id: str | None = None
     pending_message_id: str | None = None
@@ -64,6 +68,7 @@ class AdmissionTracker:
     unreadable: int = 0
     lines: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    _init_seen: threading.Event = field(default_factory=threading.Event)
 
     @property
     def init_session_id(self) -> str | None:
@@ -72,6 +77,10 @@ class AdmissionTracker:
     @property
     def init_matched(self) -> bool:
         return self.init_session_id == self.session_id
+
+    def wait_init(self, timeout: float) -> bool:
+        """Wait up to *timeout* seconds for ``init``; ``True`` once it has arrived."""
+        return self._init_seen.wait(timeout)
 
     def mark_released(self, prompt_id: str) -> None:
         """The prompt gate released the prompt (recorded before the hook is answered)."""
@@ -101,6 +110,8 @@ class AdmissionTracker:
         if kind == "system" and document.get("subtype") == "init":
             if self.init is None:
                 self.init = init_summary(document)
+                self.init_lists = init_lists(document)
+                self._init_seen.set()
                 events.append(TrackerEvent(INIT, dict(self.init, matched=self.init_matched)))
                 if not self.init_matched:
                     events.extend(self._mismatch(reported, kind))
@@ -168,6 +179,24 @@ class AdmissionTracker:
                 and self.admitted_message_id is None
                 and api_error(self.result)
             )
+
+
+def init_lists(document: dict[str, Any]) -> dict[str, Any]:
+    """The names ``init`` lists: strings as they are, objects by their ``name`` (at most
+    :data:`MAX_INIT_NAMES` of each), and the output style."""
+    lists: dict[str, Any] = {}
+    for name in ("tools", "mcp_servers", "agents", "skills", "plugins", "slash_commands"):
+        value = document.get(name)
+        names: list[str] = []
+        for item in value if isinstance(value, list) else []:
+            if isinstance(item, dict):
+                item = item.get("name")
+            if isinstance(item, str) and len(names) < MAX_INIT_NAMES:
+                names.append(item[:200])
+        lists[name] = names
+    style = document.get("output_style")
+    lists["output_style"] = style if isinstance(style, str) else None
+    return lists
 
 
 def init_summary(document: dict[str, Any]) -> dict[str, Any]:
