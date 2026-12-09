@@ -7,12 +7,15 @@
   ``409 epoch_superseded`` (fenced).
 - ``POST /l1/commands``: one command, idempotent by its id: ``{"receipt": ...}``.
 - ``GET /l1/commands/<id>``: the receipt of a command (``404`` when none was received).
-- ``GET /l1/dispatches/<id>``; ``GET /l1/transitions/<id>``, with its drain's state (``not
-  received`` releases nothing); ``GET /l1/extensions/<decision id>``, the one outcome.
+- ``GET /l1/dispatches/<id>`` (with ``?reconcile=1`` the host's reconciliation read: an id
+  never opened is tombstoned and answered ``never_opened``, section 8.6); ``GET
+  /l1/transitions/<id>``, with its drain's state (``not received`` releases nothing); ``GET
+  /l1/extensions/<decision id>``, the one outcome.
 - ``GET /l1/state?after=&limit=&dispatch=&transition=&since=``: the launcher's record, as a
   stream: process facts, gate events and admission records.
 - ``GET /l1/context?session=``: the effective context the launcher derives, for section 6.4's
-  document, and a session's history head.
+  document, and a session's history head (with ``as_is=1`` the head of its transcript as it
+  is, read without recording, for an adoption's document, section 8.4 step 8).
 
 Every answer carries the launcher's boot-clock time ``boot_ns``; every lease and command from
 the host carries its clock stamp, from which the launcher keeps its time bound (D29).
@@ -21,7 +24,7 @@ the host carries its clock stamp, from which the launcher keeps its time bound (
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any, Protocol, cast
 
@@ -46,6 +49,7 @@ from orbital_core.bridges.utils import (
     LAUNCHER_TRANSITIONS_PATH,
     path_segments,
 )
+from orbital_core.launcher.launcher_store import LauncherStoreError
 
 MAX_RECORDS = 1000
 # The test profile's route for a session's stand-in (plan R1a 11.2, IT-13c (f) and (g)); the
@@ -73,7 +77,7 @@ class LauncherApi(Protocol):
 
     def command_status(self, command_id: str) -> dict[str, Any]: ...
 
-    def dispatch_document(self, dispatch_id: str) -> dict[str, Any]: ...
+    def dispatch_document(self, dispatch_id: str, *, reconcile: bool = False) -> dict[str, Any]: ...
 
     def transition_document(self, transition_id: str) -> dict[str, Any]: ...
 
@@ -89,7 +93,9 @@ class LauncherApi(Protocol):
         since: datetime | None,
     ) -> dict[str, Any]: ...
 
-    def context_document(self, session_id: str | None) -> dict[str, Any]: ...
+    def context_document(
+        self, session_id: str | None, *, as_is: bool = False
+    ) -> dict[str, Any]: ...
 
     def test_session(self, document: Mapping[str, Any]) -> dict[str, Any]: ...
 
@@ -112,6 +118,13 @@ class ControlRequestHandler(JsonRequestHandler):
             return self._route(request)
         except LauncherRefusalError as refusal:
             raise RequestError(refusal.status, refusal.code, str(refusal)) from None
+        except LauncherStoreError as exc:
+            # A failed write refuses the operation whole (section 8.6): nothing applied.
+            raise RequestError(
+                503,
+                ErrorCode.STORAGE_UNAVAILABLE,
+                f"The launcher's record failed ({exc}); nothing was applied.",
+            ) from None
 
     def _route(self, request: Request) -> Reply:
         launcher = self.launcher
@@ -139,11 +152,13 @@ class ControlRequestHandler(JsonRequestHandler):
             )
         if path == LAUNCHER_CONTEXT_PATH:
             self.require_method(request, "GET")
-            return Reply(200, launcher.context_document(_optional_id(request, "session")))
+            session = _optional_id(request, "session")
+            as_is = _flag(request, "as_is")
+            return Reply(200, launcher.context_document(session, as_is=as_is))
         if path == LAUNCHER_TEST_SESSION_PATH:
             self.require_method(request, "POST")
             return Reply(200, launcher.test_session(request.json()))
-        by_id = {
+        by_id: dict[str, Callable[[str], dict[str, Any]]] = {
             LAUNCHER_COMMANDS_PATH: launcher.command_status,
             LAUNCHER_DISPATCHES_PATH: launcher.dispatch_document,
             LAUNCHER_TRANSITIONS_PATH: launcher.transition_document,
@@ -156,8 +171,21 @@ class ControlRequestHandler(JsonRequestHandler):
             if len(segments) != 1 or not is_uuid(segments[0]):
                 raise RequestError(400, ErrorCode.INVALID_REQUEST, "The path needs one id.")
             self.require_method(request, "GET")
+            if prefix == LAUNCHER_DISPATCHES_PATH:
+                reconcile = _flag(request, "reconcile")
+                return Reply(200, launcher.dispatch_document(segments[0], reconcile=reconcile))
             return Reply(200, read(segments[0]))
         raise self.unknown_route(request)
+
+
+def _flag(request: Request, name: str) -> bool:
+    """A query flag: absent is ``False``, ``1`` is ``True``, anything else ``400``."""
+    value = request.query_value(name)
+    if value is None:
+        return False
+    if value != "1":
+        raise RequestError(400, ErrorCode.INVALID_REQUEST, f"{name} takes the value 1.")
+    return True
 
 
 def _optional_id(request: Request, name: str) -> str | None:
