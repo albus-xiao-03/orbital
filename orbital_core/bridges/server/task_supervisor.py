@@ -57,6 +57,11 @@ from pathlib import Path
 from typing import Any
 
 from orbital_core.bridges.executor.claude_code_executor import ClaudeCodeExecutor, OutputSink
+from orbital_core.bridges.executor.process_inspector import (
+    ClaudeProcess,
+    ProcessInspector,
+    session_files,
+)
 from orbital_core.bridges.executor.process_output import ENDED_TERMINATED, ProcessOutput
 from orbital_core.bridges.executor.process_runner import RunningTool, StartError
 from orbital_core.bridges.executor.utils.claude_code_executor import ToolRequest
@@ -148,6 +153,8 @@ POLL_SECONDS = 0.05
 # Two rounds of the executor's watch (``bridge_server.WATCH_SECONDS``, 0.1 s).
 WATCH_AHEAD_NS = 200_000_000
 JOIN_SECONDS = 15.0
+# How often the watch looks for Claude Code processes (section 8.5).
+INSPECT_SECONDS = 1.0
 
 ClockSample = Callable[[], tuple[int, int, int]]
 # A host command's answer: its receipt state, reason and detail.
@@ -214,6 +221,12 @@ class DispatchTools:
         self.lost_since: float | None = None
         self.end_at: float | None = None
         self.next_kill: float | None = None
+        # Section 8.5's evidence: the Claude Code processes seen in the tree (and session
+        # files written while the dispatch was open), and foreign runs seen meanwhile.
+        self.nested: list[dict[str, Any]] = []
+        self.nested_keys: set[tuple[int, int | None]] = set()
+        self.sessions_seen: set[str] = set()
+        self.foreign_seen: list[dict[str, Any]] = []
 
     @property
     def live(self) -> bool:
@@ -250,6 +263,8 @@ class DispatchTools:
             "effective_deadline_at": format_time(self.effective_at),
             "deadline_begun": self.deadline_begun,
             "extensions": [dict(record) for record in self.extensions.values()],
+            "nested": [dict(entry) for entry in self.nested],
+            "foreign_seen": [dict(entry) for entry in self.foreign_seen],
         }
 
 
@@ -270,6 +285,7 @@ class TaskSupervisor:
         boot_clock: Callable[[], int],
         clock: ClockSample | None,
         log: logging.Logger | None = None,
+        inspector: ProcessInspector | None = None,
     ) -> None:
         self.config = config
         self.registry = registry
@@ -287,6 +303,11 @@ class TaskSupervisor:
         self._tasks: set[threading.Thread] = set()
         self._tasks_lock = threading.Lock()
         self._stopping = threading.Event()
+        self.inspector = inspector
+        self._inspect_next = 0.0
+        self._foreign: tuple[ClaudeProcess, ...] = ()
+        self._foreign_keys: set[tuple[int, int | None]] = set()
+        self._other: tuple[ClaudeProcess, ...] = ()
 
     # --- the record ----------------------------------------------------------------------------
 
@@ -475,6 +496,14 @@ class TaskSupervisor:
             return "refused", "invalid_payload", {"message": "the two tokens must differ"}
         if not self.profile.holds and not self.config.test_profile:
             return "refused", "profile_violation", {"problems": list(self.profile.problems)}
+        if self._foreign:
+            # A Claude Code process of the tool user outside every tree (section 8.5), under
+            # the test profile too: detection is what this profile still checks.
+            return (
+                "refused",
+                "profile_violation",
+                {"foreign_run": [found.to_dict() for found in self._foreign]},
+            )
         problem = self.trees.problem()
         if problem is not None:
             return "refused", "cgroup_unavailable", {"problem": problem}
@@ -1100,7 +1129,8 @@ class TaskSupervisor:
 
     def watch_round(self) -> None:
         """One round of the executor's watch: its clocks, each live dispatch's time, leftovers
-        and termination, and the orphans it inherited."""
+        and termination, the orphans it inherited, and each second the Claude Code processes
+        of the sandbox (section 8.5)."""
         self._check_clocks()
         with self._lock:
             live = [dispatch for dispatch in self._dispatches.values() if dispatch.live]
@@ -1109,6 +1139,9 @@ class TaskSupervisor:
             self._check_end(dispatch)
         with contextlib.suppress(OSError):
             self.trees.reap()
+        if self.inspector is not None and time.monotonic() >= self._inspect_next:
+            self._inspect_next = time.monotonic() + INSPECT_SECONDS
+            self._inspect(self.inspector, live)
 
     def _check_clocks(self) -> None:
         """A discontinuity the executor sees invalidates its time bound (section 6.6)."""
@@ -1198,15 +1231,98 @@ class TaskSupervisor:
                 return
             late = dispatch.state == LEFTOVER_RUNNING
             ended = len(dispatch.leftover_pids) if late else 0
+            # A last look for session files before the end is recorded: one a copy wrote
+            # since the last inspection is still reported (section 8.5), whatever its timing.
+            final = (
+                [] if self.inspector is None else self._session_entries(self.inspector, dispatch)
+            )
+            dispatch.nested.extend(final)
             self._verified(dispatch, ended)
             dispatch.terminating = False
             self._save(dispatch)
+        for entry in final:
+            self.append("nested_run", dispatch=dispatch, detail=entry)
         self.append(
             "termination_verified",
             dispatch=dispatch,
             detail={"late": late, "leftovers_ended": dispatch.leftovers_ended},
         )
         self._remove_tree(dispatch)
+
+    # --- detection (section 8.5) ---------------------------------------------------------------
+
+    def _inspect(self, inspector: ProcessInspector, live: list[DispatchTools]) -> None:
+        """Detection supplements prevention, and all of it is agent-writable evidence: a
+        Claude Code process in a dispatch's tree is ``nested_run`` (a contained copy, never
+        prevented; the slot stays held while it runs, as one of the tree's processes), and so
+        is a session file written in the tool user's configuration directory while the
+        dispatch is open; one of the tool user's outside every tree is ``foreign_run`` (the
+        profile does not hold: new dispatches are refused while it runs, and the host holds
+        ``profile_violation``); another user's is listed only."""
+        trees = {dispatch.dispatch_id: dispatch.tree.pids() for dispatch in live}
+        try:
+            inspection = inspector.inspect(trees)
+        except OSError as exc:
+            self.log.warning("the Claude Code inspection failed: %s", exc)
+            return
+        new_foreign = [found for found in inspection.foreign if found.key not in self._foreign_keys]
+        self._foreign_keys.update(found.key for found in new_foreign)
+        self._foreign, self._other = inspection.foreign, inspection.other
+        for found in new_foreign:
+            self.append("foreign_run", detail=found.to_dict())
+        for dispatch in live:
+            entries = [
+                {**found.to_dict(), "contained": True}
+                for found in inspection.nested.get(dispatch.dispatch_id, ())
+                if found.key not in dispatch.nested_keys
+            ]
+            entries.extend(self._session_entries(inspector, dispatch))
+            with dispatch.lock:
+                for found in inspection.nested.get(dispatch.dispatch_id, ()):
+                    dispatch.nested_keys.add(found.key)
+                dispatch.nested.extend(entries)
+                dispatch.foreign_seen.extend(found.to_dict() for found in new_foreign)
+                if entries or new_foreign:
+                    self._save(dispatch)
+            for entry in entries:
+                self.append("nested_run", dispatch=dispatch, detail=entry)
+
+    def _session_entries(
+        self, inspector: ProcessInspector, dispatch: DispatchTools
+    ) -> list[dict[str, Any]]:
+        """The session files written in the tool user's configuration directory since the
+        dispatch opened that were not reported yet (one root holds the slot at a time)."""
+        if inspector.config_dir is None:
+            return []
+        found = session_files(inspector.config_dir, to_unix_ns(dispatch.opened_at))
+        if not found:
+            return []
+        entries = []
+        for item in found:
+            session_id = str(item["session_id"])
+            if session_id in dispatch.sessions_seen:
+                continue
+            dispatch.sessions_seen.add(session_id)
+            entries.append(
+                {"how": "session_file", "sessions": [session_id], "pid": None, "contained": True}
+            )
+        return entries
+
+    def claude_processes(self) -> dict[str, Any]:
+        """What the last inspection found outside the dispatches' trees, and the programs it
+        recognises (``hello``)."""
+        inspector = self.inspector
+        return {
+            "inspected": inspector is not None,
+            "programs": [] if inspector is None else inspector.programs.facts(),
+            "foreign": [found.to_dict() for found in self._foreign],
+            "other": [found.to_dict() for found in self._other],
+        }
+
+    @property
+    def foreign_running(self) -> bool:
+        """Whether the last inspection saw a foreign run."""
+        return bool(self._foreign)
 
     # --- what the host reads ----------------------------------------------------------------
 
