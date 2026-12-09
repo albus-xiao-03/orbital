@@ -33,7 +33,16 @@ The test profile (D32) is set only by ``serve --test-profile``, never from the e
 the host link. Under it alone, two variables may point the launcher into the ``.tmp/``
 harness: ``ORBITAL_LAUNCHER_MANAGED_SETTINGS`` (instead of
 ``/etc/claude-code/managed-settings.json``) and ``ORBITAL_LAUNCHER_RUN_USER_HOME`` (instead of
-the run user's home in the user database, where Claude Code keeps its transcripts).
+the run user's home in the user database, where Claude Code keeps its transcripts). A third,
+``ORBITAL_LAUNCHER_TEST_HOLD``, names a file that, while it exists, holds the application of
+the command kind it names (``drain_session``, or ``drain_session <drain id>``) after its
+receipt and the record that it begins (plan R1a 11.2, IT-13c (f)), or loses an extension's
+message on the control path: ``deadline_prepare drop`` (never sent) or ``deadline_prepare
+drop_answer`` (sent, its answer lost), the same for ``deadline_commit`` (IT-15b), or keeps a
+refused abort's freeze before its rechecks (``abort_transition``, IT-13b (d)). A fourth,
+``ORBITAL_LAUNCHER_TEST_ALLOWANCE_SECONDS``, shortens an activation's start-up allowance (120 s
+in print mode, section 8.4 step 5). The profile also serves the session stand-ins (``POST
+/l1/test/session``).
 
 :meth:`LauncherConfig.check_placement` refuses to start when a protected path lies under the
 project root (section 7.8): the release copy, the interpreter, the state, the qualification
@@ -73,6 +82,10 @@ KEY_VARIABLE = "ORBITAL_LAUNCHER_KEY"
 SIGNERS_VARIABLE = "ORBITAL_LAUNCHER_TRUSTED_SIGNERS"
 SETTINGS_VARIABLE = "ORBITAL_LAUNCHER_MANAGED_SETTINGS"
 HOME_VARIABLE = "ORBITAL_LAUNCHER_RUN_USER_HOME"
+HOLD_VARIABLE = "ORBITAL_LAUNCHER_TEST_HOLD"
+ALLOWANCE_VARIABLE = "ORBITAL_LAUNCHER_TEST_ALLOWANCE_SECONDS"
+# Section 8.4 step 5: an activation's start-up allowance in print mode.
+ACTIVATION_ALLOWANCE_SECONDS = 120.0
 DEFAULT_PORT = 8780
 DEFAULT_INTERFACE = "eth0"
 DEFAULT_STATE_DIR = Path("/var/lib/orbital-launcher")
@@ -106,6 +119,8 @@ class LauncherConfig:
     test_profile: bool = False
     managed_settings_path: Path = MANAGED_SETTINGS_PATH
     run_user_home_override: Path | None = None
+    test_hold_path: Path | None = None
+    activation_allowance_seconds: float = ACTIVATION_ALLOWANCE_SECONDS
     max_request_bytes: int = 16 * 1024 * 1024
     socket_timeout_seconds: float = 30.0
     clock_skew_seconds: int = 300
@@ -252,6 +267,15 @@ class LauncherConfig:
             raise ValueError("ORBITAL_CLOCK_DRIFT_PPM cannot be negative")
         settings = _test_only_path(source, SETTINGS_VARIABLE, test_profile)
         home = _test_only_path(source, HOME_VARIABLE, test_profile)
+        hold = _test_only_path(source, HOLD_VARIABLE, test_profile)
+        allowance = env_float(source, ALLOWANCE_VARIABLE, None)
+        if allowance is not None and not test_profile:
+            raise ValueError(
+                f"{ALLOWANCE_VARIABLE} is honoured only under the test profile "
+                "(serve --test-profile)"
+            )
+        if allowance is not None and allowance <= 0:
+            raise ValueError(f"{ALLOWANCE_VARIABLE} must be positive")
         ssh_keygen = shutil.which("ssh-keygen", path=source.get("PATH", os.defpath))
         if ssh_keygen is None:
             raise ValueError("ssh-keygen (OpenSSH) is not on PATH; decisions cannot be verified")
@@ -280,6 +304,10 @@ class LauncherConfig:
             test_profile=test_profile,
             managed_settings_path=settings or MANAGED_SETTINGS_PATH,
             run_user_home_override=home,
+            test_hold_path=hold,
+            activation_allowance_seconds=(
+                ACTIVATION_ALLOWANCE_SECONDS if allowance is None else allowance
+            ),
         )
 
 
