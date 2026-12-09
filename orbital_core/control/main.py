@@ -12,7 +12,9 @@ import sys
 from collections.abc import Sequence
 
 from orbital_core.control import (
+    cancel_command,
     create_command,
+    deadline_command,
     decide_command,
     engagement_command,
     launcher_command,
@@ -20,6 +22,7 @@ from orbital_core.control import (
     select_command,
     sessions_command,
     status_command,
+    transition_command,
 )
 from orbital_core.control.control_client import ControlClient, ControlError
 from orbital_core.control.control_config import ControlConfig
@@ -45,6 +48,9 @@ def build_parser() -> argparse.ArgumentParser:
     create_command.register(commands)
     requests_command.register(commands)
     decide_command.register(commands)
+    deadline_command.register(commands)
+    cancel_command.register(commands)
+    transition_command.register(commands)
     launcher_command.register(commands)
     return parser
 
