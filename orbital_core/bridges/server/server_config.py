@@ -21,7 +21,7 @@ Plan section 7.8 names these, with their defaults:
   protected worker's two users (OD-17); ``serve --check`` reports the profile, and the executor
   refuses dispatches (``profile_violation``) when what it can see of it does not hold.
 
-Two settings section 7.8 does not name:
+Settings section 7.8 does not name:
 
 - ``ORBITAL_EXECUTOR_CGROUP``: the cgroup the sandbox's root-owned supervisor delegates to the
   executor, under which it creates each dispatch's cgroup. Without it the executor follows each
@@ -29,6 +29,9 @@ Two settings section 7.8 does not name:
 - R1's ``ORBITAL_BRIDGE_WORKDIR``, kept as the project root on the worker side (default: the
   current directory): a command runs there when the directory the exec client names cannot be
   entered here.
+- Under the test profile only, ``ORBITAL_TOOL_PATH`` and ``ORBITAL_TOOL_HOME``: the tool user's
+  ``PATH`` and ``HOME`` (default: the system's programs and the user database's home), so a
+  fixture's programs are found as ``claude`` is in a worker sandbox. Refused otherwise.
 
 The test profile is set only by ``serve --test-profile``, never from the environment or the
 host link: under it the executor serves dispatches where the worker profile does not hold, and
@@ -64,6 +67,7 @@ DEFAULT_LEFTOVER_GRACE_SECONDS = 10.0
 # The tool user's PATH: the system's programs only (nothing from the executor's environment).
 TOOL_PATH = "/usr/local/bin:/usr/bin:/bin"
 WORKER_SHELL = "bash"
+TEST_ONLY = "is honoured only under the test profile (serve --test-profile)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +90,8 @@ class ServerConfig:
     drift_ppm: int = DEFAULT_DRIFT_PPM
     test_profile: bool = False
     tool_path: str = TOOL_PATH
+    # The tool user's HOME instead of the user database's (the test profile's only).
+    tool_home: Path | None = None
     worker_shell: str = WORKER_SHELL
     max_request_bytes: int = 16 * 1024 * 1024
     socket_timeout_seconds: float = 30.0
@@ -110,6 +116,10 @@ class ServerConfig:
             not isinstance(self.cgroup, Path) or not self.cgroup.is_absolute()
         ):
             raise ValueError("cgroup must be an absolute path")
+        if self.tool_home is not None and (
+            not isinstance(self.tool_home, Path) or not self.tool_home.is_absolute()
+        ):
+            raise ValueError("tool_home must be an absolute path")
         if not self.leftover_grace_seconds >= 0:
             raise ValueError("the leftover grace cannot be negative")
         if self.freeze_margin_ns < 0:
@@ -161,6 +171,12 @@ class ServerConfig:
         if drift < 0:
             raise ValueError("ORBITAL_CLOCK_DRIFT_PPM cannot be negative")
         state_dir = env_path(source, "ORBITAL_EXECUTOR_STATE_DIR", None)
+        tool_path = env_text(source, "ORBITAL_TOOL_PATH", "")
+        if tool_path and not test_profile:
+            raise ValueError(f"ORBITAL_TOOL_PATH {TEST_ONLY}")
+        tool_home = env_path(source, "ORBITAL_TOOL_HOME", None)
+        if tool_home is not None and not test_profile:
+            raise ValueError(f"ORBITAL_TOOL_HOME {TEST_ONLY}")
         workdir = env_text(source, "ORBITAL_BRIDGE_WORKDIR", "")
         return cls(
             key=key,
@@ -177,6 +193,8 @@ class ServerConfig:
             freeze_margin_ns=round(margin * NS_PER_SECOND),
             drift_ppm=drift,
             test_profile=test_profile,
+            tool_path=tool_path or TOOL_PATH,
+            tool_home=tool_home,
         )
 
 
