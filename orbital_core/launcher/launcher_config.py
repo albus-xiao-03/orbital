@@ -51,6 +51,7 @@ record, the trusted signers, the managed settings and the pinned binary.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import pwd
 import shutil
@@ -207,8 +208,11 @@ class LauncherConfig:
             raise ValueError(f"the run user {self.run_user!r} does not exist") from None
 
     def protected_paths(self) -> dict[str, Path]:
-        """What no agent may write, by name (sections 5.3, 8.6)."""
-        return {
+        """What no agent may write, by name (sections 5.3, 8.6). The run user's Claude
+        Code directory holds the user configuration, the transcripts and the credential
+        file; it is left out while the user database does not know the run user, a
+        problem ``check`` reports and the launcher records at its start."""
+        paths = {
             "the release copy": release_copy_dir(),
             "the Python interpreter": Path(sys.executable),
             "the state directory": self.state_dir,
@@ -217,6 +221,9 @@ class LauncherConfig:
             "the managed settings": self.managed_settings_path,
             "the pinned Claude Code binary": self.claude_bin,
         }
+        with contextlib.suppress(ValueError):
+            paths["the run user's Claude Code directory"] = self.run_user_home() / ".claude"
+        return paths
 
     def check_placement(self) -> None:
         """Refuse when a protected path lies under the project root (section 7.8)."""
