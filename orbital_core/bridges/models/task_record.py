@@ -10,6 +10,7 @@ from typing import Any, ClassVar, Self
 
 from orbital_core.bridges.models.delivery_outcome import DeliveryOutcome
 from orbital_core.bridges.models.dispatch_state import DispatchState
+from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
 from orbital_core.bridges.models.outcome_class import OutcomeClass
 from orbital_core.bridges.models.task_result import TaskResult
@@ -418,21 +419,33 @@ class TaskRecord:
         return replace(self, **changes)
 
     def tombstone(self) -> Self:
-        """The record after pruning: status, outcome class and digests stay; the text goes."""
+        """The record after pruning (D15): status, outcome class, error, digests and ids stay;
+        the response text goes and ``response_pruned`` says so. Every settled status is pruned
+        alike, so a v1-submitted task is kept whole or not at all (section 7.7)."""
         if not self.is_settled:
             raise ValueError("only a settled task is pruned")
-        if self.status is not TaskStatus.SUCCEEDED:
-            return self
         return replace(self, response=None, response_pruned=True)
 
     def to_v1_result(self) -> TaskResult:
-        """R1's record shape, with v2-only codes mapped (section 7.7)."""
+        """R1's record shape, with v2-only codes mapped (section 7.7). A task closed before
+        dispatch with a refusal (status ``rejected``, which R1's server never reports in a
+        record) reads as R1's ``failed`` with ``executor_failed``: it could not start. A pruned
+        record has no R1 form, since a v1 record is never shown without its response: the
+        gateway answers it ``404``."""
+        if self.response_pruned:
+            raise ValueError("a pruned record has no R1 form")
         if self.error is None:
             if self.status is TaskStatus.SUCCEEDED and self.response is not None:
                 return TaskResult.succeeded(self.task_id, self.response)
             return TaskResult.running(self.task_id)
-        code = self.error.code.v1_equivalent
         message = self.error.message
+        if self.status is TaskStatus.REJECTED:
+            return TaskResult.from_error(
+                self.task_id,
+                ErrorCode.EXECUTOR_FAILED,
+                f"The task could not start: {message} (v2 code {self.error.code.value})",
+            )
+        code = self.error.code.v1_equivalent
         if code is not self.error.code:
             message = f"{message} (v2 code {self.error.code.value})"
         return TaskResult.from_error(self.task_id, code, message)
