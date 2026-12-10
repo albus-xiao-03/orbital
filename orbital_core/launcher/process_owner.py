@@ -25,11 +25,12 @@ output; for a script the interpreter must still open it by that path).
 
 The kernel's ``cgroup.events`` confirms a freeze (``frozen 1``) and an exit (``populated 0``).
 At its own start the launcher kills every dispatch cgroup a previous incarnation left, and
-records what it found, so no Claude Code process outlives a launcher crash.
+records what it found, so no Claude Code process a crashed launcher left runs past its next
+start.
 
 Whether the parent-death signal reaches the process depends on the launcher's grant: the kernel
 delivers it only if the dying launcher may signal ``claude-run`` (``CAP_KILL``); the cgroup kill
-at the next start covers the gap otherwise (measured on this kernel, F1).
+at the next start covers the gap otherwise (measured on Linux 7.0.14 during development).
 """
 
 from __future__ import annotations
@@ -345,7 +346,7 @@ class LaunchDirectory:
         executing the binary again through ``/proc/self/exe`` reaches the file's (removed)
         directory entry, and the ruleset's check walks up from that entry's directory: had the
         link only been removed in place, that walk would still meet the executable directory's
-        rule (measured on this kernel, ``.tmp/r1a/landlock/``)."""
+        rule (measured on Linux 7.0.14 during development)."""
         retired = self.retired_dir / self.exe.name
         try:
             self.exe.rename(retired)
