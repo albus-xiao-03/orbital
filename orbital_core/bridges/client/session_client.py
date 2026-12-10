@@ -146,6 +146,10 @@ class SessionClient:
                     f"{reply.message}{note}; it may still be running. Read it again with: "
                     f"orbital-bridge task {task_id}",
                 )
+            if reply[0] == 404:
+                problem = self.capabilities()
+                if problem is not None:
+                    return TaskOutcome(task_id, error=problem)
             outcome = record_outcome(task_id, *reply, GET_RECORD_STATUSES)
             if outcome.settled or budget == 0:
                 return outcome
