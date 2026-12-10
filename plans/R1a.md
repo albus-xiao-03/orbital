@@ -1,10 +1,10 @@
 # R1a Implementation Plan — engagement binding and Claude session continuity
 
-> **Status:** Revision 9, approved by you on 2026-12-07 (G0, plan approval). Nothing is implemented. Your decisions stand as §5.1 records them: the isolated launcher is the design (OD-13); a copy of the CLI or a native gesture is contained (OD-16, restated in your Revision 6 request); the worker sandbox is a protected, unprivileged worker under a separately protected supervisor, and privileged work is yours (OD-17, your D25). The launcher's feasibility gates (LG-1 … LG-10) remain open, and a live run still needs your separate grant (G2). A gateway or combined design appears only as a conditional later proposal, which needs a named capability gap and its own evaluation (§5.8, §5.9). One part of OD-16 cannot be enforced with the stock CLI and a writable worker, and stays open: a copy that an approved task's own tools start writes the shared project with that task's authority (K-INHERIT, §5.7). Four gates apply in order (§3.4): plan approval, offline fixture work, live-test permission, release acceptance; plan approval needs no decision about live runs. This revision changes no code and runs nothing live.
+> **Status:** Revision 9, approved by you on 2026-12-07 (G0, plan approval). Phases 1–8 are implemented with Phase 9's fixes and pass G1 on fixtures, and the documents of Phase 11 are written; nothing has run live, and §11.8 records the verification status as of 2026-12-10. Your decisions stand as §5.1 records them: the isolated launcher is the design (OD-13); a copy of the CLI or a native gesture is contained (OD-16, restated in your Revision 6 request); the worker sandbox is a protected, unprivileged worker under a separately protected supervisor, and privileged work is yours (OD-17, your D25). The launcher's feasibility gates (LG-1 … LG-10) remain open, and a live run still needs your separate grant (G2). A gateway or combined design appears only as a conditional later proposal, which needs a named capability gap and its own evaluation (§5.8, §5.9). One part of OD-16 cannot be enforced with the stock CLI and a writable worker, and stays open: a copy that an approved task's own tools start writes the shared project with that task's authority (K-INHERIT, §5.7). Four gates apply in order (§3.4): plan approval, offline fixture work, live-test permission, release acceptance; plan approval needs no decision about live runs. This revision changes no code and runs nothing live.
 > **Implements:** `specs/R1a.md` (R1a-01 … R1a-08, acceptance R1a-A1 … R1a-A7) · **Builds on:** R1 as implemented in `orbital_core.bridges` at `1ce58b8` · **Governed by:** `CONSTRICTION.md`, which overrides this plan, every decision in it and every permission recorded in it.
 > **Branch:** `dev/advance` · **Revision 1:** `85d557d` (2026-11-28) · **Revision 2:** `b55a739` (2026-11-29) · **Revision 3:** `4ce7259` (2026-11-30) · **Revision 4:** `120bacb` (2026-12-04) · **Revision 5:** `7eb7dff` (2026-12-04) · **Revision 6:** `bece7b6` (2026-12-04) · **Revision 7:** `bdf88e8` (2026-12-05) · **Revision 8:** `4ce44bb` (2026-12-06) · **Revision 9:** `4d84779` (2026-12-07), approved by you on 2026-12-07, made from Revision 8 as committed in `4ce44bb`, after the review of the Revision 9 amendment. §17 lists every correction with its test and closing evidence.
 > **Plan family:** `plans/R1a.md` → `plans/R2.md` → `plans/R3.md` → `plans/R4.md`, released in that order. Each plan stands on its own; §16 lists what later plans extend.
-> **Labels used in this plan:** **Operator decision** (OD-n): settled by you; never reopened here. **Recommendation**: my technical proposal, awaiting your approval. **Assumption**: not yet established, with the evidence that will settle it. **Request**: a future permission request, not granted. **Granted permission**: a permission you gave earlier, with its date. **Open**: a requirement this plan cannot yet show to be met, with its blocker and the smallest verification that could close it. **Conditional (§5.8)**: belongs only to a later gateway or combined proposal, which needs a named capability gap and its own evaluation; not part of this design. **Documented**: stated in Claude Code's documentation as read on 2026-12-04 (§2.3), not yet observed on your installation. Tests are **planned** unless marked **fixture-verified** (run with fakes, fixtures or this sandbox only) or **observed** (run against a genuine CLI, provider, sandbox or Mac), each with its evidence; no test in this plan has run. In protocol text, a *verified* response (for example verified `400 invalid_request`) is R1's term for a reply whose authentication the client checked; it is not a test label.
+> **Labels used in this plan:** **Operator decision** (OD-n): settled by you; never reopened here. **Recommendation**: my technical proposal, awaiting your approval. **Assumption**: not yet established, with the evidence that will settle it. **Request**: a future permission request, not granted. **Granted permission**: a permission you gave earlier, with its date. **Open**: a requirement this plan cannot yet show to be met, with its blocker and the smallest verification that could close it. **Conditional (§5.8)**: belongs only to a later gateway or combined proposal, which needs a named capability gap and its own evaluation; not part of this design. **Documented**: stated in Claude Code's documentation as read on 2026-12-04 (§2.3), not yet observed on your installation. Tests are **planned** unless marked **fixture-verified** (run with fakes, fixtures or this sandbox only) or **observed** (run against a genuine CLI, provider, sandbox or Mac), each with its evidence; §11.8 records which have run: all fixture-verified, none observed. In protocol text, a *verified* response (for example verified `400 invalid_request`) is R1's term for a reply whose authentication the client checked; it is not a test label.
 > **Words used:** *host service* is `orbital-host`, on the machine that runs the sandboxes, outside them. *Launcher* is `orbital-launcher`, the enforcement point. It runs in the operator-only **launch sandbox**, which alone starts Claude Code and holds your login, the transcripts and the managed settings (§5.7). The *worker sandbox* is where Claude Code's shell commands, hooks and MCP servers run (revision 4's Claude sandbox). *Executor* is `orbital-bridge serve` in the worker sandbox; it hosts the **exec service** and, from R2, the worker socket. *Exec client* is the launcher's forwarding program, set as Claude Code's shell and shell prefix. *Relay* is `orbital-codex serve` in the Codex sandbox; it owns Codex's app-server on thread C and records thread proofs (§5.7). *Dispatch* is one task's time-bounded permission at the launcher. *Transition* is one approved creation, switch, return or adoption, identified by its id (§8.4). *Launcher record* is the launcher's durable record of what a dispatch and a transition did (§6.7), replacing revision 4's access record. *Gateway* is `orbital-gateway`, which appears only in the conditional §5.8. *Coordinating agent* is Codex, which the specification calls the coordinator. *Operator* is you. *Release check* is the launcher's verification before a prompt may leave (§8.2). *Time bound* is an enforcement point's conservative bound on the host's clock (§6.6).
 
 ## Contents
@@ -180,7 +180,7 @@ Passing G1 says nothing about G2 or G3; a fixture result is never reported as li
 
 ### 4.1 Requirements
 
-| Req | Short form | Design element | Verified by (all planned) |
+| Req | Short form | Design element | Verified by (status in §11.8) |
 |---|---|---|---|
 | R1a-01 | Stable engagement; bind the Codex thread and the selected Claude root; operator starts or selects the first session; Codex's first creation uses the same path; reattach recovers the binding; no workaround through another engagement or client | Engagement record and coordinator credential at the host; thread proof by the relay's attestation of the exact command, session and revision (OD-8, §5.7); `orbital-control engagement create`, `select`, `create` | UT-ENG, UT-ATT; IT-01a, IT-02, IT-07; S-1, S-6 |
 | R1a-02 | Distinct task id; ordinary tasks as turns of the selected session by verified provider id; record task, session, thread, dispatch evidence; resume across processes; fail visibly on mismatch; exact identity | Host task ledger; dispatch opened at the launcher by a stable id; `--resume`/`--session-id`, started only by the launcher; `init` and `result` checks; launcher record (§6.7, §8.2) | Phase F; UT-DISP, UT-LAUNCH; IT-01; IT-11b; L-1; S-1 |
@@ -1346,7 +1346,7 @@ Total at most 19.
 - `landlock/`: a probe of this kernel's Landlock ABI and cgroup delegation, recorded before any fixture relies on them.
 - `tests/`, `runs/`, `stage-r/`.
 
-### 11.3 Test matrix (all planned)
+### 11.3 Test matrix (status in §11.8)
 
 | ID | Scenario | Expected |
 |---|---|---|
@@ -1441,7 +1441,7 @@ Evidence: commit; versions; host, launcher, relay and executor logs; `orbital-co
 
 ### 11.6 Verification split
 
-| Requirement | After Phases 9–10 (planned) | Only your run shows |
+| Requirement | After Phases 9–10 (status in §11.8) | Only your run shows |
 |---|---|---|
 | R1a-01, OD-8 | Fixture attestation (IT-07); Stage R with fixture threads | LG-5, S-0b, S-0c, S-1, S-6 |
 | R1a-02 | Fixture; real continuity through the launcher (L-1) | Through your sandboxes (S-1) |
@@ -1457,6 +1457,158 @@ R1a's own evidence is headless: caller identity through the relay's attestation 
 ### 11.7 Hand-over report (Phase 12)
 
 The commit; what ran, by component and interpreter; Stage R runs counted per §3.3; the launcher's gate status (LG-1 … LG-10) and print mode's release qualification (RG-1 … RG-3); S-LW (required, OD-17) and S-0b as recorded; each requirement's status with evidence; deviations; open items from §5.7.
+
+### 11.8 Verification status (Phase 12, 2026-12-10)
+
+Implemented: Phases 1–8; Phase 9's fixes: the managed settings' owner and mode checked before each launch, beside their digest (§5.3, §5.7 step 1), the run user's Claude Code directory protected by the placement check (§5.3, §8.6), the host's and the relay's stored times ordered and compared by value, not as text (D15's pruning among them), an activation's outcome reporting no admission once an `init` after the release differed from your signed context (§6.4 step 3), a refusal for an `init` reporting another session closed `session_mismatch` whichever of the launcher's checks sees it first (§6.5, §8.2 step 4), and texts corrected that cited development notes, deferred to a later phase or overstated what the launcher ensures; and the documents of Phase 11. Not run: Phase 0.5 (yours); Phase F, Phase 10 and Stage R, since G2 is not granted; Phase 13 (your acceptance). Every result below is **fixture-verified**: it ran in my development sandbox with this plan's fakes and fixtures. Nothing is **observed**: no test ran against a genuine Claude Code CLI, a provider, Codex, a Docker sandbox or your Mac. Passing G1 says nothing about G2 or G3 (§3.4).
+
+**Commits.** On `dev/advance` after `ae28f74`, one file per commit, `git var GIT_AUTHOR_IDENT` checked before each phase's commits:
+
+| Phase | Commits | Range |
+|---|---|---|
+| 1 | 86 | `ae28f74..71abcb1` |
+| 2 | 40 | `71abcb1..26802e8` |
+| 3 | 18 | `26802e8..2fb5226` |
+| 4 | 30 | `2fb5226..79e48b4`, with a fix to Phase 3's `bridges/cli/propose_command.py` |
+| 5 | 7 | `79e48b4..a2c5095` |
+| 6 | 16 | `a2c5095..abc3252` |
+| 7 | 3 | `abc3252..b1491b1` |
+| 8 | 9 | `b1491b1..ebe8489` |
+| 9 | 13 | `ebe8489..82c8abd` |
+| 11 | 3 | `82c8abd..faf99f0` |
+
+Phase 12's commit, which adds this section, follows them. The code counts 117 `add:` and 105 `change:` commits, where §10 estimated about 117 and 67: 34 changes went to files beyond their phase's row and 9 row files needed none (see the deviations below), and Phase 9 added 13.
+
+**What ran, by component and interpreter.** Linux 7.0.14 (x86_64), Landlock ABI 8, cgroup v2 delegated through a test helper, and the fixture users `orbital-launcher`, `claude-run`, `orbital-exec` and `orbital-tool`:
+- All of `orbital_core` (163 source files): `ruff format --check` and `ruff check`, and strict `mypy` (target 3.11) under Python 3.14.10, 3.11.18 and 3.12.16.
+- The temporary harness under `.tmp/r1a/` (§11.2), on each of the three interpreters:
+  - in-process tests;
+  - kernel-stack tests, which run the host service, the launcher, the executor with its exec service, and the relay as separate processes under the fixture users. They use real Landlock rulesets, cgroups (freeze, kill, events), `SO_PEERCRED`, and network namespaces for the no-route cases.
+  - Fakes stand in for Claude Code's print mode, a worker-side copy of the CLI, the provider's hosts, Codex's app-server, the clocks, the freezer and the links.
+- Each phase's exit gate ran on all three interpreters, with every earlier phase's tests too, except Phase 7's, which was scoped. The table counts each gate's last run. The first runs of Phase 2's and Phase 4's gates failed, and their second runs passed. Phase 8's run had three failures, all caused by races in the harness, and only its two failing modules ran again. G1 passed on its fourth run:
+
+| Phase | Tests passed on each interpreter |
+|---|---|
+| 1 | 122 |
+| 2 | 492 |
+| 3 | 508 |
+| 4 | 693 |
+| 5 | 802 |
+| 6 | 956 |
+| 7 | 305, a scoped gate |
+| 8, the whole matrix | 1,011, 1,012 and 1,013 of 1,013 (3.14, 3.11 and 3.12) |
+| 9, the whole matrix (G1) | 1,023 |
+
+  Phase 8's failures were timing races in the temporary harness, not in the code: a deadline view read before the host had refreshed its exit facts, and a process id read before the helper had written it. Re-running their two modules found a third, one port handed to two services. With the three fixed, those modules passed on all three interpreters, 28 tests each.
+
+  Phase 2's first run failed four tests on 3.14, all from one race in the harness. Phase 4's failed 24 tests on 3.11, where Python 3.11's argparse could not parse the attested form of `propose switch` (the fix to Phase 3's `bridges/cli/propose_command.py` in the table above), and one on 3.12, a race in the harness.
+
+  G1's first run failed once, on 3.14, where 1,016 of 1,017 tests passed; 3.11 and 3.12 passed all 1,017. UT-SNAP compared two snapshot times as text, and `format_time` omits a zero fraction, so `10:30:28Z` sorts after `10:30:28.002Z`. The host's and the relay's stores ordered and compared their times the same way in SQL. Phase 9 orders them by value, with two regression tests.
+
+  G1's second run passed 1,018, 1,014 and 1,013 of 1,019 tests on 3.14, 3.11 and 3.12. Three of IT-05's six stacks met a defect in the code. When an activation's late `init` differed from your signed context and its response start was read before the freeze, the launcher withheld the admission, but its outcome said `admitted`, so the host refused your discard; the two tests after it on that stack then failed on the hold it left. Phase 9's fix comes with a kernel test that makes the race certain. The other three failures were races in the harness: a run's state read before the launcher had ended it, an extension margin too narrow for the suite's load, and a port probed in the kernel's ephemeral range that an outgoing connection took first.
+
+  G1's third run failed once, on 3.14, where 1,020 of 1,021 tests passed; 3.11 and 3.12 passed all 1,021. It met a defect in the code: an `init` that names another session must fail the dispatch `session_mismatch` (§6.5, §8.2 step 4), but when the launcher's own release check saw that `init` before its output reader had handled it, the dispatch failed `not_started`. Phase 9 closes that refusal `session_mismatch` too, with an in-process regression test. The table counts G1's fourth run, on the final tree.
+
+  G1 ran with Phase 11's documents in place, so its CLI-1a checked the `docs/bridges.md` delivered.
+
+**Stage R.** 0 runs, counted per §3.3. No live Claude start, signed-in Codex run or provisioned sandbox was used.
+
+**Gates.**
+- LG-1 … LG-10: open, since none ran. Only their fixture parts exist: IT-07 for LG-5, IT-16 for LG-8, IT-15 for LG-9 and UT-TIME for LG-10.
+- RG-1 … RG-3: not run, so no qualification record exists (D32). Without one, the host refuses every task (`release_gate_unqualified`), and outside its test profile the launcher refuses the unqualified mode. R1a therefore takes no real task until you install a record (S-LG2).
+- S-LW and S-0b: not recorded.
+- Phase 0.5: your R1 re-test (A-1, A-2, A-3 of `plans/R1-fix.md`) is not recorded.
+
+**Requirements.** Every ID of §11.3 has fixture tests in the harness, all 48 of them, and each passed in G1. Each requirement is **open**: its fixture tests pass, and its live evidence has not run. The columns follow §4's traceability and §11.6.
+
+| Requirement | Fixture-verified by | Not shown (live or yours) |
+|---|---|---|
+| R1a-01, OD-8 | UT-ENG, UT-ATT; IT-01a, IT-02, IT-07 | LG-5, S-0b, S-0c, S-1, S-6 |
+| R1a-02 | UT-DISP, UT-LAUNCH (both capability variants); IT-01, IT-11b | Phase F; L-1; S-1 |
+| R1a-03 | UT-DEC, UT-SIGN, UT-CUTOFF; IT-02, IT-03 | S-2, S-3 |
+| R1a-04, OD-12, OD-14 | UT-DEC, UT-SEL, UT-CUTOFF, UT-TIME, UT-EPOCH, UT-HANDOFF, UT-ADMIT, UT-RELEASE; IT-02 … IT-06, IT-03b, IT-03c, IT-05b, IT-13, IT-13b, IT-13c, IT-15, IT-15b | F-1, F-2; RG-1 … RG-3; L-2, L-3, L-4, L-7; S-2, S-3, S-5 |
+| R1a-05, OD-1 | UT-SLOT, UT-LAUNCH, UT-GATES, UT-EVIDENCE; IT-04, IT-10, IT-10b, IT-11c, IT-13c, IT-14, IT-16 | F-1, F-10; L-4; S-LG2, S-4, S-LW |
+| R1a-06 | UT-REC; IT-05, IT-05b, IT-08, IT-09, IT-11, IT-11b | L-5; S-5 |
+| R1a-07 | UT-SNAP; IT-06 | S-7 |
+| R1a-08 | V1-REG, IT-06, IT-07, SA-1a, PKG-1a, CLI-1a | S-6, S-7 |
+| Your allowance | — | S-LG4 |
+
+**Deviations from this plan.**
+
+*Files beyond the rows of §10.* 34 changes went to files outside their phase's row, and 9 row files needed no change. Paths are relative to `orbital_core/`.
+- Phase 3: `codex/relay_store.py` (an attestation bound to a withdrawal), `bridges/client/utils/session_client.py` (`RequestOutcome` beside `TaskOutcome`), and the shared helpers and answer documents of `propose`, `show` and `approve` in `bridges/cli/utils.py`, `bridges/cli/delegate_command.py`, `control/utils.py`, `control/decision_signer.py`, `control/create_command.py` and `control/select_command.py`.
+- Phase 4: the deadline extensions on the launcher's and the executor's side, in `launcher/launcher_service.py`, `launcher/exec_client.py`, `bridges/server/task_supervisor.py`, `bridges/server/bridge_server.py` and `bridges/models/executor_command.py`; and `host/decision_verifier.py`, `host/utils.py`, `host/authorization_epoch.py`, `host/host_service.py`, `host/agent_request_handler.py`, `host/operator_request_handler.py`, `launcher/launcher_config.py`, `launcher/hook_command.py`, `launcher/admission_tracker.py`, and Phase 3's `bridges/cli/propose_command.py` (an argument form that Python 3.11 accepts).
+- Phase 5: `bridges/server/bridge_server.py` and `launcher/launcher_service.py`.
+- Phase 6: `bridges/server/bridge_server.py`, `launcher/launcher_service.py`, `launcher/control_server.py`, `launcher/history_chain.py` and `control/status_command.py`, so that the tombstone, your adoption and disk pressure land with their consumers.
+- Phase 8: `bridges/models/task_record.py`, `host/session_authority.py` and `host/host_service.py` (retention, the v1 view and the v1 resubmission answer), and `bridges/cli/utils.py` (the exit-code header of the help epilog).
+- No row after Phase 1 lists a model; two changed: `bridges/models/executor_command.py` in Phase 4 and `bridges/models/task_record.py` in Phase 8.
+- Row files left unchanged: Phase 2's `host/agent_request_handler.py`, since Phase 1's routes served Phase 2; Phase 5's `bridges/executor/claude_code_executor.py`, `bridges/executor/utils/claude_code_executor.py`, `bridges/server/exec_service.py`, `bridges/server/tool_tree.py` and `launcher/process_owner.py`, since IT-10 and IT-10b found nothing missing; Phase 7's `host/agent_request_handler.py`, `host/operator_request_handler.py` and `bridges/cli/selection_command.py`, whose behaviour came with Phases 1–3.
+
+*Tests and gates.*
+- UT-RELEASE: IT-02 shows the planted `CLAUDE.md` line and IT-05 a late `init` difference; no fixture shows a planted project rule, a competing project skill (`context_shadowed`), a derived file changed between launch and release, or an `init` before the gate whose context differs from your signed one.
+- UT-LAUNCH: with the script fake, `/proc/self/exe` is the interpreter, which runs until the backstop freezes it (`unexpected_program`); the refusal is shown with a copy of `dash` as the pinned binary.
+- IT-05b: R1a admits one task at a time, so the settlement during the hold is the held task's own, by your `engagement close`.
+- The host runs in the test process, so its SIGKILL in IT-05, IT-13c (d) and (e) and UT-EPOCH is a stop where it stands or a `StoppingError` at a chosen step; the launcher and executor get a real one.
+- The test machine's kernel reports its clock unsynchronized, which by §6.6 issues no cutoff, so fixture hosts read it as synchronized; UT-TIME tests the unsynchronized status.
+- Emulated conditions:
+  - IT-10, IT-10b and IT-11c run the executor in its own network namespace (only `lo`), since on a shared loopback "no route" proves nothing;
+  - IT-09's disk pressure is a zero file-size limit on the launcher and executor, and a host-store connection refusing each commit that changes rows;
+  - PKG-1a builds offline from a copy, with the system's setuptools wheel and no build isolation.
+- V1-REG's source, `.tmp/relocation-verify/tests`, no longer exists; V1-REG is rebuilt from R1's documented behaviour in `docs/bridges.md`.
+
+*Plan defects and how the code resolves them.*
+- §10 puts restart recovery in Phase 6, but Phase 4's row tests restarts (IT-13c (d), UT-EPOCH, UT-HANDOFF): transitions are recovered at a host start by `resume_transitions` in `orbital_core/host/transition_coordinator.py`.
+- S-0c's attach token: Codex 0.172.0 refuses `--remote-auth-token-env` on a `unix://` remote, so `orbital-codex attach-token` prints a one-time code naming a one-time proxy socket (one connection, 600 s) and the `codex --remote` command.
+- §5.7 grants the launcher only `CAP_SETUID` and `CAP_SETGID`, yet ends Claude Code with it by `PR_SET_PDEATHSIG` (K12, L-5). Without `CAP_KILL` neither that signal nor the executor's SIGTERM reaches another user's processes, so the code ends processes by `cgroup.kill`, and a process a crashed launcher left runs until the launcher's next start kills it. Ambient capabilities also survive the change to `claude-run`; the code clears them before executing Claude Code. The fixtures run with and without `CAP_KILL`; your choice of the capability grant is pending.
+- With nothing selected, the working state during a transition is `unbound`, not §6.2's `transition_pending` or `activating`, which assume a selected A; the snapshot's `transition` marker shows it.
+- §6.6: no approval outlasts the cutoff. An `extend_deadline` approval is capped at the new deadline; capped at the current one, it would hide §6.6's `deadline_passed`.
+- §8.5 reports `nested_run` to you and to Codex, but the task record has no field for it: it is in the executor's record and your timeline only.
+- §5.7's `SessionStart` row and IT-16 open a `session_change_unauthorized` hold; no such hold kind exists: the process is frozen and the task fails `session_change_unauthorized`, the new id retired.
+- §8.6: a query for a dispatch id never opened tombstones it; so that a diagnostic read fences nothing, only the reconciliation read (`GET /l1/dispatches/<id>?reconcile=1`) does.
+- §8.4 step 8 defines resolutions only for `activation_uncertain`, though other holds wait "until you resolve" them. The code adds `--as release` for every kind but `drain_pending` (released by its evidence only): your signed decision lifts the hold, and the record keeps what was established.
+- §10's Phase 6 row omits `orbital_core/host/session_authority.py`, so §8.6's reconciliation is its subclass `ReconcilingAuthority`, which the host service runs. Known limit: only the subclass re-reads the facts of an extension whose outcome arrives after its task settled; `SessionAuthority` alone misses them.
+- §8.6 returns superseded requests to `pending` only after reconciliation without a restore; the code returns them at the start and closes them `unknown` when a hello detects one. Known limit: a request you re-approve before a late detection is not reclosed; its transition waits behind the `integrity_failure` holds.
+- §6.6 has a restarted exec service enforce the deadline its record holds; the code is stricter, ending at its start every tool an earlier incarnation left (dispatch `lost`).
+- SA-1a's AF_UNIX list omits the executor's abstract socket that keeps D8's one executor per user; SA-1a allows it by name.
+- Left to F-1:
+  - if print mode reads standard input before `SessionStart`, the plan has the launcher write the bytes at start; it only writes them after `SessionStart` admitted the target;
+  - `SHELL` and `CLAUDE_CODE_SHELL_PREFIX` are set in the managed `env` and, per launch, in the process environment; F-1 shows which the pinned CLI honours.
+
+*Behaviour decided beyond the plan.*
+- §6.4 has no operation for §7.3's signed credential rotation; the code adds `credential_rotate`.
+- §7.5's attested form is also read inside one `bash -lc`, `bash -c`, `sh -c` or `zsh -lc` wrapper, as Codex reports it, and its first line allows only plain words and quotes without expansion; anything else yields no attestation.
+- Variables §7.8 does not name:
+  - launcher: `ORBITAL_LAUNCHER_KEY`, `ORBITAL_LAUNCHER_TRUSTED_SIGNERS`, `ORBITAL_LAUNCHER_CLAUDE_ARGS` (checked against §8.5's deny-list);
+  - relay: `ORBITAL_RELAY_KEY`, `ORBITAL_RELAY_BIND`, `ORBITAL_RELAY_PORT` (8768), `ORBITAL_RELAY_STATE_DIR`, `ORBITAL_RELAY_CODEX_BIN`;
+  - executor: `ORBITAL_EXECUTOR_CGROUP`, its delegated cgroup; without it the profile is unsupported;
+  - test profile only: `ORBITAL_LAUNCHER_MANAGED_SETTINGS`, `ORBITAL_LAUNCHER_RUN_USER_HOME`, `ORBITAL_LAUNCHER_TEST_HOLD`, `ORBITAL_LAUNCHER_TEST_ALLOWANCE_SECONDS`, `ORBITAL_TOOL_PATH`, `ORBITAL_TOOL_HOME`, and the route `POST /l1/test/session`.
+- Claude Code's explicit environment (§5.7) keeps the launcher's proxy and certificate variables (`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and kin), never a credential or an endpoint.
+- `task` reads once unless given `--max-wait`; §7.5 sets no default.
+- §5.7's hooks block on an unreachable launcher only for gating events; recording events exit 0, since exit 2 on `Stop` continues the turn.
+- Both watches act two rounds (0.2 s) before U reaches the cutoff minus m; `freeze_late` is recorded whenever the confirmation's U passes the deadline, lateness between L and U.
+- The host re-reads a hello only when it has none or the link is down; a command sent with a restarted launcher's old epoch is refused `epoch_superseded`, its task failing `not_started`, never retried.
+- With no session selected, `propose` names its starting point as `--revision 0` alone.
+- §8.4 gives a closed X's request no state: an abort leaves it `cancelled`, a discard `failed`.
+- Workspace `CLAUDE.md` files stay excluded (§5.7) even when signed: the launcher passes your signed text through `--append-system-prompt`, each piece headed by its path, 96 KiB in all at most, so no read can differ from it.
+- Added operator routes: `GET /v2/tasks/<id>/deadline` (the deadline and each endpoint's enforcement) and `POST /v2/tasks/<id>/instrument-evidence` (an outside instrument's timestamped effect, possibly a `cutoff_breach`).
+- To recognise §8.5's worker-side Claude Code where `/proc/<pid>/exe` is another user's, the executor checks the program its command line names by file identity or content, never by name, flags or environment.
+- The launcher pushes no notices (§8.6): the host stores each admission and gate refusal it reads before acting on it or reading past it.
+- Disk pressure (§8.6): each store publishes whether it can be written, probed at most every 5 s, and a commitment waits, recording nothing, until all can be.
+- A launcher record found not intact settles an in-flight dispatch by §8.6's fifth row: its process taken as possible, `orphan_running` folded into one `outcome_unknown` hold that keeps the slot until your release.
+- D15's pruning runs in each settlement's or verified termination's transaction and prunes v1-submitted tasks like v2 ones; v1 reads the tombstone as no record (`404 unknown_task`).
+- v1 answers beyond §7.7, asserted in V1-REG: `401` (`no_credential`) before an engagement opens; `400 invalid_request` for a malformed query string (R1: `404`) or a prompt starting with `/`; `executor_failed` for a task closed before dispatch, its v2 code in the message.
+
+**Open items (§5.7).**
+- Every row of the requirement status under the launcher is open, since none of its gates ran:
+  - OD-1, headless and for a local copy;
+  - OD-16 as restated;
+  - R1a-04's brief-only context and a return's own history;
+  - OD-12's cutoff;
+  - R1a-05's handoff;
+  - OD-8, against other threads and residual R-8;
+  - your allowance.
+- K-INHERIT and K24 are open, and so is K-CLOUD.
+- K-LOCAL is contained as OD-16 defines it, shown by fixtures only (IT-10, IT-10b).
 
 ---
 
@@ -1516,12 +1668,12 @@ R2 (skills, events, replies), R3 (cockpit, terminals, takeover, Stop, usage, Git
 ## 15. Definition of done
 
 - [x] G0: Revision 9 approved by you on 2026-12-07; D19, D24 and D25 settled (OD-13, OD-16, OD-17); its recommendations among D1–D34 stand as approved with it (D2's enforcement, D9's requirement, D13's cutoff and D16 are yours). G0 needs no decision about a live run.
-- [ ] G2, separately and only before a live run: P1 granted with its ceiling, or Phase F and Stage R recorded as not run, their items unverified.
-- [ ] Phase 0.5: your R1 re-test results recorded.
-- [ ] Phase F done under G2, or recorded as not run; LG-1, LG-3, LG-7, LG-9, F-10, the release check's order and print mode's release qualification (RG-1 … RG-3) recorded.
-- [ ] G1: phases 1–8 committed in order; the whole matrix passes on 3.14, 3.11, 3.12.
-- [ ] Stage R within the granted ceiling, runs counted per §3.3.
-- [ ] Documents reviewed; hand-over recorded.
+- [x] G2, separately and only before a live run: P1 granted with its ceiling, or Phase F and Stage R recorded as not run, their items unverified. *(2026-12-10: P1 not granted; Phase F and Stage R recorded as not run, §11.8.)*
+- [ ] Phase 0.5: your R1 re-test results recorded. *(2026-12-10: not recorded yet.)*
+- [x] Phase F done under G2, or recorded as not run; LG-1, LG-3, LG-7, LG-9, F-10, the release check's order and print mode's release qualification (RG-1 … RG-3) recorded. *(2026-12-10: recorded as not run, §11.8; these items are open and no qualification record exists.)*
+- [x] G1: phases 1–8 committed in order; the whole matrix passes on 3.14, 3.11, 3.12. *(2026-12-10: fixture-verified, §11.8.)*
+- [ ] Stage R within the granted ceiling, runs counted per §3.3. *(2026-12-10: not run, 0 runs.)*
+- [ ] Documents reviewed; hand-over recorded. *(2026-12-10: hand-over recorded in §11.8; the documents await your review.)*
 - [ ] G3 (headless): S-0 … S-7 passed with live ids recorded separately; the headless gates passed, or left open by your explicit decision (LG-1 … LG-5, LG-7 in print mode, LG-9, LG-10, the last drilled); print mode's prompt release qualified (D32), without which S-1 … S-7 cannot pass; S-LW passed (OD-17), so the cutoff and handoff claims rest on the supported profile; S-0b recorded as provisioned or not; OD-1 shown met as OD-16 defines it for local copies, K-INHERIT and K24 reported open, K-CLOUD open unless its enforcement is shown, and OD-8, or each left open by your explicit decision on the items of §5.7; your allowance shown kept (S-LG4). The interactive gates (LG-6, LG-8, LG-7's terminal part) and the terminal's release qualification recorded pending, for R3; every observation skipped, or shown by fixtures only, recorded pending.
 
 ---
