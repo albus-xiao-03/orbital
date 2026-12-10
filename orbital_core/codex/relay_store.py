@@ -6,6 +6,9 @@ serves another thread: a new thread needs a new state directory), the app-server
 incarnations, and the attestation ledger. Attestation ids are never pruned. No command text,
 brief or output is ever stored: an attestation keeps only ids, the operation, the content
 digest and times.
+
+Times are ordered and compared by value, ``julianday(column)``, never as text: :func:`format_time`
+omits a zero fraction, so ``10:30:28Z`` would sort after ``10:30:28.002Z``.
 """
 
 from __future__ import annotations
@@ -261,7 +264,7 @@ class RelayStore:
         """Unconsumed attestations of *digest* on the thread, oldest first."""
         rows = self._entries(
             "WHERE codex_thread_id = ? AND content_digest = ? AND state = ? "
-            "ORDER BY observed_at, rowid",
+            "ORDER BY julianday(observed_at), rowid",
             (codex_thread_id, digest, AttestationState.UNCONSUMED.value),
         )
         return [row.attestation for row in rows]
@@ -269,16 +272,19 @@ class RelayStore:
     def entries(self, codex_thread_id: str | None, limit: int) -> list[LedgerEntry]:
         """The newest *limit* entries (of one thread, if given), newest first."""
         if codex_thread_id is None:
-            return self._entries("ORDER BY observed_at DESC, rowid DESC LIMIT ?", (limit,))
+            return self._entries(
+                "ORDER BY julianday(observed_at) DESC, rowid DESC LIMIT ?", (limit,)
+            )
         return self._entries(
-            "WHERE codex_thread_id = ? ORDER BY observed_at DESC, rowid DESC LIMIT ?",
+            "WHERE codex_thread_id = ? ORDER BY julianday(observed_at) DESC, rowid DESC LIMIT ?",
             (codex_thread_id, limit),
         )
 
     def expire(self, now: datetime) -> int:
         """Mark every unconsumed attestation past its validity ``expired``; how many."""
         cursor = self._execute(
-            "UPDATE attestations SET state = ? WHERE state = ? AND valid_until < ?",
+            "UPDATE attestations SET state = ? WHERE state = ? "
+            "AND julianday(valid_until) < julianday(?)",
             (AttestationState.EXPIRED.value, AttestationState.UNCONSUMED.value, format_time(now)),
         )
         return cursor.rowcount
