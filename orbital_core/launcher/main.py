@@ -2,9 +2,12 @@
 
 ``serve`` runs the launcher until it is stopped. ``check`` reports what the launcher would start
 with (the record of qualification, Landlock's ABI, the cgroup, the owner and digest of every
-protected path, and that none lies under the project root) and exits non-zero when it would
-refuse to start. ``--test-profile`` enables the test profile (D32), only from this flag at the
-launcher's start: the host link can never select it.
+protected path, and that none lies under the project root) and exits non-zero on any problem it
+finds: a protected path under the project root, no version from the pinned Claude Code, no
+valid managed settings, no trusted signers, a run user it cannot resolve, or no Landlock.
+``serve`` refuses to start only on the first of these, or on its state, its ``claude_args`` or
+its listener, and starts without the others. ``--test-profile`` enables the test profile (D32),
+only from this flag at the launcher's start: the host link can never select it.
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "the .tmp/ harness only",
     )
     check = commands.add_parser(
-        "check", help="report the launcher's configuration, and refuse what it would refuse"
+        "check", help="report the launcher's configuration; exit non-zero on any problem it finds"
     )
     check.add_argument("--test-profile", action="store_true", help="check the test profile")
     args = parser.parse_args(argv)
