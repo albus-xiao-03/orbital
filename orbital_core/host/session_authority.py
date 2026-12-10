@@ -522,9 +522,13 @@ class SessionAuthority(TransitionCoordinator):
         executor: ExecutorLink,
         relay: CodexLink,
         clock_skew_seconds: int = 300,
+        retained_tasks: int = 100,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
+        if retained_tasks < 1:
+            raise ValueError("retained_tasks must be at least 1")
         self._store = store
+        self._retained = retained_tasks
         self._epoch = epoch
         self._verifier = verifier
         self._launcher = launcher
@@ -551,6 +555,11 @@ class SessionAuthority(TransitionCoordinator):
     @property
     def epoch(self) -> AuthorizationEpoch:
         return self._epoch
+
+    @property
+    def retained_tasks(self) -> int:
+        """How many finished tasks keep their response text (D15)."""
+        return self._retained
 
     @property
     def store(self) -> AuthorityStore:
@@ -866,6 +875,14 @@ class SessionAuthority(TransitionCoordinator):
                 raise AuthorityError(
                     ErrorCode.TASK_ID_CONFLICT,
                     f"Task id {task_id} was already used for a different payload.",
+                    task_id=task_id,
+                )
+            if submission.api == 1 and known.response_pruned:
+                # A v1 record is never shown without its response (section 7.7, D15).
+                raise AuthorityError(
+                    ErrorCode.TASK_ID_CONFLICT,
+                    f"Task id {task_id} was already used and its record has expired; a task "
+                    "is never run twice.",
                     task_id=task_id,
                 )
             return known, False
@@ -3351,6 +3368,7 @@ class SessionAuthority(TransitionCoordinator):
             subject=task.task_id,
             detail={"code": code.value, "dispatch_state": task.dispatch_state.value},
         )
+        self._prune(now)
         return closed
 
     def open_hold(
@@ -3953,6 +3971,7 @@ class SessionAuthority(TransitionCoordinator):
                         "reason": settle_reason,
                     },
                 )
+                self._prune(now)
         self._refresh_enforcement(run)
         if changes["outcome_class"] is OutcomeClass.UNKNOWN and not self._activation_uncertain(run):
             self._hold_once(run, HoldKind.OUTCOME_UNKNOWN, "the task's outcome is unknown")
@@ -3997,6 +4016,7 @@ class SessionAuthority(TransitionCoordinator):
                         "delivery": DeliveryOutcome.NOT_RELEASED.value,
                     },
                 )
+                self._prune(now)
 
     def _close_both(self, run: DispatchRun, *, launcher_too: bool = True) -> None:
         """Section 8.2 step 7: the dispatch closes at the launcher and at the executor. An
@@ -4122,6 +4142,7 @@ class SessionAuthority(TransitionCoordinator):
                     subject=run.task_id,
                     detail={"dispatch_id": run.dispatch_id, "leftovers_ended": leftovers_ended},
                 )
+                self._prune(now)
             if self._slot == run.task_id:
                 self._slot = None
         if run.process_possible:
@@ -4159,6 +4180,34 @@ class SessionAuthority(TransitionCoordinator):
             task = self._require_task(run.task_id)
             with self._store.transaction():
                 self._store.put_task(task.with_changes(**changes))
+
+    def _prune(self, now: datetime) -> None:
+        """D15, in the transaction of a settlement or a verified termination (under the lock):
+        every settled task beyond the ``retained_tasks`` most recent (by ``settled_at``) becomes
+        its tombstone. Its response text goes; status, outcome class, error, digests and ids
+        stay, so a replay after pruning never runs twice (section 8.6), and a v1-submitted task
+        is kept whole or not at all (section 7.7). A dispatched task whose termination is still
+        pending is left to a later pass: its record is still being written. One timeline entry
+        per pass, ids and counts only (section 8.7)."""
+        pruned = [
+            task
+            for task in self._store.settled_tasks_beyond(self._retained)
+            if task.dispatch_id is None or task.termination.state is not TerminationState.PENDING
+        ]
+        if not pruned:
+            return
+        for task in pruned:
+            self._store.put_task(task.tombstone())
+        self._store.record(
+            "tasks_pruned",
+            now,
+            epoch=self._epoch.value,
+            detail={
+                "count": len(pruned),
+                "retained": self._retained,
+                "task_ids": [task.task_id for task in pruned],
+            },
+        )
 
     def _note(self, run: DispatchRun, kind: str, detail: Mapping[str, Any]) -> None:
         with self._lock, self._store.transaction():
