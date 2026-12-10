@@ -1013,7 +1013,7 @@ class TaskSupervisor:
         )
 
     def _deadline_action(self, dispatch: DispatchTools, deadline_ns: int) -> None:
-        """Section 6.6 at the deadline, on this service's own bound with no message (D4-8):
+        """Section 6.6 at the deadline, on this service's own bound with no message:
         new work is closed (already), the tools are frozen, then ended."""
         with dispatch.lock:
             live = dispatch.state in (OPEN, DRAINING) and dispatch.effective_ns == deadline_ns
