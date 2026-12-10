@@ -121,6 +121,7 @@ class HostService:
             executor=executor,
             relay=relay,
             clock_skew_seconds=config.clock_skew_seconds,
+            retained_tasks=config.retained_tasks,
         )
         self._authority = authority
         for row, reason in failures:
