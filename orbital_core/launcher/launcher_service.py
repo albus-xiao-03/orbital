@@ -192,6 +192,7 @@ from orbital_core.launcher.session_gate import (
     CONTEXT,
     DIRECTORY_EVENTS,
     HOOK_SCRIPT,
+    INIT_OTHER_SESSION,
     INSTRUCTIONS_LOADED,
     POST_TOOL_USE,
     PRE_COMPACT,
@@ -521,7 +522,7 @@ class DispatchRun:
         self.session_started = False
         self.prompt_state = PROMPT_HELD
         self.frozen: str | None = None
-        # The bounds when the kernel confirmed the first freeze (``freeze_late``, D4-15).
+        # The bounds when the kernel confirmed the first freeze (``freeze_late``, section 6.6).
         self.freeze_instant: BoundedInstant | None = None
         self.failure: tuple[ErrorCode, str] | None = None
         self.deadline_action = False
@@ -1490,11 +1491,12 @@ class LauncherService:
 
     def _drain_session(self, command: LauncherCommand) -> tuple[CommandReceipt, _Effect | None]:
         """End the source session's process for a transition the host authorized. In print
-        mode no process of the session runs between its tasks (D4-4): the drain applies at once
-        with the launch side's exit ``none_live``, unless a dispatch of the session is running
-        (``stale_fence``: the host's authority came before that turn ended) or the drain
-        belongs to an earlier authorization epoch (``epoch_superseded``). The drain's record is
-        kept by its id, so a copy under another command id is answered from it."""
+        mode no process of the session runs between its tasks (section 8.4 step 3): the drain
+        applies at once with the launch side's exit ``none_live``, unless a dispatch of the
+        session is running (``stale_fence``: the host's authority came before that turn ended)
+        or the drain belongs to an earlier authorization epoch (``epoch_superseded``). The
+        drain's record is kept by its id, so a copy under another command id is answered from
+        it."""
         store = self._require_store()
         payload = command.payload
         drain_id = payload.get("drain_id")
@@ -2989,13 +2991,17 @@ class LauncherService:
 
     def _outcome(self, run: DispatchRun, ended: bool) -> dict[str, Any]:
         """The dispatch's outcome from evidence: R1's success rule on the final ``result``
-        unless a decisive failure came first, and the delivery as D32 states it."""
+        unless a decisive failure came first, and the delivery as D32 states it. A response
+        start read after an activation's context was refused is withheld, never admitted
+        (section 6.4 step 3): the outcome then reports no admission and no message id."""
         tracker = run.tracker
         with run.lock:
             failure = run.failure
             stderr = run.stderr_text()
             exit_code = run.exit_code
             session_started = run.session_started
+            refused = run.context_refused
+        admitted = tracker.admitted_message_id if refused is None else None
         result = tracker.result
         response: str | None = None
         if failure is not None:
@@ -3030,8 +3036,8 @@ class LauncherService:
             "released": tracker.released_prompt_id is not None,
             "prompt_id": tracker.released_prompt_id,
             "prompt_written": run.prompt_state in HANDED_OVER,
-            "admitted": tracker.admitted_message_id is not None,
-            "provider_message_id": tracker.admitted_message_id,
+            "admitted": admitted is not None,
+            "provider_message_id": admitted,
             "result": None if result is None else result_summary(result),
             "frozen": run.frozen,
             "cgroup_empty": ended,
@@ -3545,7 +3551,7 @@ class LauncherService:
             deadline = run.deadline_ns
             instant = run.freeze_instant
         if confirmed and instant is not None and instant.upper_ns > deadline:
-            # A confirmation that cannot be shown before the deadline (D4-15): its bound's
+            # A confirmation that cannot be shown before the deadline (section 6.6): its bound's
             # U - deadline is the most it can be late, L - deadline (at least 0) the least.
             # A freeze confirmed earlier, for another cause, is judged at its own instant.
             self._note(
@@ -4268,7 +4274,7 @@ class LauncherService:
 
 
 def check_report(config: LauncherConfig) -> tuple[bool, dict[str, Any]]:
-    """What ``orbital-launcher check`` reports, and whether the launcher may start: the test
+    """What ``orbital-launcher check`` reports, and whether it finds no problem: the test
     profile, the record of qualification and which records apply, Landlock's ABI, the
     delegated cgroup, the owner, mode and digest of every protected path, and that none lies
     under the project root (S-LG2, D32)."""
@@ -4476,10 +4482,14 @@ def _write_file(path: Path, data: bytes, mode: int) -> None:
 
 
 def _refusal_code(run: DispatchRun, verdict: ReleaseVerdict) -> ErrorCode:
-    """The code a refused release closes the dispatch with. An activation refused for a
-    difference from your signed context is ``context_changed``, and one refused for a cutoff
-    within the freeze margin ``cutoff_passed`` (section 8.4 step 4); every other refusal, and
-    every refusal of a plain dispatch, ``not_started``."""
+    """The code a refused release closes the dispatch with. A refusal because ``init``
+    reports another session is ``session_mismatch`` (sections 6.5 and 8.2), the code the
+    tracker's reading of that ``init`` gives, so the two never close it differently. An
+    activation refused for a difference from your signed context is ``context_changed``,
+    and one refused for a cutoff within the freeze margin ``cutoff_passed`` (section 8.4
+    step 4). Any other refusal is ``not_started``."""
+    if (CONTEXT, INIT_OTHER_SESSION) in verdict.failures:
+        return ErrorCode.SESSION_MISMATCH
     if run.grant.is_activation:
         failed = {name for name, _ in verdict.failures}
         if CONTEXT in failed:
