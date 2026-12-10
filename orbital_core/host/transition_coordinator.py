@@ -150,7 +150,7 @@ class LauncherFacts:
 
 
 class TransitionCoordinator:
-    """The state machine of a transition after its event 1 (D4-1), part of the session
+    """The state machine of a transition after its event 1 (section 8.4), part of the session
     authority: the driver, the authority to end A and its drain hold, B's dispatch and its
     commit, the abort, the cancellation of a waiting transition and the reconciliation at a
     host start. It shares the authority's store, lock, links, slot and dispatcher stages.
@@ -1037,9 +1037,9 @@ class TransitionCoordinator:
                 )
 
     def _commit_activation(self, run: DispatchRun, admission: Mapping[str, Any]) -> None:
-        """Event 3 (D4-3): the launcher's admission record bound to X commits, in one
-        transaction, the selection's next revision, X ``admitted`` then ``committed``, the
-        request ``applied``, a fresh target ``available`` and the first task at the new
+        """Event 3 (section 8.4 step 5): the launcher's admission record bound to X commits,
+        in one transaction, the selection's next revision, X ``admitted`` then ``committed``,
+        the request ``applied``, a fresh target ``available`` and the first task at the new
         revision; the input continues as the target's first task."""
         transition_id = run.grant.transition_id
         if transition_id is None:
@@ -1209,7 +1209,7 @@ class TransitionCoordinator:
                     detail={"kind": hold.kind.value, "engagement_id": transition.engagement_id},
                 )
 
-    # --- the abort (D27) and the cancellation (D4-9) ------------------------------------------
+    # --- the abort (D27) and the cancellation (section 8.4 step 2) ----------------------------
 
     def abort_transition(self, transition_id: str) -> dict[str, Any]:
         """``POST /v2/operator/transitions/<id>/abort`` (D27), ordered by the host's lock
@@ -1334,10 +1334,10 @@ class TransitionCoordinator:
         return None if found is None else found.to_dict()
 
     def _cancel_waiting(self, decision: OperatorDecision, now: datetime) -> SelectionTransition:
-        """``cancel_deferred`` (D4-9), in the decision's transaction: X closes ``cancelled``,
-        its request ``cancelled``, while X waits for its authority. After the authority is
-        recorded the drain stands: refused ``transition_pending`` (the abort is the
-        control)."""
+        """``cancel_deferred`` (section 8.4 step 2), in the decision's transaction: X closes
+        ``cancelled``, its request ``cancelled``, while X waits for its authority. After the
+        authority is recorded the drain stands: refused ``transition_pending`` (the abort is
+        the control)."""
         wanted = decision.transition_id
         transition = None if wanted is None else self._store.transition(wanted)
         if transition is None or transition.request_id != decision.request_id:
@@ -1360,7 +1360,7 @@ class TransitionCoordinator:
             transition, TransitionClosure.CANCELLED, now, "cancelled_by_operator"
         )
 
-    # --- resolving activation_uncertain (section 8.4 step 8, D4-10) ---------------------------
+    # --- resolving activation_uncertain (section 8.4 step 8) ----------------------------------
 
     def _stays_uncertain(self, transition_id: str, run: DispatchRun) -> bool:
         """Whether B's attempt ends uncertain: X still open with nothing closing it (no abort
@@ -1391,9 +1391,8 @@ class TransitionCoordinator:
         if hold.kind is not HoldKind.ACTIVATION_UNCERTAIN:
             raise AuthorityError(
                 ErrorCode.DECISION_UNSUPPORTED,
-                f"Hold {hold_id} is {hold.kind.value}: this release resolves an "
-                "activation_uncertain hold, as discard; the other holds come with the recovery "
-                "of a later phase.",
+                f"Hold {hold_id} is {hold.kind.value}, not an activation_uncertain hold: the "
+                "recovery reconciler resolves the other holds.",
             )
         transition = (
             None if hold.transition_id is None else self._store.transition(hold.transition_id)
@@ -1736,14 +1735,15 @@ RESOLUTION_DISCARD = "discard"
 
 
 def check_resolution(resolution: str | None) -> None:
-    """This release resolves as ``discard`` only (D4-10); ``adopt`` comes with the recovery of
-    a later phase."""
+    """The base authority's resolution of an ``activation_uncertain`` hold: ``discard`` only
+    (section 8.4 step 8). The recovery reconciler, which the host runs, overrides the steps
+    that call this, adding ``adopt`` and the other holds' ``release``."""
     if resolution != RESOLUTION_DISCARD:
         raise AuthorityError(
             ErrorCode.DECISION_UNSUPPORTED,
-            f"Resolution {resolution!r} is not available yet: this release resolves an "
-            "activation_uncertain hold as discard; adopt comes with the recovery of a later "
-            "phase.",
+            f"Resolution {resolution!r} is not available here: this authority resolves an "
+            "activation_uncertain hold as discard only; the recovery reconciler resolves the "
+            "others.",
         )
 
 
