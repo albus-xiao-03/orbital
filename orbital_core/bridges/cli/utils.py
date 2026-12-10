@@ -29,7 +29,7 @@ EXIT_TIMED_OUT = 3
 EXIT_COMMUNICATION_ERROR = 4
 EXIT_REJECTED = 5
 EXIT_RUNNING = 6
-EXIT_CODES_HELP = """exit codes (determined only by the last printed status):
+EXIT_CODES_HELP = """exit codes (the last printed status; 2 for a usage or configuration error):
   0  succeeded (as reported by Claude Code), ping ok, or serve stopped cleanly
   1  failed
   2  usage or configuration error; no request is sent
