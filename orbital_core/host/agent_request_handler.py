@@ -12,7 +12,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.task_record import TaskRecord
 from orbital_core.bridges.models.task_request import TaskRequest
+from orbital_core.bridges.models.task_status import TaskStatus
 from orbital_core.bridges.models.utils import format_time, is_task_id
 from orbital_core.bridges.server.json_request_handler import (
     JsonRequestHandler,
@@ -173,7 +175,7 @@ class AgentRequestHandler(JsonRequestHandler):
             record, created = self.authority.submit_task(submission, request.key)
         except AuthorityError as exc:
             raise _v1_error(exc) from None
-        return Reply(202 if created else 200, record.to_v1_result().to_dict())
+        return _v1_record(record, 202 if created else 200)
 
     def _status_v1(self, task_id: str) -> Reply:
         if not is_task_id(task_id):
@@ -193,7 +195,16 @@ class AgentRequestHandler(JsonRequestHandler):
                 f"since and the bridge does not know its outcome.",
                 task_id=task_id,
             )
-        return Reply(200, record.to_v1_result().to_dict())
+        if record.response_pruned:
+            # R1's retention answer: a v1 record is kept whole or not at all (section 7.7).
+            raise RequestError(
+                404,
+                ErrorCode.UNKNOWN_TASK,
+                f"This server instance no longer retains the result of task {task_id}; it keeps "
+                f"the {self.authority.retained_tasks} most recent finished results.",
+                task_id=task_id,
+            )
+        return _v1_record(record, 200)
 
 
 def _request_id(value: str) -> str:
@@ -204,6 +215,22 @@ def _request_id(value: str) -> str:
             "The request id in the path is not a canonical, lowercase UUID version 4.",
         )
     return value
+
+
+def _v1_record(record: TaskRecord, status: int) -> Reply:
+    """A retained record as R1's server answered it (section 7.7). An unknown outcome has no R1
+    record: a verified ``500 server_error``, which R1's client reports as the server's error."""
+    if record.status is TaskStatus.COMMUNICATION_ERROR:
+        found = record.error
+        reason = "nothing establishes it" if found is None else found.message
+        code = ErrorCode.OUTCOME_UNKNOWN if found is None else found.code
+        raise RequestError(
+            500,
+            ErrorCode.SERVER_ERROR,
+            f"The outcome of task {record.task_id} is unknown: {reason} (v2 code {code.value}).",
+            task_id=record.task_id,
+        )
+    return Reply(status, record.to_v1_result().to_dict())
 
 
 def _v1_error(exc: AuthorityError) -> RequestError:
