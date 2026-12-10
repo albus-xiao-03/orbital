@@ -6,6 +6,10 @@ a re-entrant lock: :meth:`AuthorityStore.transaction` holds it for the whole tra
 every write happens inside one. A store that cannot be read or written raises
 :class:`StorageUnavailableError`, and the operation it was part of is refused whole
 (``storage_unavailable``).
+
+Times are ordered and compared by value, ``julianday(column)``, never as text: :func:`format_time`
+omits a zero fraction, so ``10:30:28Z`` would sort after ``10:30:28.002Z``. ``julianday`` keeps
+whole milliseconds, the precision of records (:func:`utc_now`).
 """
 
 from __future__ import annotations
@@ -598,14 +602,15 @@ class AuthorityStore:
     def open_transitions(self) -> list[SelectionTransition]:
         """Every open transition, of every engagement, oldest first."""
         rows = self._all(
-            "SELECT document FROM transitions WHERE is_open = 1 ORDER BY created_at, rowid"
+            "SELECT document FROM transitions WHERE is_open = 1 "
+            "ORDER BY julianday(created_at), rowid"
         )
         return [SelectionTransition.from_dict(_load(row[0])) for row in rows]
 
     def last_closed_transition(self, engagement_id: str) -> SelectionTransition | None:
         row = self._one(
             "SELECT document FROM transitions WHERE engagement_id = ? AND is_open = 0 "
-            "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            "ORDER BY julianday(updated_at) DESC, rowid DESC LIMIT 1",
             (engagement_id,),
         )
         return None if row is None else SelectionTransition.from_dict(_load(row[0]))
@@ -654,13 +659,14 @@ class AuthorityStore:
     def requests(self, state: str | None = None, limit: int = 100) -> list[SessionRequest]:
         if state is None:
             rows = self._all(
-                "SELECT document FROM requests ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                "SELECT document FROM requests "
+                "ORDER BY julianday(created_at) DESC, rowid DESC LIMIT ?",
                 (limit,),
             )
         else:
             rows = self._all(
                 "SELECT document FROM requests WHERE state = ? "
-                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                "ORDER BY julianday(created_at) DESC, rowid DESC LIMIT ?",
                 (state, limit),
             )
         return [SessionRequest.from_dict(_load(row[0])) for row in rows]
@@ -736,7 +742,7 @@ class AuthorityStore:
 
     def decisions(self) -> list[DecisionRow]:
         """Every recorded decision, oldest first (verified again at every start)."""
-        return self._decisions("ORDER BY received_at, rowid", ())
+        return self._decisions("ORDER BY julianday(received_at), rowid", ())
 
     def _decisions(self, clause: str, parameters: tuple[Any, ...]) -> list[DecisionRow]:
         rows = self._all(
@@ -809,7 +815,7 @@ class AuthorityStore:
         """The engagement's tasks not yet settled, in any dispatch state, oldest first."""
         rows = self._all(
             "SELECT document FROM tasks WHERE engagement_id = ? AND settled_at IS NULL "
-            "ORDER BY accepted_at, rowid",
+            "ORDER BY julianday(accepted_at), rowid",
             (engagement_id,),
         )
         return [TaskRecord.from_dict(_load(row[0])) for row in rows]
@@ -818,7 +824,8 @@ class AuthorityStore:
         """Tasks taken in but not dispatched or closed (accepted or deferred)."""
         rows = self._all(
             "SELECT document FROM tasks WHERE engagement_id = ? AND settled_at IS NULL "
-            "AND dispatch_state IN ('accepted', 'deferred') ORDER BY accepted_at, rowid",
+            "AND dispatch_state IN ('accepted', 'deferred') "
+            "ORDER BY julianday(accepted_at), rowid",
             (engagement_id,),
         )
         return [TaskRecord.from_dict(_load(row[0])) for row in rows]
@@ -829,7 +836,7 @@ class AuthorityStore:
         rows = self._all(
             "SELECT document FROM tasks WHERE (settled_at IS NULL AND dispatch_state IN "
             "('committed', 'opened', 'launched', 'running')) OR (dispatch_state = 'settled' "
-            "AND document LIKE ?) ORDER BY accepted_at, rowid",
+            "AND document LIKE ?) ORDER BY julianday(accepted_at), rowid",
             ('%"termination":{"leftovers_ended":%,"state":"pending"%',),
         )
         found = [TaskRecord.from_dict(_load(row[0])) for row in rows]
@@ -844,7 +851,7 @@ class AuthorityStore:
         """Settled, unpruned tasks older than the *retained* most recent ones (D15)."""
         rows = self._all(
             "SELECT document FROM tasks WHERE settled_at IS NOT NULL AND response_pruned = 0 "
-            "ORDER BY settled_at DESC, rowid DESC LIMIT -1 OFFSET ?",
+            "ORDER BY julianday(settled_at) DESC, rowid DESC LIMIT -1 OFFSET ?",
             (retained,),
         )
         return [TaskRecord.from_dict(_load(row[0])) for row in rows]
@@ -871,7 +878,9 @@ class AuthorityStore:
         return rows[0] if rows else None
 
     def unreported_attestation_uses(self) -> list[AttestationUse]:
-        return self._attestation_uses("WHERE reported_at IS NULL ORDER BY consumed_at", ())
+        return self._attestation_uses(
+            "WHERE reported_at IS NULL ORDER BY julianday(consumed_at), rowid", ()
+        )
 
     def mark_attestation_reported(self, attestation_id: str, at: datetime) -> None:
         self._execute(
@@ -923,13 +932,15 @@ class AuthorityStore:
         return None if row is None else RecoveryHold.from_dict(_load(row[0]))
 
     def open_holds(self) -> list[RecoveryHold]:
-        rows = self._all("SELECT document FROM holds WHERE is_open = 1 ORDER BY opened_at, rowid")
+        rows = self._all(
+            "SELECT document FROM holds WHERE is_open = 1 ORDER BY julianday(opened_at), rowid"
+        )
         return [RecoveryHold.from_dict(_load(row[0])) for row in rows]
 
     def holds_of(self, transition_id: str) -> list[RecoveryHold]:
         """Every hold naming *transition_id*, open or released, oldest first."""
         rows = self._all(
-            "SELECT document FROM holds WHERE document LIKE ? ORDER BY opened_at, rowid",
+            "SELECT document FROM holds WHERE document LIKE ? ORDER BY julianday(opened_at), rowid",
             (f'%"transition_id":"{transition_id}"%',),
         )
         found = [RecoveryHold.from_dict(_load(row[0])) for row in rows]
@@ -938,7 +949,7 @@ class AuthorityStore:
     def holds_of_task(self, task_id: str) -> list[RecoveryHold]:
         """Every hold naming *task_id*, open or released, oldest first."""
         rows = self._all(
-            "SELECT document FROM holds WHERE document LIKE ? ORDER BY opened_at, rowid",
+            "SELECT document FROM holds WHERE document LIKE ? ORDER BY julianday(opened_at), rowid",
             (f'%"task_id":"{task_id}"%',),
         )
         found = [RecoveryHold.from_dict(_load(row[0])) for row in rows]
@@ -975,7 +986,7 @@ class AuthorityStore:
         """Every drain recorded for *transition_id*, oldest first."""
         rows = self._all(
             "SELECT drain_id, transition_id, session_id, state, created_at, updated_at, "
-            "document FROM drains WHERE transition_id = ? ORDER BY created_at, rowid",
+            "document FROM drains WHERE transition_id = ? ORDER BY julianday(created_at), rowid",
             (transition_id,),
         )
         return [_drain_row(row) for row in rows]
@@ -1012,7 +1023,7 @@ class AuthorityStore:
         rows = self._all(
             "SELECT decision_id, task_id, dispatch_id, outcome, recorded_at, document "
             "FROM extensions WHERE task_id = ? "
-            "ORDER BY recorded_at, rowid",
+            "ORDER BY julianday(recorded_at), rowid",
             (task_id,),
         )
         return [_extension_row(row) for row in rows]
@@ -1022,7 +1033,7 @@ class AuthorityStore:
         rows = self._all(
             "SELECT decision_id, task_id, dispatch_id, outcome, recorded_at, document "
             "FROM extensions WHERE outcome = ? "
-            "ORDER BY recorded_at, rowid",
+            "ORDER BY julianday(recorded_at), rowid",
             (outcome,),
         )
         return [_extension_row(row) for row in rows]
@@ -1123,7 +1134,7 @@ class AuthorityStore:
         """The first admission notice kept for *dispatch_id*, if any."""
         row = self._one(
             "SELECT document FROM notices WHERE dispatch_id = ? AND kind = 'admission' "
-            "ORDER BY received_at, rowid LIMIT 1",
+            "ORDER BY julianday(received_at), rowid LIMIT 1",
             (dispatch_id,),
         )
         return None if row is None else _load(row[0])
@@ -1134,7 +1145,8 @@ class AuthorityStore:
             row = self._one("SELECT COUNT(*) FROM notices WHERE kind = ?", (kind,))
         else:
             row = self._one(
-                "SELECT COUNT(*) FROM notices WHERE kind = ? AND received_at >= ?",
+                "SELECT COUNT(*) FROM notices WHERE kind = ? "
+                "AND julianday(received_at) >= julianday(?)",
                 (kind, format_time(since)),
             )
         return 0 if row is None else int(row[0])
@@ -1176,7 +1188,7 @@ class AuthorityStore:
     def commands_for(self, dispatch_id: str) -> list[CommandRow]:
         """Every command recorded for *dispatch_id*, on any link, oldest first."""
         rows = self._commands(
-            "WHERE document LIKE ? ORDER BY recorded_at, sequence",
+            "WHERE document LIKE ? ORDER BY julianday(recorded_at), sequence",
             (f'%"dispatch_id":"{dispatch_id}"%',),
         )
         return [
