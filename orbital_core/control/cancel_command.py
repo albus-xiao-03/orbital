@@ -1,5 +1,5 @@
 """``orbital-control cancel REQUEST_ID``: cancel an approved change that is still waiting, by a
-signed ``cancel_deferred`` decision (plan R1a 8.4 step 2, 7.5; D4-9).
+signed ``cancel_deferred`` decision (plan R1a 8.3, 8.4 step 2, 7.5).
 
 An approved transition waits for the selected session A to become quiescent before the
 authority to end A is recorded. Until then a cancellation closes the transition ``cancelled``
