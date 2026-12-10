@@ -541,7 +541,8 @@ class SessionAuthority(TransitionCoordinator):
         self._key: CoordinatorKey | None = None
         self._listeners: list[Callable[[MessageAuthenticator | None], None]] = []
         # The slot: the task whose dispatch holds it, from its commitment until its termination
-        # is verified (in memory in R1a-02; a later phase makes it durable).
+        # is verified. It is held in memory: at a start, the reconciliation gives it back to the
+        # dispatch an earlier epoch left holding it (section 8.6).
         self._slot: str | None = None
         self._dispatch_lock = threading.Lock()
         self._dispatchers: dict[str, threading.Thread] = {}
@@ -1791,10 +1792,10 @@ class SessionAuthority(TransitionCoordinator):
     def _issue_cancel(
         self, order: Mapping[str, Any], decision_id: str, decided_by: str
     ) -> dict[str, Any]:
-        """``cancel_deferred``'s document (D4-9): it names the request and its approved
-        transition while that transition waits for the authority to end its source. After the
-        authority nothing is issued (``transition_pending``): the drain stands, and the abort is
-        the control."""
+        """``cancel_deferred``'s document (section 8.4 step 2): it names the request and its
+        approved transition while that transition waits for the authority to end its source.
+        After the authority nothing is issued (``transition_pending``): the drain stands, and
+        the abort is the control."""
         request_id = _order_text(order, "request_id")
         if not is_uuid(request_id):
             raise AuthorityError(ErrorCode.INVALID_REQUEST, "request_id must be a canonical UUID.")
@@ -1847,9 +1848,10 @@ class SessionAuthority(TransitionCoordinator):
     def _issue_resolve(
         self, order: Mapping[str, Any], decision_id: str, decided_by: str
     ) -> dict[str, Any]:
-        """``recover_resolve``'s document: the hold and your resolution. This release resolves
-        an ``activation_uncertain`` hold as ``discard`` (section 8.4 step 8, D4-10); ``adopt``
-        and the other holds come with the recovery of a later phase."""
+        """``recover_resolve``'s document: the hold and your resolution. This base authority
+        resolves an ``activation_uncertain`` hold as ``discard`` only (section 8.4 step 8); the
+        recovery reconciler, which the host runs, overrides it for ``adopt`` and the other
+        holds."""
         hold_id = _order_text(order, "hold_id")
         resolution = _order_text(order, "resolution")
         if not is_uuid(hold_id):
@@ -2604,8 +2606,9 @@ class SessionAuthority(TransitionCoordinator):
         return _Applied(stored, stored, "verified")
 
     def _apply_cancel(self, decision: OperatorDecision, now: datetime) -> _Applied:
-        """``cancel_deferred`` (D4-9): the approved transition closes ``cancelled`` with its
-        request while it waits for the authority to end A; after that the drain stands."""
+        """``cancel_deferred`` (section 8.4 step 2): the approved transition closes
+        ``cancelled`` with its request while it waits for the authority to end A; after that
+        the drain stands."""
         closed = self._cancel_waiting(decision, now)
         stored = _decision_answer(decision, "cancelled")
         stored["transition"] = closed.to_dict()
@@ -2616,7 +2619,7 @@ class SessionAuthority(TransitionCoordinator):
 
     def _apply_resolve(self, decision: OperatorDecision, now: datetime) -> _Applied:
         """``recover_resolve`` (section 8.4 step 8): an ``activation_uncertain`` hold resolved
-        ``discard`` (D4-10). The previous selection is kept and X closes ``discarded``, its
+        ``discard``. The previous selection is kept and X closes ``discarded``, its
         delivery staying ``unknown``; a fresh target's id is retired, an existing one kept; the
         hold is released by this decision. The launcher then retires the attempt's dispatch,
         an existing target's additions quarantined (D31)."""
