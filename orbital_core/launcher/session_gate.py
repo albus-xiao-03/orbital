@@ -128,6 +128,9 @@ CONTEXT = "context"
 TIME = "time"
 CONTROL = "control"
 CONDITIONS = (BINDING, PROCESS, SESSION, PROMPT, CONTEXT, TIME, CONTROL)
+# The release check's reason when ``init`` names another session (a ``context``
+# condition): the dispatch then fails ``session_mismatch``, as when the tracker reads it.
+INIT_OTHER_SESSION = "init reports another session"
 # How many InstructionsLoaded records one dispatch keeps; past them the context check fails.
 MAX_LOADED = 256
 
@@ -364,7 +367,7 @@ class DispatchGate:
             elif reserved_prefix(prompt.decode("utf-8", errors="replace")):
                 failures.append((PROMPT, "the prompt's first line is a local command"))
         if facts.init_session_id is not None and facts.init_session_id != self.target:
-            failures.append((CONTEXT, "init reports another session"))
+            failures.append((CONTEXT, INIT_OTHER_SESSION))
         if grant.is_activation:
             failures.extend((CONTEXT, problem) for problem in facts.context_problems)
         if facts.time_ok is None:
