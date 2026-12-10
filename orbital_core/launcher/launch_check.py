@@ -3,7 +3,9 @@
 Before every dispatch's process starts, the launcher checks again:
 
 * the managed settings, and the user configuration it wrote, still have the digests it recorded
-  at its start, and are owned as section 5.3 states (``config_changed`` otherwise);
+  at its start, and are owned as section 5.3 states (``config_changed`` otherwise): the
+  managed settings by root (a file the test profile names instead, never by the run user),
+  the user configuration by the launcher, each writable by its owner only;
 * none of its protected paths resolves under the project tree (section 5.3);
 * no credential outranks your claude.ai login (``credential_not_subscription``, D23): an
   ``apiKeyHelper`` in the managed or user settings, or ``ANTHROPIC_API_KEY``,
@@ -22,6 +24,7 @@ import contextlib
 import hashlib
 import json
 import os
+import pwd
 import shlex
 import stat
 from collections.abc import Iterable, Mapping, Sequence
@@ -32,7 +35,12 @@ from typing import Any
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.utils import canonical_json
 from orbital_core.launcher.launcher_config import LauncherConfig, PlacementError
-from orbital_core.launcher.utils import MAX_SETTINGS_BYTES, read_managed_settings, read_regular_file
+from orbital_core.launcher.utils import (
+    MANAGED_SETTINGS_PATH,
+    MAX_SETTINGS_BYTES,
+    read_managed_settings,
+    read_regular_file,
+)
 
 CLAUDE_ARGS_VARIABLE = "ORBITAL_LAUNCHER_CLAUDE_ARGS"
 CREDENTIAL_VARIABLES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
@@ -264,6 +272,36 @@ def baseline(config: LauncherConfig, written: Iterable[Path]) -> Baseline:
     )
 
 
+def _check_managed_owner(config: LauncherConfig, fact: FileFact) -> None:
+    """Section 5.3 for the managed settings: ``/etc/claude-code/managed-settings.json`` is
+    root's, and nobody else may write it. A file the test profile names instead
+    (``ORBITAL_LAUNCHER_MANAGED_SETTINGS``) is the harness's, never the run user's, and is
+    writable by its owner only too."""
+    if fact.uid is None or fact.mode is None or fact.mode & 0o022:
+        raise LaunchCheckError(
+            ErrorCode.CONFIG_CHANGED,
+            "the managed settings are writable by others than their owner (section 5.3)",
+        )
+    system = config.managed_settings_path == MANAGED_SETTINGS_PATH
+    if system and fact.uid != 0:
+        raise LaunchCheckError(
+            ErrorCode.CONFIG_CHANGED, "the managed settings are not owned by root (section 5.3)"
+        )
+    if not system and fact.uid == _uid_of(config.run_user):
+        raise LaunchCheckError(
+            ErrorCode.CONFIG_CHANGED,
+            f"the managed settings belong to the run user {config.run_user} (section 5.3)",
+        )
+
+
+def _uid_of(user: str) -> int | None:
+    """*user*'s uid, or ``None`` when the user database does not know it."""
+    try:
+        return pwd.getpwnam(user).pw_uid
+    except KeyError:
+        return None
+
+
 def check_launch(
     config: LauncherConfig,
     recorded: Baseline,
@@ -277,6 +315,7 @@ def check_launch(
             ErrorCode.CONFIG_CHANGED,
             "the managed settings changed since the launcher started (or are gone)",
         )
+    _check_managed_owner(config, now)
     for fact in recorded.user:
         current = FileFact.read(fact.path)
         if current != fact:
