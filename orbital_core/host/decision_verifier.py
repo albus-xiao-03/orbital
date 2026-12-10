@@ -279,8 +279,9 @@ class DecisionVerifier:
     @staticmethod
     def _match_request(decision: OperatorDecision, request: SessionRequest) -> None:
         if decision.operation is DecisionOperation.CANCEL_DEFERRED:
-            # A cancellation carries no brief or purpose: it names its request and the
-            # transition that request's approval opened, in the request's engagement (D4-9).
+            # A cancellation (section 8.4 step 2) carries no brief or purpose: it names its
+            # request and the transition that request's approval opened, in the request's
+            # engagement.
             if (decision.engagement_id, decision.transition_id) != (
                 request.engagement_id,
                 request.transition_id,
