@@ -1,7 +1,9 @@
 """The operator interface's routes on the host's Unix socket (R1a section 7.3).
 
 Nothing here is signed with a shared key: the socket's mode and the peer's user id are the
-access, and your decisions carry your own SSH signatures, which the authority verifies.
+access, and your decisions carry your own SSH signatures, which the authority verifies. R2 adds
+the skill installations' read and the enrolment of an external worker installation (R2 section
+7.1).
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ from orbital_core.bridges.utils import (
     OPERATOR_TRANSITIONS_PATH,
     SELECTION_PATH,
     SESSIONS_PATH,
+    SKILL_ENROLLMENTS_PATH,
+    SKILL_INSTALLATIONS_PATH,
     TIMELINE_PATH,
     TRANSITIONS_PATH,
     V2_TASKS_PATH,
@@ -88,6 +92,7 @@ class OperatorRequestHandler(JsonRequestHandler):
             SESSIONS_PATH: authority.sessions_document,
             HOLDS_PATH: authority.holds_document,
             OPERATOR_EXECUTOR_PATH: lambda: authority.link_document("executor"),
+            SKILL_INSTALLATIONS_PATH: authority.operator_skills_document,
         }
         if path in reads:
             self.require_method(request, "GET")
@@ -129,6 +134,12 @@ class OperatorRequestHandler(JsonRequestHandler):
             self.require_method(request, "POST")
             raw, signature = _signed(request)
             return Reply(200, authority.apply_decision(raw, signature))
+        if path == SKILL_ENROLLMENTS_PATH:
+            # 200 as every route of the operator socket; "created" tells a new registration
+            # from an identical one.
+            self.require_method(request, "POST")
+            answer, created = authority.enroll_worker_skill(request.json())
+            return Reply(200, {**answer, "created": created})
         if path == CREDENTIAL_ROTATE_PATH:
             self.require_method(request, "POST")
             raw, signature = _signed(request)
