@@ -29,6 +29,11 @@ section 7.8 names only the host's side:
 - ``ORBITAL_LAUNCHER_TRUSTED_SIGNERS`` (``<release copy>/trusted_signers``): the launcher's
   read-only copy of your trusted signers (section 6.4, S-LG2).
 
+R2 (plan R2 section 7.5) adds ``ORBITAL_WORKER_SKILL_SCOPE`` (``engagement``): ``engagement``,
+the worker plugin the launcher writes per engagement from its release copy
+(``<state>/engagements/<engagement>/plugins/orbital/``); ``external``, an installation you
+enrol, which the launcher hashes and passes; ``off``, no worker skill at all, as R1a.
+
 The test profile (D32) is set only by ``serve --test-profile``, never from the environment or
 the host link. Under it alone, two variables may point the launcher into the ``.tmp/``
 harness: ``ORBITAL_LAUNCHER_MANAGED_SETTINGS`` (instead of
@@ -62,7 +67,9 @@ from pathlib import Path
 from typing import Self
 
 from orbital_core.bridges.auth.shared_key import SharedKey
+from orbital_core.bridges.models.skill_installation import PLUGIN_NAME
 from orbital_core.bridges.models.time_bound import DEFAULT_DRIFT_PPM, NS_PER_SECOND
+from orbital_core.bridges.models.worker_skill_mode import WorkerSkillScope
 from orbital_core.bridges.utils import (
     env_flag,
     env_float,
@@ -85,6 +92,7 @@ SETTINGS_VARIABLE = "ORBITAL_LAUNCHER_MANAGED_SETTINGS"
 HOME_VARIABLE = "ORBITAL_LAUNCHER_RUN_USER_HOME"
 HOLD_VARIABLE = "ORBITAL_LAUNCHER_TEST_HOLD"
 ALLOWANCE_VARIABLE = "ORBITAL_LAUNCHER_TEST_ALLOWANCE_SECONDS"
+SKILL_SCOPE_VARIABLE = "ORBITAL_WORKER_SKILL_SCOPE"
 # Section 8.4 step 5: an activation's start-up allowance in print mode.
 ACTIVATION_ALLOWANCE_SECONDS = 120.0
 DEFAULT_PORT = 8780
@@ -125,6 +133,7 @@ class LauncherConfig:
     max_request_bytes: int = 16 * 1024 * 1024
     socket_timeout_seconds: float = 30.0
     clock_skew_seconds: int = 300
+    worker_skill_scope: WorkerSkillScope = WorkerSkillScope.ENGAGEMENT
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, SharedKey):
@@ -159,6 +168,8 @@ class LauncherConfig:
         for name in ("max_request_bytes", "socket_timeout_seconds", "clock_skew_seconds"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
+        if not isinstance(self.worker_skill_scope, WorkerSkillScope):
+            raise ValueError("worker_skill_scope must be a WorkerSkillScope")
 
     # --- the launcher's files --------------------------------------------------------------
 
@@ -191,6 +202,15 @@ class LauncherConfig:
     def quarantine_dir(self) -> Path:
         """What an attempt appended to an existing session's transcript, moved aside (D31)."""
         return self.state_dir / "quarantine"
+
+    @property
+    def engagements_dir(self) -> Path:
+        """Per-engagement state: the worker plugin the launcher writes (R2 section 8.1)."""
+        return self.state_dir / "engagements"
+
+    def plugin_dir(self, engagement_id: str) -> Path:
+        """Where the launcher writes *engagement_id*'s worker plugin (R2 section 8.1)."""
+        return self.engagements_dir / engagement_id / "plugins" / PLUGIN_NAME
 
     @property
     def mcp_config_path(self) -> Path:
@@ -283,6 +303,12 @@ class LauncherConfig:
             )
         if allowance is not None and allowance <= 0:
             raise ValueError(f"{ALLOWANCE_VARIABLE} must be positive")
+        scope_text = env_text(source, SKILL_SCOPE_VARIABLE, WorkerSkillScope.ENGAGEMENT.value)
+        try:
+            scope = WorkerSkillScope(scope_text)
+        except ValueError:
+            names = ", ".join(item.value for item in WorkerSkillScope)
+            raise ValueError(f"{SKILL_SCOPE_VARIABLE} must be one of {names}") from None
         ssh_keygen = shutil.which("ssh-keygen", path=source.get("PATH", os.defpath))
         if ssh_keygen is None:
             raise ValueError("ssh-keygen (OpenSSH) is not on PATH; decisions cannot be verified")
@@ -315,6 +341,7 @@ class LauncherConfig:
             activation_allowance_seconds=(
                 ACTIVATION_ALLOWANCE_SECONDS if allowance is None else allowance
             ),
+            worker_skill_scope=scope,
         )
 
 
