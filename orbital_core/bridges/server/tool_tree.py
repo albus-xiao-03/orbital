@@ -7,12 +7,12 @@ owns none of the files. So:
 
 - a freeze is the kernel's ``frozen 1`` on the dispatch's cgroup;
 - ending one command (its client went away) is ``cgroup.kill`` on its leaf, and ending every
-  tool of the dispatch is ``cgroup.kill`` on the dispatch's cgroup; neither needs
-  ``CAP_KILL``;
+  tool of the dispatch is ``cgroup.kill`` on the dispatch's cgroup;
 - "every process ended" is the kernel's ``populated 0`` (a zombie does not count).
 
-A SIGTERM before the kill reaches the tool user's processes only where the kernel lets the
-executor signal them (``CAP_KILL``); the refusals are counted and the cgroup kill follows.
+Before that kill, the executor sends SIGTERM to each process of the tree (its ``CAP_KILL`` lets
+it signal the tool user's processes: S-LW as ``notes/R1a-amendment.md`` amends it) and counts
+the results: ``sent``, ``gone`` or ``denied``.
 
 Without a delegated cgroup (an unsupported profile, and the in-process tests) a tree is
 followed by sessions: each command starts in its own. Where the executor is a child subreaper,
