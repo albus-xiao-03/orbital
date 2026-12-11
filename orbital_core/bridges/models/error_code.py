@@ -62,6 +62,8 @@ class ErrorCode(StrEnum):
     CREDENTIAL_NOT_SUBSCRIPTION = "credential_not_subscription"
     DISPATCH_CONSUMED = "dispatch_consumed"
     CAPABILITY_MISSING = "capability_missing"
+    # rejected, v2 (R2): skill installations
+    SKILL_INSTALLATION_CONFLICT = "skill_installation_conflict"
     # communication_error: no authoritative answer was obtained; the outcome is unknown
     CONNECTION_FAILED = "connection_failed"
     CONNECTION_INTERRUPTED = "connection_interrupted"
@@ -93,6 +95,8 @@ class ErrorCode(StrEnum):
     SESSION_CHANGE_UNAUTHORIZED = "session_change_unauthorized"
     CONFIG_CHANGED = "config_changed"
     TIME_BOUND_LOST = "time_bound_lost"
+    # failed, v2 (R2): the launcher's hash check of the worker skill before a launch
+    SKILL_FILES_CHANGED = "skill_files_changed"
     # timed_out: the execution deadline was reached and termination was confirmed
     EXECUTION_TIMEOUT = "execution_timeout"
     # running: the client stopped waiting; the task was not confirmed finished
@@ -145,6 +149,7 @@ class ErrorCode(StrEnum):
                 | ErrorCode.CREDENTIAL_NOT_SUBSCRIPTION
                 | ErrorCode.DISPATCH_CONSUMED
                 | ErrorCode.CAPABILITY_MISSING
+                | ErrorCode.SKILL_INSTALLATION_CONFLICT
             ):
                 return TaskStatus.REJECTED
             case (
@@ -179,6 +184,7 @@ class ErrorCode(StrEnum):
                 | ErrorCode.SESSION_CHANGE_UNAUTHORIZED
                 | ErrorCode.CONFIG_CHANGED
                 | ErrorCode.TIME_BOUND_LOST
+                | ErrorCode.SKILL_FILES_CHANGED
             ):
                 return TaskStatus.FAILED
             case ErrorCode.EXECUTION_TIMEOUT:
@@ -269,10 +275,10 @@ _V1_BUSY_CODES = frozenset(
 )
 
 
-# R1's server answers (as R1's handler sends them), revision 2's table (R1a section 6.6 there)
-# and revision 9's additions: 400 malformed or mismatched content, 403 an authority that does
-# not hold, 404 an unknown id, 409 a state that refuses the request, 503 a dependency that is
-# unavailable, so nothing was done.
+# R1's server answers (as R1's handler sends them), revision 2's table (R1a section 6.6 there),
+# revision 9's additions and R2's (R2 section 6.8): 400 malformed or mismatched content, 403 an
+# authority that does not hold, 404 an unknown id, 409 a state that refuses the request, 503 a
+# dependency that is unavailable, so nothing was done.
 _HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.INVALID_REQUEST: 400,
     ErrorCode.UNAUTHORIZED: 401,
@@ -312,6 +318,7 @@ _HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.RELEASE_GATE_UNQUALIFIED: 409,
     ErrorCode.CREDENTIAL_NOT_SUBSCRIPTION: 409,
     ErrorCode.DISPATCH_CONSUMED: 409,
+    ErrorCode.SKILL_INSTALLATION_CONFLICT: 409,
     ErrorCode.STORAGE_UNAVAILABLE: 503,
     ErrorCode.EXECUTOR_UNREACHABLE: 503,
     ErrorCode.LAUNCHER_UNREACHABLE: 503,
