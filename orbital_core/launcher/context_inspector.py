@@ -31,10 +31,21 @@ The comparison refuses an activation with:
 A name ``init`` reports that no scanned location defines is taken as the pinned version's own:
 no qualification record lists those yet, and under the launch's settings every other
 definition comes from a location the derivation scans.
+
+R2 (section 8.1) adds the worker skill. Your signed ``context.skills`` names it by its
+revision's skill, bare and namespaced (``orbital-worker``, ``orbital:orbital-worker``), so a
+project copy of either name is ``context_shadowed``; a project skill is listed under its
+directory's name and under every ``name:`` of its front matter, so a copy under another
+directory name, a hidden one included, is found too. ``init`` may report the plugin
+``orbital`` only from the run's own plugin directory, and the worker skill neither from
+another path nor without that plugin. At the run's end the transcript's skill expansions and
+the gate's ``Skill`` calls give the labels *selected* and *invoked*
+(:func:`skill_labels`).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from collections.abc import Iterable, Mapping
@@ -42,7 +53,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from orbital_core.bridges.installation.utils import (
+    front_matter_names,
+    parse_identity,
+    read_front_matter_names,
+    strip_front_matter,
+)
 from orbital_core.bridges.models.decision_context import DecisionContext, InstructionPiece
+from orbital_core.bridges.models.skill_installation import (
+    PLUGIN_NAME,
+    WORKER_SKILL,
+    WORKER_SKILL_NAMESPACED,
+    revision_skill,
+)
 from orbital_core.bridges.models.utils import canonical_json, sha256_hex, text_sha256
 from orbital_core.launcher.utils import read_regular_file
 
@@ -71,6 +94,18 @@ MAX_WALK_DIRECTORIES = 100_000
 # One launch argument holds at most 128 KiB (MAX_ARG_STRLEN); the signed pieces stay below.
 MAX_SYSTEM_PROMPT_BYTES = 96 * 1024
 MCP_TOOL_PREFIX = "mcp__"
+# R2 section 8.1: the worker skill's names, how a transcript records a skill's expansion (K1's
+# assumption until F-1 or T-0 runs: a ``user`` entry the CLI marks ``isMeta``, after the
+# assistant's ``Skill`` tool call, whose text begins with this line), how much of a run's
+# transcript is read for it, and the evidence labels.
+WORKER_NAMES = frozenset({WORKER_SKILL, WORKER_SKILL_NAMESPACED})
+EXPANSION_PREFIX = "Base directory for this skill: "
+SKILL_TOOL = "Skill"
+MAX_TRANSCRIPT_SCAN = 32 * 1024 * 1024
+VERIFIED = "verified"
+UNVERIFIED = "unverified"
+FAILED = "failed"
+NOT_OBSERVED = "not_observed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,37 +309,67 @@ def _skills(location: Path, user: bool) -> list[Definition]:
     for entry in entries:
         path = Path(entry.path)
         if entry.is_symlink():
-            found.append(Definition("skills", entry.name, str(path), "", user))
+            # A loader may follow it to a skill of any name (R2 section 8.1: hidden copies).
+            found.append(Definition("skills", ANY, str(path), "", user))
         elif entry.is_dir(follow_symlinks=False):
             skill = path / SKILL_FILE
-            found.append(
-                Definition("skills", entry.name, str(skill), file_sha256(skill) or "", user)
-            )
+            digest = file_sha256(skill) or ""
+            found.append(Definition("skills", entry.name, str(skill), digest, user))
+            names = _skill_names(path)
+            if names is None:
+                found.append(Definition("skills", ANY, str(skill), digest, user))
+            else:
+                found.extend(
+                    Definition("skills", name, str(skill), digest, user)
+                    for name in sorted(names - {entry.name})
+                )
     return found
 
 
-def front_matter_name(data: bytes) -> str | None:
-    """The ``name:`` of a definition's front matter, or ``None``."""
-    lines = data.decode("utf-8", errors="replace").split("\n")
-    if not lines or lines[0].strip() != "---":
-        return None
-    for line in lines[1:200]:
-        stripped = line.strip()
-        if stripped == "---":
+def _skill_names(directory: Path) -> frozenset[str] | None:
+    """Every ``name:`` in the front matter of the skill file in *directory* (none without
+    one); ``None`` when a loader could read a name this scan cannot: the file is a symbolic
+    link, not a regular file, larger than :data:`MAX_DEFINITION_BYTES` or unreadable, its
+    front matter is not read with certainty, or there is no ``SKILL.md`` but a file of that
+    name in another case."""
+    path = directory / SKILL_FILE
+    try:
+        data = read_regular_file(path, MAX_DEFINITION_BYTES, "the skill file")
+    except FileNotFoundError:
+        try:
+            with os.scandir(directory) as listing:
+                variant = any(item.name.lower() == SKILL_FILE.lower() for item in listing)
+        except OSError:
             return None
-        if stripped.startswith("name:"):
-            value = stripped[len("name:") :].strip().strip("'\"")
-            return value or None
-    return None
+        return None if variant else frozenset()
+    except (OSError, ValueError):
+        return None
+    return front_matter_names(data.decode("utf-8", errors="replace"))
+
+
+def front_matter_name(data: bytes) -> str | None:
+    """The top-level ``name:`` of a definition's front matter, or ``None`` without one;
+    :data:`ANY` when a loader could read a name this parse cannot (a front matter not read
+    with certainty, or more than one top-level ``name:``)."""
+    found = read_front_matter_names(data.decode("utf-8", errors="replace"))
+    if found is None:
+        return None
+    if not found.certain or len(found.top) > 1:
+        return ANY
+    return found.top[0] if found.top else None
 
 
 # --- the comparison ----------------------------------------------------------------------------
 
 
 def signed_names(context: DecisionContext) -> set[tuple[str, str]]:
-    """The loader names your context lists: its agents, its skills and its output style."""
+    """The loader names your context lists: its agents, its output style, and each skill by
+    the name its revision gives, bare and namespaced by the plugin ``orbital`` (R2)."""
     names = {("agents", agent.name) for agent in context.agents}
-    names |= {("skills", skill.install_id) for skill in context.skills}
+    for skill in context.skills:
+        name = revision_skill(skill.revision)
+        if name is not None:
+            names |= {("skills", name), ("skills", f"{PLUGIN_NAME}:{name}")}
     names.add(("output-styles", context.output_style))
     return names
 
@@ -373,10 +438,13 @@ def loaded_problems(loaded: Iterable[Mapping[str, Any]], context: DecisionContex
 
 
 def init_problems(
-    init: Mapping[str, Any] | None, derivation: Derivation, context: DecisionContext
+    init: Mapping[str, Any] | None,
+    derivation: Derivation,
+    context: DecisionContext,
+    plugin_dir: str | None = None,
 ) -> list[str]:
     """What ``init`` reports beyond the signed context (*init*: its lists of names, as the
-    admission tracker keeps them)."""
+    admission tracker keeps them); *plugin_dir* is the worker plugin the run carries (R2)."""
     if init is None:
         return []
     found = []
@@ -395,9 +463,7 @@ def init_problems(
         for name in _names(init.get("mcp_servers"))
         if name not in servers
     )
-    found.extend(
-        f"init reports the plugin {name!r}, not signed" for name in _names(init.get("plugins"))
-    )
+    found.extend(plugin_problems(init, plugin_dir))
     defined = {(item.kind, item.name) for item in derivation.definitions}
     listed = signed_names(context)
     for key, kind in (("agents", "agents"), ("skills", "skills"), ("slash_commands", "commands")):
@@ -407,6 +473,42 @@ def init_problems(
     style = init.get("output_style")
     if isinstance(style, str) and style != context.output_style:
         found.append(f"init reports the output style {style!r}, not {context.output_style!r}")
+    return found
+
+
+def plugin_problems(init: Mapping[str, Any] | None, plugin_dir: str | None) -> list[str]:
+    """What ``init`` reports of plugins and of the worker skill against the worker plugin the
+    run carries (*plugin_dir*, ``None`` for none; R2 section 8.1): the plugin ``orbital`` only
+    from that directory, no other plugin, and the worker skill neither from another path nor
+    without the plugin. A plugin ``init`` reports without a path is taken as the run's own; the
+    label *selected* checks the directory the CLI read the skill from."""
+    if init is None:
+        return []
+    root = None if plugin_dir is None else os.path.normpath(plugin_dir)
+    paths = init.get("paths")
+    paths = paths if isinstance(paths, Mapping) else {}
+    found = [
+        f"init reports the plugin {name!r}, not signed"
+        for name in _names(init.get("plugins"))
+        if name != PLUGIN_NAME or root is None
+    ]
+    if root is not None:
+        found.extend(
+            f"init reports the plugin {name!r} from {path}, not the engagement's plugin directory"
+            for name, path in _pairs(paths.get("plugins"))
+            if name == PLUGIN_NAME and os.path.normpath(path) != root
+        )
+    found.extend(
+        f"init reports the skill {name!r} from {path}, outside the engagement's plugin directory"
+        for name, path in _pairs(paths.get("skills"))
+        if name in WORKER_NAMES and (root is None or not _within(path, root))
+    )
+    if root is None:
+        found.extend(
+            f"init reports the skill {name!r}, and the run carries no worker plugin"
+            for name in _names(init.get("skills"))
+            if name in WORKER_NAMES
+        )
     return found
 
 
@@ -436,6 +538,183 @@ def system_prompt(context: DecisionContext) -> str | None:
             "than one launch argument carries"
         )
     return text
+
+
+# --- the worker skill's evidence (R2 section 8.1) ---------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class SkillExpansion:
+    """A skill's text as the CLI recorded it expanded: the directory it names, the text after
+    that line, and the ids of the ``Skill`` tool calls the transcript recorded before it."""
+
+    directory: str
+    body: str
+    after_calls: frozenset[str]
+
+
+def skill_expansions(path: Path, offset: int) -> tuple[list[SkillExpansion], str | None]:
+    """The skill expansions a transcript records from byte *offset* on (the run's own
+    entries): each ``user`` entry the CLI marks ``isMeta`` whose text begins ``Base directory
+    for this skill: <dir>``, with the ``Skill`` tool calls of the assistant entries before it.
+    Text the model wrote (an assistant entry), a prompt and a tool's output never count: only
+    the CLI writes meta entries. The form is K1's assumption until F-1 or T-0 runs. Returns
+    them and why the transcript could not be read (``None`` when it was)."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return [], "the transcript does not exist"
+    except OSError as exc:
+        return [], f"the transcript cannot be read ({exc.strerror})"
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return [], "the transcript is not a regular file"
+        if offset > info.st_size:
+            return [], "the transcript is shorter than when the run was launched"
+        os.lseek(descriptor, max(offset, 0), os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = MAX_TRANSCRIPT_SCAN
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError as exc:
+        return [], f"the transcript cannot be read ({exc.strerror})"
+    finally:
+        os.close(descriptor)
+    found: list[SkillExpansion] = []
+    calls: set[str] = set()
+    for line in b"".join(chunks).split(b"\n"):
+        try:
+            entry = json.loads(line)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("type") == "assistant":
+            calls.update(_skill_calls(entry))
+            continue
+        if entry.get("type") != "user" or entry.get("isMeta") is not True:
+            continue
+        for text in _entry_texts(entry):
+            first, _, rest = text.lstrip().partition("\n")
+            if first.startswith(EXPANSION_PREFIX):
+                directory = first[len(EXPANSION_PREFIX) :].strip()
+                found.append(SkillExpansion(directory, rest, frozenset(calls)))
+    return found, None
+
+
+def skill_labels(
+    plugin_dir: str,
+    skill_text: str,
+    expansions: Iterable[SkillExpansion],
+    calls: Iterable[Mapping[str, Any]],
+) -> dict[str, str]:
+    """The labels *selected* and *invoked* of a run that carried the worker plugin at
+    *plugin_dir*, whose ``SKILL.md`` read *skill_text* when the launcher checked it.
+
+    *selected* is ``verified`` when the CLI recorded the worker skill expanded at an
+    invocation: an expansion after a ``Skill`` call the gate let run naming
+    ``orbital:orbital-worker`` (by its ``tool_use_id``), naming the plugin's skill directory,
+    its text that ``SKILL.md`` without its front matter (surrounding whitespace aside).
+    ``failed`` when any expansion of the worker skill the CLI recorded names another directory
+    or holds another text; ``unverified`` otherwise, a name ``init`` lists proving nothing
+    about bytes. *invoked* is *selected*'s ``verified`` or ``failed`` when the gate let such a
+    call run, its expanded text checked one way or the other; ``not_observed`` without one, or
+    with no expanded text to check it by (section 6.1 gives *invoked* no ``unverified``).
+    """
+    expected_dir = os.path.normpath(str(Path(plugin_dir) / "skills" / WORKER_SKILL))
+    expected = strip_front_matter(skill_text).strip()
+    allowed = [
+        call
+        for call in calls
+        if call.get("skill") == WORKER_SKILL_NAMESPACED and call.get("allowed") is True
+    ]
+    allowed_ids = {
+        call["tool_use_id"] for call in allowed if isinstance(call.get("tool_use_id"), str)
+    }
+    matched = failed = False
+    for expansion in expansions:
+        if not _names_worker(expansion.directory, expansion.body):
+            continue
+        if (
+            os.path.normpath(expansion.directory) == expected_dir
+            and expansion.body.strip() == expected
+        ):
+            matched = matched or bool(allowed_ids & expansion.after_calls)
+        else:
+            failed = True
+    selected = FAILED if failed else VERIFIED if matched else UNVERIFIED
+    invoked = selected if allowed and selected != UNVERIFIED else NOT_OBSERVED
+    return {"selected": selected, "invoked": invoked}
+
+
+def _names_worker(directory: str, body: str) -> bool:
+    """Whether an expansion is of the worker skill: its directory is named ``orbital-worker``,
+    or its text carries an ``orbital-worker`` identity line."""
+    if Path(os.path.normpath(directory)).name == WORKER_SKILL:
+        return True
+    identity = parse_identity(body)
+    return identity is not None and revision_skill(identity[0]) == WORKER_SKILL
+
+
+def _skill_calls(entry: Mapping[str, Any]) -> list[str]:
+    """The ids of the ``Skill`` tool calls one assistant entry makes."""
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, Mapping) else None
+    if not isinstance(content, list):
+        return []
+    return [
+        block["id"]
+        for block in content
+        if isinstance(block, Mapping)
+        and block.get("type") == "tool_use"
+        and block.get("name") == SKILL_TOOL
+        and isinstance(block.get("id"), str)
+    ]
+
+
+def _entry_texts(entry: object) -> list[str]:
+    """The texts of one transcript entry's message: its content as a string, or its text
+    blocks."""
+    message = entry.get("message") if isinstance(entry, Mapping) else None
+    content = message.get("content") if isinstance(message, Mapping) else None
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, list):
+        return []
+    return [
+        block["text"]
+        for block in content
+        if isinstance(block, Mapping)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    ]
+
+
+def _pairs(value: object) -> list[tuple[str, str]]:
+    """``[name, path]`` pairs as the admission tracker keeps them."""
+    if not isinstance(value, list):
+        return []
+    return [
+        (item[0], item[1])
+        for item in value
+        if isinstance(item, list)
+        and len(item) == 2
+        and isinstance(item[0], str)
+        and isinstance(item[1], str)
+    ]
+
+
+def _within(path: str, root: str) -> bool:
+    """Whether the absolute *path* lies in the directory *root* once normalized."""
+    if not path.startswith("/"):
+        return False
+    normal = os.path.normpath(path)
+    return normal == root or normal.startswith(root + "/")
 
 
 def _names(value: object) -> list[str]:
