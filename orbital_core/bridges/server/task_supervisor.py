@@ -1083,8 +1083,8 @@ class TaskSupervisor:
             self.append(
                 "tools_signalled", dispatch=dispatch, detail={"signal": "SIGTERM", **counts}
             )
-            # Wait for what was signalled; a refused signal (another user's process, without
-            # CAP_KILL) leaves the kill to the cgroup at once.
+            # Wait up to 5 s for what was signalled; when no signal was sent (each process
+            # gone, or the signal refused), the kill follows at once.
             deadline = time.monotonic() + (TERM_SECONDS if counts.get("sent") else 0.0)
             while tree.populated() and time.monotonic() < deadline:
                 time.sleep(POLL_SECONDS)
