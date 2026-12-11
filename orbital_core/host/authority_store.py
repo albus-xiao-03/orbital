@@ -833,12 +833,17 @@ class AuthorityStore:
 
     def tasks_to_reconcile(self) -> list[TaskRecord]:
         """Section 8.6 at a host start: the tasks an earlier epoch left dispatched and not
-        settled, and the settled ones whose termination is still pending, oldest first."""
+        settled, and the settled ones whose termination is still pending, oldest first.
+
+        The ``LIKE`` only narrows the rows read: it matches a pending ``termination`` in both
+        stored forms, R1a's (``{"leftovers_ended", "state", "verified_at"}``) and R2's
+        (``{"at", "leftovers_ended", "sides", "state"}``), keys sorted; the parsed records
+        decide."""
         rows = self._all(
             "SELECT document FROM tasks WHERE (settled_at IS NULL AND dispatch_state IN "
             "('committed', 'opened', 'launched', 'running')) OR (dispatch_state = 'settled' "
             "AND document LIKE ?) ORDER BY julianday(accepted_at), rowid",
-            ('%"termination":{"leftovers_ended":%,"state":"pending"%',),
+            ('%"termination":{%"state":"pending"%',),
         )
         found = [TaskRecord.from_dict(_load(row[0])) for row in rows]
         return [
