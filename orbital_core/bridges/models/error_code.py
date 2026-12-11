@@ -64,6 +64,9 @@ class ErrorCode(StrEnum):
     CAPABILITY_MISSING = "capability_missing"
     # rejected, v2 (R2): skill installations
     SKILL_INSTALLATION_CONFLICT = "skill_installation_conflict"
+    # rejected, v2 (R2): delegate --resend checked against its retry record; client only
+    RESEND_MISMATCH = "resend_mismatch"
+    RESEND_STALE = "resend_stale"
     # communication_error: no authoritative answer was obtained; the outcome is unknown
     CONNECTION_FAILED = "connection_failed"
     CONNECTION_INTERRUPTED = "connection_interrupted"
@@ -150,6 +153,8 @@ class ErrorCode(StrEnum):
                 | ErrorCode.DISPATCH_CONSUMED
                 | ErrorCode.CAPABILITY_MISSING
                 | ErrorCode.SKILL_INSTALLATION_CONFLICT
+                | ErrorCode.RESEND_MISMATCH
+                | ErrorCode.RESEND_STALE
             ):
                 return TaskStatus.REJECTED
             case (
