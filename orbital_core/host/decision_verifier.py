@@ -14,7 +14,8 @@ A decision is checked before anything acts on it, and the first failing check is
    (``decision_invalid``);
 8. the document is the one this host issued, and its operation, target, engagement, purpose,
    brief, digest and first task equal the request's (``decision_mismatch``);
-9. the authorized context is well formed (``decision_invalid``);
+9. the authorized context is well formed, and every skill it lists is the engagement's
+   registered worker skill, exactly (R2 section 8.1; ``decision_invalid``);
 10. the source session and revision are the request's and the current selection's
     (``stale_decision``);
 11. the CLI mode the target runs in is qualified for real briefs (``release_gate_unqualified``).
@@ -44,6 +45,7 @@ from orbital_core.bridges.models.operator_decision import (
 from orbital_core.bridges.models.request_kind import RequestKind
 from orbital_core.bridges.models.request_state import RequestState
 from orbital_core.bridges.models.session_request import SessionRequest
+from orbital_core.bridges.models.skill_installation import SkillInstallation
 from orbital_core.bridges.models.utils import is_uuid
 from orbital_core.bridges.utils import SignatureError, verify_ssh_signature
 from orbital_core.host.authority_store import AuthorityStore, DecisionRow, IssuedDocument
@@ -221,9 +223,9 @@ class DecisionVerifier:
             )
         if request is not None and decision.verdict is DecisionVerdict.APPROVE:
             self._match_request(decision, request)
-        # 9. The context.
+        # 9. The context, and the engagement's registered worker skill (R2 section 8.1).
         if decision.verdict is DecisionVerdict.APPROVE:
-            check_context(decision)
+            check_context(decision, store.active_worker_installation(decision.engagement_id))
         # 10. The source selection.
         if decision.source is not None:
             self._check_source(decision, request, store)
@@ -404,15 +406,26 @@ def parse_decision(raw: bytes) -> OperatorDecision:
         raise DecisionRefusedError(ErrorCode.DECISION_INVALID, str(exc)) from None
 
 
-def check_context(decision: OperatorDecision) -> None:
-    """Step 9: the authorized context fits the operation (section 6.4)."""
+def check_context(decision: OperatorDecision, registered: SkillInstallation | None) -> None:
+    """Step 9: the authorized context fits the operation (section 6.4). A listed skill must
+    be *registered*, the engagement's active worker skill registration, with exactly its
+    install id, revision and per-file entries, listed once (R2 section 8.1)."""
     context = decision.context
     if context is None:
         return
     if context.skills:
-        raise DecisionRefusedError(
-            ErrorCode.DECISION_INVALID, "no skill is registered in this release (skills are R2's)"
-        )
+        if registered is None:
+            raise DecisionRefusedError(
+                ErrorCode.DECISION_INVALID,
+                "the context lists a skill, and no worker skill is registered for the engagement",
+            )
+        if len(context.skills) != 1 or not registered.matches(context.skills[0]):
+            raise DecisionRefusedError(
+                ErrorCode.DECISION_INVALID,
+                "the context lists a skill other than the engagement's registered worker skill "
+                f"(install id {registered.install_id}, revision {registered.revision}, exactly "
+                "its files)",
+            )
     if decision.operation in _FRESH_TARGET and context.history is not None:
         raise DecisionRefusedError(ErrorCode.DECISION_INVALID, "a fresh session has no history")
     if decision.operation in _EXISTING_TARGET and context.history is None:
