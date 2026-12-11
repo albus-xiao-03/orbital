@@ -37,7 +37,8 @@ PROGRAM = "orbital-bridge"
 EXCLUDED_VALUE_OPTIONS = frozenset({"--max-wait"})
 EXCLUDED_FLAGS = frozenset({"--wait", "--heredoc", "--resend"})
 # Options that take no value. Any other ``--name`` takes the next token as its value.
-VALUELESS_OPTIONS = EXCLUDED_FLAGS | {"--print-delimiter"}
+# ``--no-worker-reports`` (R2) is part of the content: it changes what the task may do.
+VALUELESS_OPTIONS = EXCLUDED_FLAGS | {"--print-delimiter", "--no-worker-reports"}
 SUBCOMMANDS: Mapping[str, frozenset[str]] = {
     "propose": frozenset({"create", "switch", "status", "withdraw"}),
 }
