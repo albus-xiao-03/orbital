@@ -25,6 +25,13 @@ carries it through its capacity step, its commitment, the executor's ``open_tool
 launcher's ``open_dispatch`` and ``start``, follows the launcher's record to its settlement,
 closes the dispatch at both and releases the slot once termination is verified (sections 8.1 and
 8.2).
+
+R2's skill registrations (R2 sections 7.1, 7.2 and 8.1; :class:`SkillRegistry`): the engagement's
+worker skill is registered from the launcher's answer to ``register_engagement`` when the
+engagement is created, when the launcher link connects, and before any document is generated if
+it is not yet; every document creating or selecting a session lists it in ``context.skills``.
+Codex installations are registered through the agent gateway, and an external worker installation
+you enrol through the operator socket.
 """
 
 from __future__ import annotations
@@ -53,6 +60,7 @@ from orbital_core.bridges.models.decision_context import (
     DecisionContext,
     HistoryHead,
     InstructionPiece,
+    SkillEntry,
 )
 from orbital_core.bridges.models.decision_verdict import DecisionVerdict
 from orbital_core.bridges.models.delivery_outcome import DeliveryOutcome
@@ -92,6 +100,12 @@ from orbital_core.bridges.models.selection_snapshot import (
 from orbital_core.bridges.models.selection_transition import SelectionTransition
 from orbital_core.bridges.models.session_request import SessionRequest
 from orbital_core.bridges.models.session_state import SessionState
+from orbital_core.bridges.models.skill_installation import (
+    SkillInstallation,
+    SkillSubmission,
+    WorkerSkillAnswer,
+    check_absolute_path,
+)
 from orbital_core.bridges.models.task_record import (
     DeadlineExtension,
     EndpointEnforcement,
@@ -119,6 +133,7 @@ from orbital_core.bridges.models.utils import (
     sha256_hex,
     utc_now,
 )
+from orbital_core.bridges.models.worker_skill_mode import WorkerSkillScope
 from orbital_core.bridges.models.working_state import WorkingState
 from orbital_core.bridges.utils import encode_base64
 from orbital_core.host.authority_store import (
@@ -145,6 +160,7 @@ from orbital_core.host.decision_verifier import (
 )
 from orbital_core.host.executor_link import ExecutorLink
 from orbital_core.host.launcher_link import LauncherLink
+from orbital_core.host.skill_registry import VIA_ENROLL, VIA_REGISTER, SkillRegistry
 from orbital_core.host.transition_coordinator import (
     TransitionCoordinator,
     check_resolution,
@@ -173,6 +189,8 @@ DEFAULT_CUTOFF = timedelta(minutes=30)
 DEFAULT_APPROVAL = timedelta(minutes=30)
 DEFAULT_PURPOSE = "selected by the operator"
 MAX_LIST = 500
+# The launcher's problems an enrolment refusal shows (the first ones).
+MAX_SHOWN_PROBLEMS = 5
 DELEGATE = "delegate"
 # Codex's requests (section 7.5): the attested command of each kind, and the operation of the
 # decision answering it.
@@ -551,6 +569,10 @@ class SessionAuthority(TransitionCoordinator):
         self.capacity_step: Callable[[TaskRecord], None] = _no_capacity
         # Called with X right before 2a's transaction, no lock held; fixtures hold it.
         self.before_authority: Callable[[SelectionTransition], None] = _no_authority_hook
+        # R2 (section 8.1): the skill registrations; the launcher is asked about the worker
+        # skill by one caller at a time, without the authority's lock.
+        self._skills = SkillRegistry(store)
+        self._skill_lock = threading.Lock()
         self._reload_key()
 
     @property
@@ -806,6 +828,291 @@ class SessionAuthority(TransitionCoordinator):
             ) from None
 
     # --- task intake (section 8.1, step 1) -------------------------------------------------
+
+    # --- skills (R2 sections 7.1, 7.2 and 8.1) -----------------------------------------------
+
+    @property
+    def skills(self) -> SkillRegistry:
+        """The skill registrations."""
+        return self._skills
+
+    def skills_document(self, key: MessageAuthenticator | None) -> dict[str, Any]:
+        """``GET /v2/skills/installations`` on the agent gateway: the open engagement's
+        registrations, its worker skill's included, for its live coordinator credential."""
+        coordinator = _require_coordinator(key)
+        with self._lock:
+            engagement = self._authorized_engagement(coordinator, None)
+            return self._skills.listing(engagement.engagement_id, self._launcher_scope())
+
+    def operator_skills_document(self) -> dict[str, Any]:
+        """The same read on the operator socket (section 7.1): the open engagement's
+        registrations, or none while no engagement is open."""
+        with self._lock:
+            engagement = self._store.open_engagement()
+            eid = None if engagement is None else engagement.engagement_id
+            return self._skills.listing(eid, self._launcher_scope())
+
+    def register_skill(
+        self, submission: SkillSubmission, key: MessageAuthenticator | None
+    ) -> tuple[dict[str, Any], bool]:
+        """``POST /v2/skills/installations``: register a Codex installation for the open
+        engagement (section 7.1). It acts for no thread and changes no task, session or
+        selection, so it takes the live coordinator credential and no attestation. Returns the
+        answer and whether the registration is new (an identical one changes nothing)."""
+        coordinator = _require_coordinator(key)
+        with self._lock:
+            engagement = self._authorized_engagement(coordinator, None)
+            eid = engagement.engagement_id
+            installation, created = self._skills.register_codex(
+                eid, submission, self._now(), epoch=self._epoch.value
+            )
+        return {"engagement_id": eid, "installation": installation.to_dict()}, created
+
+    def enroll_worker_skill(self, body: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        """``POST /v2/operator/skills/enrollments`` ``{"path"}`` (``orbital-control skills
+        enroll``, section 8.1): the launcher reads the installation at *path* in the launch
+        sandbox, refuses one the agent can change, checks its layout and hashes it as it hashes
+        the engagement plugin; its answer is registered as the open engagement's worker skill.
+        Only with ``ORBITAL_WORKER_SKILL_SCOPE=external``. Returns the answer and whether the
+        registration is new."""
+        path = body.get("path")
+        try:
+            check_absolute_path(path, "path")
+        except ValueError as exc:
+            raise AuthorityError(ErrorCode.INVALID_REQUEST, f"{exc}.") from None
+        engagement = self._store.open_engagement()
+        if engagement is None:
+            raise AuthorityError(ErrorCode.NO_ENGAGEMENT, "No engagement is open.")
+        eid = engagement.engagement_id
+        scope = self._launcher_scope()
+        if scope is not WorkerSkillScope.EXTERNAL:
+            shown = "not reported" if scope is None else scope.value
+            raise AuthorityError(
+                ErrorCode.SKILL_INSTALLATION_CONFLICT,
+                f"The launcher's worker skill scope is {shown}; an installation is enrolled only "
+                "with ORBITAL_WORKER_SKILL_SCOPE=external.",
+                reason="scope_not_external",
+            )
+        with self._skill_lock:
+            try:
+                _, receipt = self._launcher.send(
+                    LauncherCommandKind.ENROLL_SKILL, {"engagement_id": eid, "path": path}
+                )
+            except LinkError as exc:
+                raise AuthorityError(
+                    ErrorCode.LAUNCHER_UNREACHABLE,
+                    f"The launcher could not be asked to enrol the installation: {exc}.",
+                ) from None
+            if receipt is None:
+                raise AuthorityError(
+                    ErrorCode.LAUNCHER_UNREACHABLE,
+                    "The launcher's answer to the enrolment was lost; run the enrolment again.",
+                )
+            now = self._now()
+            if receipt.state is not ReceiptState.APPLIED:
+                self._record_skill_refusal(eid, receipt, now)
+                raise _enrolment_refusal(receipt)
+            answer = self._worker_answer(eid, receipt, now)
+            if answer.plugin is None:
+                raise AuthorityError(
+                    ErrorCode.LAUNCHER_UNREACHABLE,
+                    "The launcher's answer to the enrolment names no installation.",
+                )
+            with self._lock:
+                installation, created = self._skills.register_worker(
+                    answer, now, epoch=self._epoch.value, via=VIA_ENROLL
+                )
+        if installation is None:  # pragma: no cover - an answer naming a plugin registers it
+            raise AuthorityError(ErrorCode.LAUNCHER_UNREACHABLE, "Nothing was registered.")
+        return {"engagement_id": eid, "installation": installation.to_dict()}, created
+
+    def ensure_worker_skill(
+        self, engagement_id: str, *, refresh: bool = False
+    ) -> SkillInstallation | None:
+        """Register *engagement_id*'s worker skill from the launcher's answer to
+        ``register_engagement`` (section 7.2), unless the launcher loads none (its hello reports
+        scope ``off``, or no worker skill, as R1a's) or, without *refresh*, one is registered
+        already. *refresh* asks the launcher even then, so a launcher that changed its scope or
+        no longer holds the plugin (a restore) is registered as it is now. The launcher is
+        called without the authority's lock; an earlier ``register_engagement`` it never
+        answered is followed up first. A launcher that cannot be reached, whose answer is lost
+        or that refuses changes nothing (a refusal is recorded in the timeline). Returns the
+        active registration afterwards."""
+        if self._launcher_scope() in (None, WorkerSkillScope.OFF):
+            return self._skills.worker(engagement_id)
+        with self._skill_lock:
+            current = self._skills.worker(engagement_id)
+            if current is not None and not refresh:
+                return current
+            try:
+                receipt = self._registration_receipt(engagement_id)
+            except LinkError as exc:
+                LOG.info(
+                    "the worker skill of engagement %s is not registered: %s", engagement_id, exc
+                )
+                return current
+            if receipt is None:
+                return current
+            now = self._now()
+            if receipt.state is not ReceiptState.APPLIED:
+                self._record_skill_refusal(engagement_id, receipt, now)
+                LOG.warning(
+                    "the launcher refused register_engagement for engagement %s (%s)",
+                    engagement_id,
+                    receipt.reason or receipt.state.value,
+                )
+                return current
+            try:
+                answer = self._worker_answer(engagement_id, receipt, now)
+            except AuthorityError as exc:
+                LOG.warning("%s", exc.message)
+                return current
+            with self._lock:
+                installation, _ = self._skills.register_worker(
+                    answer, now, epoch=self._epoch.value, via=VIA_REGISTER
+                )
+            return installation
+
+    def launcher_connected(self) -> None:
+        """The launcher link (re)connected (the host service's upkeep, after the hello and the
+        lease): the open engagement's worker skill is registered, or registered again as the
+        launcher holds it now (section 7.2: "and on first connection for an older one")."""
+        engagement = self._store.open_engagement()
+        if engagement is not None:
+            self._ensure_quietly(engagement.engagement_id, refresh=True)
+
+    def _ensure_quietly(self, engagement_id: str, *, refresh: bool = False) -> None:
+        """:meth:`ensure_worker_skill`, never raising: a failure is logged, and the next
+        document or connection tries again."""
+        try:
+            self.ensure_worker_skill(engagement_id, refresh=refresh)
+        except Exception:  # the caller's own work goes on; registration is retried later
+            LOG.exception("could not register the worker skill of engagement %s", engagement_id)
+
+    def _registration_receipt(self, engagement_id: str) -> CommandReceipt | None:
+        """The launcher's answer to ``register_engagement`` for *engagement_id*: an earlier
+        unanswered one asked for by its id (sent again while the launcher never received it),
+        else a new one; ``None`` while the answer is lost."""
+        launcher = self._launcher
+        earlier = self._unanswered_command(LauncherCommandKind.REGISTER_ENGAGEMENT, engagement_id)
+        if earlier is not None:
+            status = launcher.command_status(earlier.command_id)
+            if status is None:
+                status = launcher.resend(earlier)
+                if status is None:
+                    return None
+            if status.state is not ReceiptState.NOT_APPLIED:
+                return status
+        _, receipt = launcher.send(
+            LauncherCommandKind.REGISTER_ENGAGEMENT, {"engagement_id": engagement_id}
+        )
+        return receipt
+
+    def _unanswered_command(
+        self, kind: LauncherCommandKind, engagement_id: str
+    ) -> LauncherCommand | None:
+        """The newest launcher command of *kind* for *engagement_id* still without an
+        answer."""
+        for row in reversed(self._store.unanswered_commands("launcher")):
+            payload = row.document.get("payload")
+            if (
+                row.kind == kind.value
+                and isinstance(payload, dict)
+                and payload.get("engagement_id") == engagement_id
+            ):
+                try:
+                    return LauncherCommand.from_dict(row.document)
+                except ValueError:
+                    return None
+        return None
+
+    def _worker_answer(
+        self, engagement_id: str, receipt: CommandReceipt, now: datetime
+    ) -> WorkerSkillAnswer:
+        """An applied answer of the launcher as the worker skill it names for
+        *engagement_id*; one that cannot be read is recorded and refused
+        (``launcher_unreachable``, as R1a treats an invalid launcher answer)."""
+        try:
+            answer = WorkerSkillAnswer.from_dict(receipt.detail)
+            if answer.engagement_id != engagement_id:
+                raise ValueError("it answers for another engagement")
+        except ValueError as exc:
+            with self._lock, self._store.transaction():
+                self._store.record(
+                    "skill_registration_failed",
+                    now,
+                    epoch=self._epoch.value,
+                    subject=engagement_id,
+                    detail={
+                        "command": receipt.kind,
+                        "command_id": receipt.command_id,
+                        "reason": "invalid_answer",
+                    },
+                )
+            raise AuthorityError(
+                ErrorCode.LAUNCHER_UNREACHABLE,
+                f"The launcher's answer to {receipt.kind} is invalid: {exc}.",
+            ) from None
+        return answer
+
+    def _record_skill_refusal(
+        self, engagement_id: str, receipt: CommandReceipt, now: datetime
+    ) -> None:
+        with self._lock, self._store.transaction():
+            self._store.record(
+                "skill_registration_refused",
+                now,
+                epoch=self._epoch.value,
+                subject=engagement_id,
+                detail={
+                    "command": receipt.kind,
+                    "command_id": receipt.command_id,
+                    "state": receipt.state.value,
+                    "reason": receipt.reason,
+                },
+            )
+
+    def _launcher_scope(self) -> WorkerSkillScope | None:
+        """The launcher's worker skill scope from its hello (``None``: it reports none)."""
+        facts = self._launcher.worker_skill
+        return None if facts is None else facts.scope
+
+    def _document_engagement(self, named: str | None) -> str | None:
+        """Before the lock: the engagement a document will be for, the open one when it is
+        *named* (or nothing is named), so its worker skill is registered first."""
+        found = self._store.open_engagement()
+        if found is None or (named is not None and named != found.engagement_id):
+            return None
+        return found.engagement_id
+
+    def _prepare_document(self, named: str | None) -> str | None:
+        """Before the lock: :meth:`_document_engagement`, its worker skill registered as the
+        launcher holds it now (section 8.1: before any activation). The launcher answers with
+        the plugin it will check at the activation, written again first if its files or its
+        release changed, so the document lists what the activation will carry."""
+        engagement_id = self._document_engagement(named)
+        if engagement_id is not None:
+            self._ensure_quietly(engagement_id, refresh=True)
+        return engagement_id
+
+    def _with_worker_skill(self, context: DecisionContext, engagement_id: str) -> DecisionContext:
+        """*context* listing the engagement's registered worker skill by default (section
+        8.1), under the lock."""
+        skills = self._skills.document_skills(engagement_id, self._launcher_scope())
+        return replace(context, skills=skills)
+
+    def _worker_skill_view(
+        self, answer: Mapping[str, Any], listed: Sequence[SkillEntry]
+    ) -> dict[str, Any]:
+        """Beside a document, outside the signed bytes: the skill it lists, the launcher's
+        scope, and what the launcher found when it hashed the plugin for the context answer
+        (``skill_problems``: the activation is refused, ``skill_files_changed``)."""
+        problems = answer.get("skill_problems")
+        return {
+            "launcher_scope": None if (scope := self._launcher_scope()) is None else scope.value,
+            "listed": [entry.to_dict() for entry in listed],
+            "problems": [str(item) for item in problems] if isinstance(problems, list) else [],
+        }
 
     def submit_task(
         self, submission: TaskSubmission, key: MessageAuthenticator | None
@@ -1600,12 +1907,15 @@ class SessionAuthority(TransitionCoordinator):
             )
         context = None
         sources = None
+        answer: dict[str, Any] = {}
         if verdict is DecisionVerdict.APPROVE:
             included = _included_instructions(order.get("instructions"))
-            # The launcher's account of the target's context, before the lock.
+            # The worker skill registered, and the launcher's account of the target's context,
+            # before the lock.
             target = known.target_session_id
+            engagement_id = self._prepare_document(known.engagement_id)
             try:
-                answer = self._launcher.context(target)
+                answer = self._launcher.context(target, engagement=engagement_id)
             except LinkError as exc:
                 raise AuthorityError(
                     ErrorCode.LAUNCHER_UNREACHABLE,
@@ -1645,6 +1955,8 @@ class SessionAuthority(TransitionCoordinator):
                     request.target_session_id, eid, self._store.current_selection(eid)
                 )
             self._require_synchronized()
+            if context is not None:
+                context = self._with_worker_skill(context, eid)
             cutoff = _cutoff_time(order, now, self._default_cutoff(request))
             approval = _approval_time(order, now, cutoff)
             transition_id = self._fresh_transition_id()
@@ -1678,6 +1990,9 @@ class SessionAuthority(TransitionCoordinator):
                 rendered = self._render(decision, now)
                 self._store.put_request(replace(request, transition_id=transition_id))
         rendered["instruction_sources"] = sources
+        rendered["worker_skill"] = self._worker_skill_view(
+            answer, () if context is None else context.skills
+        )
         return rendered
 
     def _default_cutoff(self, request: SessionRequest) -> timedelta | datetime:
@@ -1890,9 +2205,11 @@ class SessionAuthority(TransitionCoordinator):
             )
         purpose = _order_optional_text(order, "purpose")
         included = _included_instructions(order.get("instructions"))
-        # The launcher's account of the session, before the lock.
+        # The worker skill registered, and the launcher's account of the session, before the
+        # lock.
+        engagement_id = self._prepare_document(_order_optional_text(order, "engagement_id"))
         try:
-            answer = self._launcher.context(session_id)
+            answer = self._launcher.context(session_id, engagement=engagement_id)
         except LinkError as exc:
             raise AuthorityError(
                 ErrorCode.LAUNCHER_UNREACHABLE,
@@ -1917,6 +2234,7 @@ class SessionAuthority(TransitionCoordinator):
             if purpose is None:
                 purpose = known.purpose if known is not None and known.purpose else DEFAULT_PURPOSE
             self._require_synchronized()
+            context = self._with_worker_skill(context, eid)
             cutoff = _cutoff_time(order, now)
             approval = _approval_time(order, now, cutoff)
             decision = OperatorDecision(
@@ -1944,6 +2262,7 @@ class SessionAuthority(TransitionCoordinator):
             )
             rendered = self._render(decision, now)
         rendered["instruction_sources"] = sources
+        rendered["worker_skill"] = self._worker_skill_view(answer, context.skills)
         return rendered
 
     def _issue_create(
@@ -1963,9 +2282,11 @@ class SessionAuthority(TransitionCoordinator):
                 ErrorCode.INVALID_REQUEST, "A new session needs its purpose (--purpose)."
             )
         included = _included_instructions(order.get("instructions"))
-        # The launcher's account of a new session's context, before the lock.
+        # The worker skill registered, and the launcher's account of a new session's context,
+        # before the lock.
+        engagement_id = self._prepare_document(_order_optional_text(order, "engagement_id"))
         try:
-            answer = self._launcher.context(None)
+            answer = self._launcher.context(None, engagement=engagement_id)
         except LinkError as exc:
             raise AuthorityError(
                 ErrorCode.LAUNCHER_UNREACHABLE,
@@ -1979,6 +2300,7 @@ class SessionAuthority(TransitionCoordinator):
             self._require_quiet(engagement)
             selection = self._store.current_selection(eid)
             self._require_synchronized()
+            context = self._with_worker_skill(context, eid)
             cutoff = _cutoff_time(order, now)
             approval = _approval_time(order, now, cutoff)
             decision = OperatorDecision(
@@ -2006,6 +2328,7 @@ class SessionAuthority(TransitionCoordinator):
             )
             rendered = self._render(decision, now)
         rendered["instruction_sources"] = sources
+        rendered["worker_skill"] = self._worker_skill_view(answer, context.skills)
         return rendered
 
     def _fresh_session_id(self) -> str:
@@ -2129,6 +2452,9 @@ class SessionAuthority(TransitionCoordinator):
             if applied.key_changed:
                 self._reload_key()
         self.drive_transitions()
+        if first.decision.operation is DecisionOperation.ENGAGEMENT_CREATE:
+            # R2 section 7.2: the worker plugin is written when the engagement is created.
+            self._ensure_quietly(first.decision.engagement_id)
         if first.decision.operation is DecisionOperation.EXTEND_DEADLINE:
             self._begin_extension(first.decision.decision_id)
         if first.decision.operation is DecisionOperation.RECOVER_RESOLVE:
@@ -4388,6 +4714,38 @@ class SessionAuthority(TransitionCoordinator):
 
 
 # --- helpers ---------------------------------------------------------------------------------
+
+
+def _require_coordinator(key: MessageAuthenticator | None) -> CoordinatorKey:
+    """*key*, the coordinator credential the request was signed with."""
+    if not isinstance(key, CoordinatorKey):
+        raise AuthorityError(
+            ErrorCode.UNAUTHORIZED, "The request was not signed with a coordinator credential."
+        )
+    return key
+
+
+def _enrolment_refusal(receipt: CommandReceipt) -> AuthorityError:
+    """The launcher's refusal of an enrolment as the host answers it: ``invalid_request`` with
+    the launcher's reason (``invalid_installation``, ``installation_in_project``,
+    ``installation_writable``) and its message, or the first problems it found in the
+    installation; ``skill_installation_conflict`` when its scope is not ``external``,
+    ``launcher_unreachable`` when it did not apply the command at all."""
+    message = receipt.detail.get("message")
+    problems = receipt.detail.get("problems")
+    reason = receipt.reason or receipt.state.value
+    text = f"The launcher refused the enrolment ({reason})"
+    if isinstance(message, str) and message:
+        text += f": {message}"
+    elif isinstance(problems, list) and problems:
+        text += ": " + "; ".join(str(item) for item in problems[:MAX_SHOWN_PROBLEMS])
+    if receipt.state is not ReceiptState.REFUSED:
+        return AuthorityError(
+            ErrorCode.LAUNCHER_UNREACHABLE, f"{text}. Run the enrolment again.", reason=reason
+        )
+    if reason == "scope_not_external":
+        return AuthorityError(ErrorCode.SKILL_INSTALLATION_CONFLICT, f"{text}.", reason=reason)
+    return AuthorityError(ErrorCode.INVALID_REQUEST, f"{text}.", reason=reason)
 
 
 def reserved_prefix(prompt: str) -> bool:
