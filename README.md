@@ -23,7 +23,7 @@ ORBITAL bridges AI agents. Requirement R1 delivered `orbital_core.bridges`: a Ch
 ## Status
 
 - **R1** is implemented. Your targeted re-test in two sandboxes (A-1, A-2 and A-3 of [plans/R1-fix.md](plans/R1-fix.md)) has not been run yet, so R1 is not formally accepted. Run it on R1's own code (commit `1ce58b8`), as [plans/R1a.md](plans/R1a.md) Phase 0.5 says: R1a changes what `orbital-bridge serve` does.
-- **R1a** is implemented from [plans/R1a.md](plans/R1a.md); its §11.8 records what ran and where the code departs from the plan. It is verified only by temporary tests on one machine, with Linux 7.0.14, on Python 3.14, 3.11 and 3.12. Those tests use stand-ins for Claude Code and for Codex's app-server, together with that kernel's real Landlock, cgroups and users. No run with real Claude Code or Codex has been made: the plan's live phases need a grant that has not been given.
+- **R1a** is implemented from [plans/R1a.md](plans/R1a.md); its §11.8 records what ran and where the code departs from the plan. [notes/R1a-amendment.md](notes/R1a-amendment.md) amends the plan: the launcher and the executor each hold `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`. R1a is verified only by temporary tests on one machine, with Linux 7.0.14, on Python 3.14, 3.11 and 3.12. Those tests use stand-ins for Claude Code and for Codex's app-server, together with that kernel's real Landlock, cgroups and users. No run with real Claude Code or Codex has been made: the plan's live phases need a grant that has not been given.
 - **Before R1a takes a real task**, the launcher needs a qualification record for the pinned Claude Code version (the plan's D32, written from its live checks RG-1 … RG-3). Without one, every task is refused `release_gate_unqualified`. The plan's open launch gates LG-1 … LG-10 and your acceptance steps S-0 … S-7 are listed in [plans/R1a.md](plans/R1a.md).
 - The plan pins Claude Code **2.1.336** in the launch sandbox, with updates disabled.
 
@@ -31,8 +31,8 @@ ORBITAL bridges AI agents. Requirement R1 delivered `orbital_core.bridges`: a Ch
 
 - Python 3.11 or later in every place. The package uses only the standard library.
 - **Host:** OpenSSH's `ssh-keygen`, which verifies your decisions; your signing key, by default `~/.ssh/orbital_operator`.
-- **Launch sandbox:** Linux with Landlock and a delegated cgroup v2; the users `orbital-launcher` and `claude-run`; Claude Code at the pinned version with your claude.ai login. [docs/sessions.md](docs/sessions.md) lists everything.
-- **Worker sandbox:** Linux, the users `orbital-exec` and `orbital-tool`, and a delegated cgroup.
+- **Launch sandbox:** Linux with Landlock and a delegated cgroup v2; the users `orbital-launcher` and `claude-run`; the launcher started with `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`; Claude Code at the pinned version with your claude.ai login. [docs/sessions.md](docs/sessions.md) lists everything.
+- **Worker sandbox:** Linux, the users `orbital-exec` and `orbital-tool`, a delegated cgroup, and the executor started with `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`.
 - **Codex sandbox:** the Codex CLI (`codex app-server`).
 
 ## Install
