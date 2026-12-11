@@ -1,4 +1,10 @@
-"""The host service's link to the launcher (``/l1/``, launcher key; plan R1a section 7.4)."""
+"""The host service's link to the launcher (``/l1/``, launcher key; plan R1a section 7.4).
+
+From R2 it also reads what a dispatch's record establishes for the task's capsule (R2 section
+6.5): the executor report from the outcome's ``result`` fields and exit status
+(:func:`executor_report`), and the worker skill's three labels (:func:`worker_skill_labels`);
+and it states the worker skill a task is taken in with (:func:`intake_worker_skill`).
+"""
 
 from __future__ import annotations
 
@@ -8,14 +14,21 @@ from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, NoReturn
 from urllib.parse import urlencode
 
+from orbital_core.bridges.models.executor_report import (
+    MAX_TERMINAL_REASON,
+    ExecutorReport,
+    fold_denials,
+)
 from orbital_core.bridges.models.launcher_command import (
     CommandReceipt,
     HostClockStamp,
     LauncherCommand,
     LauncherCommandKind,
 )
-from orbital_core.bridges.models.skill_installation import WorkerSkillFacts
-from orbital_core.bridges.models.utils import new_id, utc_now
+from orbital_core.bridges.models.skill_installation import SkillInstallation, WorkerSkillFacts
+from orbital_core.bridges.models.task_record import SkillLabel, WorkerSkillEvidence
+from orbital_core.bridges.models.utils import is_uuid, new_id, utc_now
+from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode, WorkerSkillScope
 from orbital_core.bridges.utils import (
     LAUNCHER_COMMANDS_PATH,
     LAUNCHER_CONTEXT_PATH,
@@ -471,6 +484,103 @@ def _count(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
+
+
+# --- the capsule's launcher facts (R2 sections 6.5, 8.1) ---------------------------------------
+
+
+def executor_report(outcome: Mapping[str, Any] | None) -> ExecutorReport | None:
+    """The executor report of an ended dispatch, from the launcher's outcome: its ``result``
+    summary (the final ``result`` line's fields) and its ``exit_code``; ``None`` when the run
+    left no ``result`` line. Values the record does not carry, or carries malformed, are
+    ``None``; denials go by tool name as the launcher counted them, and a launcher before R2,
+    which reported only their number, has them counted unattributed. Never raises."""
+    found = None if outcome is None else outcome.get("result")
+    if not isinstance(found, Mapping):
+        return None
+    counts: dict[str, int] = {}
+    listed = found.get("denials_by_tool")
+    if isinstance(listed, list):
+        for item in listed:
+            count = _count(item.get("count")) if isinstance(item, Mapping) else None
+            if not count:
+                continue
+            name = item.get("tool_name")
+            key = name if isinstance(name, str) else ""
+            counts[key] = counts.get(key, 0) + count
+    else:
+        total = _count(found.get("permission_denials"))
+        if total:
+            counts[""] = total
+    status = None if outcome is None else outcome.get("exit_code")
+    reason = found.get("terminal_reason")
+    return ExecutorReport(
+        exit_status=status if isinstance(status, int) and not isinstance(status, bool) else None,
+        terminal_reason=reason
+        if isinstance(reason, str) and 0 < len(reason) <= MAX_TERMINAL_REASON
+        else None,
+        num_turns=_count(found.get("num_turns")),
+        duration_ms=_count(found.get("duration_ms")),
+        permission_denials=fold_denials(counts),
+    )
+
+
+def worker_skill_labels(
+    evidence: object,
+) -> tuple[str, SkillLabel, SkillLabel, SkillLabel] | None:
+    """The worker skill's evidence a dispatch's record holds once its process ended (the
+    launcher's ``worker_skill``): the install id the run carried and its three labels,
+    *installed*, *selected* and *invoked*; ``None`` when the run carried no worker plugin or
+    the evidence is malformed (a label outside section 8.1's, *invoked* ``unverified``)."""
+    if not isinstance(evidence, Mapping):
+        return None
+    install_id = evidence.get("install_id")
+    labels: list[SkillLabel] = []
+    for name in ("installed", "selected", "invoked"):
+        try:
+            labels.append(SkillLabel(str(evidence.get(name))))
+        except ValueError:
+            return None
+    if not is_uuid(install_id) or labels[2] is SkillLabel.UNVERIFIED:
+        return None
+    return str(install_id), labels[0], labels[1], labels[2]
+
+
+def intake_worker_skill(
+    facts: WorkerSkillFacts | None,
+    registered: SkillInstallation | None,
+    requested: WorkerSkillMode = WorkerSkillMode.LOADED,
+) -> WorkerSkillEvidence:
+    """How the worker skill reaches a task taken in now (R2 section 6.5): ``disabled`` when the
+    launcher loads none (scope ``off``, a launcher without worker skills, or one whose account
+    cannot be read) or the engagement has no worker skill registered; otherwise *requested*
+    (``loaded``, or ``quoted``), with the registered install id. The labels come at
+    settlement."""
+    if facts is None or facts.scope is WorkerSkillScope.OFF or registered is None:
+        return WorkerSkillEvidence()
+    return WorkerSkillEvidence(requested, registered.install_id)
+
+
+def grant_skill_fields(
+    facts: WorkerSkillFacts | None,
+    registered: SkillInstallation | None,
+    worker_skill: WorkerSkillEvidence,
+    *,
+    worker_reports: bool,
+) -> dict[str, Any]:
+    """The four worker skill fields of an ``open_dispatch`` grant (R2 section 7.2), for a
+    launcher that reports a worker skill; none for one that does not, whose grant stays R1a's.
+    The engagement's registration is the one in force at the commitment, none under scope
+    ``off``."""
+    if facts is None:
+        return {}
+    current = None if facts.scope is WorkerSkillScope.OFF else registered
+    return {
+        "worker_reports": worker_reports,
+        "worker_skill": worker_skill.mode,
+        "engagement_skill_install_id": None if current is None else current.install_id,
+        "plugin_dir": None if current is None else current.path,
+    }
 
 
 def _text(value: object) -> str | None:
