@@ -44,6 +44,8 @@ SESSIONS_PATH = "/v2/sessions"
 V2_TASKS_PATH = "/v2/tasks"
 SESSION_REQUESTS_PATH = "/v2/session-requests"
 WITHDRAW = "withdraw"
+# R2 (section 7.1): Codex-side skill installations, registered and listed for the engagement.
+SKILL_INSTALLATIONS_PATH = "/v2/skills/installations"
 
 # The operator interface, only on the host service's Unix socket (section 7.3).
 OPERATOR_PREFIX = "/v2/operator/"
@@ -59,6 +61,8 @@ OPERATOR_RELAY_PATH = "/v2/operator/relay"
 OPERATOR_TRANSITIONS_PATH = "/v2/operator/transitions"
 ABORT = "abort"
 CREDENTIAL_ROTATE_PATH = "/v2/operator/coordinator-credential/rotate"
+# R2 (section 7.1): an external worker skill installation you enrol, hashed by the launcher.
+SKILL_ENROLLMENTS_PATH = "/v2/operator/skills/enrollments"
 
 # The component links, each authenticated with its own key (section 7.4): the host calls them.
 LAUNCHER_PREFIX = "/l1/"
