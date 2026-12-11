@@ -101,16 +101,19 @@ from orbital_core.bridges.models.selection_transition import SelectionTransition
 from orbital_core.bridges.models.session_request import SessionRequest
 from orbital_core.bridges.models.session_state import SessionState
 from orbital_core.bridges.models.skill_installation import (
+    SkillAgent,
     SkillInstallation,
     SkillSubmission,
     WorkerSkillAnswer,
     check_absolute_path,
 )
 from orbital_core.bridges.models.task_record import (
+    CodexSkill,
     DeadlineExtension,
     EndpointEnforcement,
     EnforcementState,
     ExtensionOutcome,
+    SkillCheck,
     TaskOrigin,
     TaskRecord,
     Termination,
@@ -133,7 +136,7 @@ from orbital_core.bridges.models.utils import (
     sha256_hex,
     utc_now,
 )
-from orbital_core.bridges.models.worker_skill_mode import WorkerSkillScope
+from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode, WorkerSkillScope
 from orbital_core.bridges.models.working_state import WorkingState
 from orbital_core.bridges.utils import encode_base64
 from orbital_core.host.authority_store import (
@@ -159,7 +162,13 @@ from orbital_core.host.decision_verifier import (
     peek_decision_id,
 )
 from orbital_core.host.executor_link import ExecutorLink
-from orbital_core.host.launcher_link import LauncherLink
+from orbital_core.host.launcher_link import (
+    LauncherLink,
+    executor_report,
+    grant_skill_fields,
+    intake_worker_skill,
+    worker_skill_labels,
+)
 from orbital_core.host.skill_registry import VIA_ENROLL, VIA_REGISTER, SkillRegistry
 from orbital_core.host.transition_coordinator import (
     TransitionCoordinator,
@@ -277,6 +286,11 @@ class TaskSubmission:
     ``attested`` is the content of the command thread C's model emitted, as the CLI rebuilds it
     from its own argv and input (section 7.5); the host computes its digest and compares it with
     the relay's attestation.
+
+    R2 adds three optional fields (R2 section 7.1): ``codex_skill``, the coordinator skill the
+    delegation names (``{"revision", "install_id"}``, checked by the host and never refusing);
+    ``worker_reports`` (default ``true``); and ``worker_skill``, ``loaded`` (the default) or
+    ``quoted``.
     """
 
     task_id: str
@@ -288,6 +302,9 @@ class TaskSubmission:
     expected_selection_revision: int | None = None
     attested: AttestedContent | None = None
     api: int = 2
+    codex_skill: CodexSkill | None = None
+    worker_reports: bool = True
+    worker_skill: WorkerSkillMode = WorkerSkillMode.LOADED
 
     REQUIRED: ClassVar[tuple[str, ...]] = ("task_id", "prompt", "execution_timeout_seconds")
 
@@ -315,6 +332,14 @@ class TaskSubmission:
             raise ValueError("attested must be the attested content or null")
         if self.api not in (1, 2):
             raise ValueError("api is 1 or 2")
+        if self.codex_skill is not None and (
+            not isinstance(self.codex_skill, CodexSkill) or self.codex_skill.check is not None
+        ):
+            raise ValueError("codex_skill names a revision and an install id")
+        if not isinstance(self.worker_reports, bool):
+            raise ValueError("worker_reports must be a boolean")
+        if self.worker_skill not in (WorkerSkillMode.LOADED, WorkerSkillMode.QUOTED):
+            raise ValueError('worker_skill is "loaded" or "quoted"')
 
     @classmethod
     def from_dict(cls, value: object) -> Self:
@@ -325,7 +350,19 @@ class TaskSubmission:
         if missing:
             raise ValueError(f"the request is missing {', '.join(missing)}")
         attested = value.get("attested")
+        codex = value.get("codex_skill")
+        if codex is not None and not isinstance(codex, Mapping):
+            raise ValueError("codex_skill must be an object or null")
+        reports = value.get("worker_reports")
+        mode = value.get("worker_skill")
+        if mode is not None and mode not in (WorkerSkillMode.LOADED, WorkerSkillMode.QUOTED):
+            raise ValueError('worker_skill is "loaded" or "quoted"')
         return cls(
+            codex_skill=None
+            if codex is None
+            else CodexSkill(_text(codex, "revision"), _text(codex, "install_id")),
+            worker_reports=True if reports is None else reports,
+            worker_skill=WorkerSkillMode.LOADED if mode is None else WorkerSkillMode(mode),
             task_id=_text(value, "task_id"),
             prompt=_text(value, "prompt"),
             execution_timeout_seconds=_integer(value, "execution_timeout_seconds"),
@@ -343,19 +380,27 @@ class TaskSubmission:
 
     def payload_sha256(self) -> str:
         """What an identical resubmission must match; the attestation is not part of it, so a
-        resubmission without one returns the record (section 8.1, step 1.3)."""
-        return sha256_hex(
-            canonical_json(
-                {
-                    "api": self.api,
-                    "task_id": self.task_id,
-                    "prompt_sha256": self.prompt_sha256,
-                    "execution_timeout_seconds": self.execution_timeout_seconds,
-                    "expected_session_id": self.expected_session_id,
-                    "expected_selection_revision": self.expected_selection_revision,
-                }
-            )
-        )
+        resubmission without one returns the record (section 8.1, step 1.3). R2's options join
+        it only where they differ from their defaults, so a submission without them keeps R1a's
+        digest, and an id reused with another option is ``task_id_conflict`` (IT-2-15)."""
+        document: dict[str, Any] = {
+            "api": self.api,
+            "task_id": self.task_id,
+            "prompt_sha256": self.prompt_sha256,
+            "execution_timeout_seconds": self.execution_timeout_seconds,
+            "expected_session_id": self.expected_session_id,
+            "expected_selection_revision": self.expected_selection_revision,
+        }
+        if self.codex_skill is not None:
+            document["codex_skill"] = {
+                "revision": self.codex_skill.revision,
+                "install_id": self.codex_skill.install_id,
+            }
+        if not self.worker_reports:
+            document["worker_reports"] = False
+        if self.worker_skill is not WorkerSkillMode.LOADED:
+            document["worker_skill"] = self.worker_skill.value
+        return sha256_hex(canonical_json(document))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1249,7 +1294,8 @@ class SessionAuthority(TransitionCoordinator):
             raise AuthorityError(code, _refusal_message(working), task_id=task_id, reason=reason)
         # 7. The links are up and the CLI mode is qualified.
         self._require_links(bound=bound, task_id=task_id)
-        # 8. Intake.
+        # 8. Intake, with the capsule's intake values (R2 section 6.5).
+        codex_skill = submission.codex_skill
         record = TaskRecord(
             task_id=task_id,
             status=TaskStatus.RUNNING,
@@ -1266,6 +1312,16 @@ class SessionAuthority(TransitionCoordinator):
             thread_hint=submission.thread_hint,
             attestation_id=None if attestation is None else attestation.attestation_id,
             credential_generation=key.generation,
+            brief_bytes=len(encode_text(submission.prompt)),
+            worker_skill=intake_worker_skill(
+                self._launcher.worker_skill,
+                self._store.active_worker_installation(eid),
+                submission.worker_skill,
+            ),
+            codex_skill=None
+            if codex_skill is None
+            else replace(codex_skill, check=self._codex_skill_check(eid, codex_skill)),
+            worker_reports_enabled=submission.worker_reports,
         )
         if attestation is not None:
             self._consume(attestation, "task", task_id, current, now)
@@ -1282,9 +1338,27 @@ class SessionAuthority(TransitionCoordinator):
                 "prompt_bytes": len(encode_text(submission.prompt)),
                 "attestation_id": record.attestation_id,
                 "credential_generation": key.generation,
+                "worker_skill": record.worker_skill.mode.value,
+                "worker_reports": record.worker_reports_enabled,
+                "codex_skill_check": None
+                if record.codex_skill is None or record.codex_skill.check is None
+                else record.codex_skill.check.value,
             },
         )
         return record, True
+
+    def _codex_skill_check(self, engagement_id: str, skill: CodexSkill) -> SkillCheck:
+        """R2 section 6.5's ``codex_skill.check``: ``match`` when an active Codex
+        registration of the engagement has the install id and revision the delegation names;
+        ``mismatch`` otherwise. Advisory: it refuses nothing."""
+        found = self._store.active_installation_of(engagement_id, skill.install_id)
+        if (
+            found is not None
+            and found.agent is SkillAgent.CODEX
+            and found.revision == (skill.revision)
+        ):
+            return SkillCheck.MATCH
+        return SkillCheck.MISMATCH
 
     def _attested(
         self,
@@ -3919,6 +3993,12 @@ class SessionAuthority(TransitionCoordinator):
             deadline_at=deadline,
             exec_token_sha256=token_digest(exec_token),
             mode=LaunchMode.PRINT,
+            **grant_skill_fields(
+                self._launcher.worker_skill,
+                self._store.active_worker_installation(task.engagement_id),
+                task.worker_skill,
+                worker_reports=task.worker_reports_enabled,
+            ),
         )
         committed = task.with_changes(
             dispatch_state=DispatchState.COMMITTED, dispatch_id=dispatch_id, deadline_at=deadline
@@ -4065,7 +4145,9 @@ class SessionAuthority(TransitionCoordinator):
         admission, then the outcome (``GET /l1/dispatches/<id>``). Never inferred from
         silence: an unreachable launcher is asked again. A ``start`` whose answer was never
         obtained is settled from the record once the deadline passed (section 8.6): closed
-        with no start recorded, the prompt never left."""
+        with no start recorded, the prompt never left. The outcome comes with the record's
+        worker skill evidence beside it, under ``worker_skill`` (R2 section 8.1), which the
+        outcome itself never carries."""
         launcher = self._launcher
         ended = False
         while True:
@@ -4120,7 +4202,8 @@ class SessionAuthority(TransitionCoordinator):
                 document = found.get("document") if isinstance(found, dict) else None
                 outcome = document.get("outcome") if isinstance(document, dict) else None
                 if isinstance(outcome, dict):
-                    return outcome
+                    evidence = document.get("worker_skill") if isinstance(document, dict) else None
+                    return {**outcome, "worker_skill": evidence}
                 if found is None or found.get("state") in {"ended", "closed"}:
                     return None
             elif run.start_unconfirmed and self._now() >= run.grant.deadline_at:
@@ -4211,7 +4294,8 @@ class SessionAuthority(TransitionCoordinator):
     def _settle(self, run: DispatchRun, outcome: dict[str, Any] | None) -> None:
         """Section 8.2 steps 5 and 7: R1's success rule on the final ``result``, which must
         report the target session, as the launcher states the outcome; the delivery as its
-        record establishes it."""
+        record establishes it. The executor report and the worker skill's labels (R2 section
+        6.5) are written in the same transaction, and never changed afterwards."""
         if outcome is None:
             # An ended dispatch without its outcome: the record is not intact, so the outcome
             # is unknown (section 8.6's last case), never ``not_started``.
@@ -4274,14 +4358,28 @@ class SessionAuthority(TransitionCoordinator):
                 "outcome_class": _outcome_class(code),
                 "session_verified": reported,
             }
+        report = executor_report(outcome)
+        labels = worker_skill_labels(outcome.get("worker_skill"))
         now = self._now()
         with self._lock:
             task = self._require_task(run.task_id)
+            skill = task.worker_skill
+            if labels is not None:
+                install_id, installed, selected, invoked = labels
+                skill = replace(
+                    skill,
+                    install_id=install_id,
+                    installed=installed,
+                    selected=selected,
+                    invoked=invoked,
+                )
             settled = task.with_changes(
                 **changes,
                 delivery=delivery,
                 dispatch_state=DispatchState.SETTLED,
                 settled_at=now,
+                executor_report=report,
+                worker_skill=skill,
             )
             with self._store.transaction():
                 self._store.put_task(settled)
@@ -4825,6 +4923,21 @@ def attested_problems(attested: AttestedContent, submission: TaskSubmission) -> 
     timeout = attested.option("--execution-timeout")
     if timeout is not None and timeout != str(submission.execution_timeout_seconds):
         problems.append("--execution-timeout")
+    skill = submission.codex_skill
+    options: Sequence[tuple[str, str | bool | None]] = (
+        ("--skill-revision", None if skill is None else skill.revision),
+        ("--skill-install-id", None if skill is None else skill.install_id),
+        ("--no-worker-reports", None if submission.worker_reports else True),
+        (
+            "--worker-skill",
+            None
+            if submission.worker_skill is WorkerSkillMode.LOADED
+            else submission.worker_skill.value,
+        ),
+    )
+    for name, expected in options:
+        if attested.option(name) != expected:
+            problems.append(name)
     return problems
 
 
