@@ -1,4 +1,5 @@
-"""``orbital-bridge delegate``: give the selected session a task (plan R1a 7.5, trace 5.5).
+"""``orbital-bridge delegate``: give the selected session a task (plan R1a 7.5, trace 5.5; plan
+R2 sections 6.7, 7.4).
 
 Output is NDJSON. The first line, ``{"task_id": ...}``, is printed before any I/O, so the caller
 always learns the task's id; then the host's record of the task (or the refusal); then, while
@@ -15,8 +16,21 @@ and the command is the attested form thread C's model emitted::
 
 The CLI rebuilds the attested content from its own argument vector and the brief's bytes and
 sends it with the task; the host compares its digest with the relay's attestation. Options are
-never abbreviated, so what the CLI acts on is exactly what was attested. If the selection has
-moved on, the task is refused (``stale_selection``) and runs nowhere.
+never abbreviated, so what the CLI acts on is exactly what was attested.
+
+R2's options: ``--skill-revision REV --skill-install-id ID`` name the coordinator skill that
+wrote the brief (the host records whether an active registration matches);
+``--no-worker-reports`` asks for no worker reports; ``--worker-skill quoted`` says the brief
+quotes the worker instructions itself (degraded, and recorded on the task).
+
+Before sending, the CLI writes the task's retry record (plan R2 section 6.7): the brief's size,
+digest and newline mode, never its text. ``--resend`` (with ``--task-id``) sends a task whose
+outcome is unknown again: the same command and the same brief, checked locally against the
+record first. Any difference is ``resend_mismatch`` (exit 2) and nothing is sent. If the
+selection has moved on, the task is refused (``stale_selection``) and runs nowhere: the CLI
+prints a final ``stopped`` line naming the authorized and the current selection, marks the
+record and exits 7, and it refuses any later resend of that task locally (``resend_stale``,
+exit 7).
 
 ``--print-delimiter`` prints a fresh delimiter (``ORBITAL_BRIEF_`` and 32 random hex digits), a
 fresh task id and the current selection, for writing that command.
@@ -27,9 +41,13 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import sys
+from datetime import datetime
 from typing import Any
 
 from orbital_core.bridges.cli.utils import (
+    EXIT_REJECTED,
+    EXIT_STOPPED,
     EXIT_SUCCEEDED,
     EXIT_USAGE,
     STDIN,
@@ -38,9 +56,19 @@ from orbital_core.bridges.cli.utils import (
     build_session_client,
     exit_code_for,
     print_json,
-    read_brief,
+    read_brief_ending,
     usage_error,
 )
+from orbital_core.bridges.client.retry_record import (
+    Destination,
+    RetryOptions,
+    RetryRecord,
+    RetryState,
+    RetryStore,
+    RetryStoreError,
+    StaleSelection,
+)
+from orbital_core.bridges.client.session_client import SessionClient
 from orbital_core.bridges.client.utils.session_client import (
     TaskOutcome,
     new_delimiter,
@@ -48,7 +76,10 @@ from orbital_core.bridges.client.utils.session_client import (
 )
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
-from orbital_core.bridges.models.utils import is_task_id, is_uuid, new_task_id
+from orbital_core.bridges.models.skill_installation import COORDINATOR_SKILL, revision_skill
+from orbital_core.bridges.models.task_status import TaskStatus
+from orbital_core.bridges.models.utils import is_task_id, is_uuid, new_task_id, sha256_hex
+from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode
 
 
 class DelegateCommand:
@@ -63,7 +94,10 @@ class DelegateCommand:
                 "Submit a task to the selected session and print NDJSON: the task id first, "
                 "then the host's record, then (while waiting) the record as it settles. "
                 "'succeeded' means Claude Code reported that it finished; read the response "
-                "to judge the work. Continue with 'orbital-bridge task TASK_ID'."
+                "to judge the work. Continue with 'orbital-bridge task TASK_ID'. A retry "
+                "record (the brief's size and digest, never its text) is kept until the "
+                "settled task is read; '--resend' sends a task whose outcome is unknown "
+                "again, checked against it."
             ),
         )
         parser.add_argument(
@@ -91,6 +125,32 @@ class DelegateCommand:
             help="remove the one newline a here-document adds (with -)",
         )
         parser.add_argument(
+            "--skill-revision",
+            metavar="REV",
+            help=f"the {COORDINATOR_SKILL} revision that wrote the brief (with --skill-install-id)",
+        )
+        parser.add_argument(
+            "--skill-install-id",
+            metavar="ID",
+            help="the id of that skill's installation (with --skill-revision)",
+        )
+        parser.add_argument(
+            "--no-worker-reports",
+            action="store_true",
+            help="the worker sends no reports on this task",
+        )
+        parser.add_argument(
+            "--worker-skill",
+            choices=("quoted",),
+            help="quoted: the brief quotes the worker instructions itself (degraded; recorded)",
+        )
+        parser.add_argument(
+            "--resend",
+            action="store_true",
+            help="send a task whose outcome is unknown again (with --task-id, the same options "
+            "and the same brief), checked against its retry record first",
+        )
+        parser.add_argument(
             "--print-delimiter",
             action="store_true",
             help="print a fresh delimiter, a fresh task id and the current selection",
@@ -111,7 +171,7 @@ class DelegateCommand:
         except ValueError as exc:
             return _refuse(task_id, str(exc))
         try:
-            body = read_brief(args.prompt, heredoc=args.heredoc)
+            body, newline_mode = read_brief_ending(args.prompt, heredoc=args.heredoc)
             prompt = body.decode("utf-8")
         except (OSError, UnicodeError) as exc:
             return _refuse(task_id, f"cannot read the brief: {exc}")
@@ -122,6 +182,35 @@ class DelegateCommand:
             if args.execution_timeout is None
             else args.execution_timeout
         )
+        store = client.retries
+        if store is None:
+            return _refuse(task_id, "the client has no retry store")
+        try:
+            options = RetryOptions(
+                execution_timeout_seconds=timeout,
+                worker_reports=not args.no_worker_reports,
+                worker_skill=WorkerSkillMode.QUOTED
+                if args.worker_skill
+                else WorkerSkillMode.LOADED,
+                skill_revision=args.skill_revision,
+                skill_install_id=args.skill_install_id,
+            )
+            record = RetryRecord(
+                task_id=task_id,
+                destination=Destination.of(client.config.url, client.config.key),
+                brief_bytes=len(body),
+                brief_sha256=sha256_hex(body),
+                newline_mode=newline_mode,
+                options=options,
+                created_at=store.now(),
+                expected_session_id=args.session,
+                expected_selection_revision=args.revision,
+            )
+        except ValueError as exc:
+            return _refuse(task_id, str(exc))
+        refused = _prepare(store, record, resend=args.resend)
+        if refused is not None:
+            return refused
         submission: dict[str, Any] = {
             "task_id": task_id,
             "prompt": prompt,
@@ -131,6 +220,11 @@ class DelegateCommand:
             "expected_session_id": args.session,
             "expected_selection_revision": args.revision,
             "attested": None,
+            "codex_skill": None
+            if args.skill_revision is None
+            else {"revision": args.skill_revision, "install_id": args.skill_install_id},
+            "worker_reports": options.worker_reports,
+            "worker_skill": options.worker_skill.value,
         }
         attested = attested_content(
             getattr(args, "argv", None), body, from_stdin=args.prompt == STDIN
@@ -139,6 +233,9 @@ class DelegateCommand:
             submission["attested"] = attested.to_dict()
         outcome = client.delegate(submission)
         print_json(outcome.to_dict())
+        stopped = _learn(client, store, record, outcome)
+        if stopped is not None:
+            return stopped
         if outcome.record is not None and not outcome.settled:
             budget = client.config.wait_budget(timeout) if args.max_wait is None else args.max_wait
             if budget > 0:
@@ -149,10 +246,20 @@ class DelegateCommand:
     def _print_delimiter(self, args: argparse.Namespace) -> int:
         others = [
             name
-            for name in ("prompt", "task_id", "session", "revision", "execution_timeout")
+            for name in (
+                "prompt",
+                "task_id",
+                "session",
+                "revision",
+                "execution_timeout",
+                "skill_revision",
+                "skill_install_id",
+                "worker_skill",
+            )
             if getattr(args, name) is not None
         ]
-        if others or args.heredoc or args.max_wait is not None:
+        flags = args.heredoc or args.no_worker_reports or args.resend
+        if others or flags or args.max_wait is not None:
             return usage_error("--print-delimiter takes no brief and no task option")
         try:
             client = build_session_client(args, os.environ)
@@ -192,11 +299,135 @@ def _argument_problem(args: argparse.Namespace) -> str | None:
         return "--execution-timeout must be at least 1"
     if args.max_wait is not None and (not math.isfinite(args.max_wait) or args.max_wait < 0):
         return "--max-wait must be a non-negative number"
+    if (args.skill_revision is None) != (args.skill_install_id is None):
+        return "--skill-revision and --skill-install-id go together"
+    if args.skill_revision is not None and revision_skill(args.skill_revision) != (
+        COORDINATOR_SKILL
+    ):
+        return f"--skill-revision must be a revision of {COORDINATOR_SKILL} (NAME@VERSION+DIGEST)"
+    if args.skill_install_id is not None and not is_uuid(args.skill_install_id):
+        return "--skill-install-id must be a canonical UUID"
+    if args.resend and args.task_id is None:
+        return "--resend needs --task-id: it sends again the task its retry record names"
     return None
 
 
+def _prepare(store: RetryStore, record: RetryRecord, *, resend: bool) -> int | None:
+    """Check *record* against the task's retry record, or write it, before anything is sent
+    (plan R2 section 6.7); the exit code when nothing may be sent."""
+    task_id = record.task_id
+    try:
+        existing = store.get(task_id)
+        if existing is not None and existing.state is RetryState.STALE_SELECTION:
+            return _resend_stale(existing)
+        if existing is None:
+            if resend:
+                return _refuse_with(
+                    task_id,
+                    ErrorCode.RESEND_MISMATCH,
+                    f"There is no retry record of task {task_id} in {store.directory}: it "
+                    "expired, was purged, or was never written here, so the resend cannot be "
+                    f"checked. Nothing was sent. Read the task with: orbital-bridge task {task_id}",
+                    EXIT_USAGE,
+                )
+            store.create(record)
+            return None
+        differences = existing.differences(record)
+        if not differences:
+            return None
+        if resend:
+            return _refuse_with(
+                task_id,
+                ErrorCode.RESEND_MISMATCH,
+                f"The resend differs from task {task_id}'s retry record in "
+                f"{', '.join(differences)}. Nothing was sent: a resend repeats the same "
+                "command, options and brief, to the same destination.",
+                EXIT_USAGE,
+            )
+        return _refuse_with(
+            task_id,
+            ErrorCode.TASK_ID_CONFLICT,
+            f"Task {task_id} was already submitted from here with other content "
+            f"({', '.join(differences)} differ). Nothing was sent; a new task needs a fresh id "
+            "(orbital-bridge delegate --print-delimiter).",
+            EXIT_REJECTED,
+        )
+    except RetryStoreError as exc:
+        return _refuse(task_id, f"retry records: {exc}")
+
+
+def _resend_stale(record: RetryRecord) -> int:
+    """A task refused ``stale_selection`` is never sent again: the refusal, the ``stopped``
+    line as recorded at the stale refusal, exit 7."""
+    print_json(
+        TaskOutcome.failure(
+            record.task_id,
+            ErrorCode.RESEND_STALE,
+            f"Task {record.task_id} was refused because the selection had changed "
+            "(stale_selection), and a resend never retargets, so nothing was sent. Stop and "
+            "ask the user whether to send the brief to the current session as a new task, "
+            "keep it for later, or drop it.",
+        ).to_dict()
+    )
+    print_json(record.stopped_line("resend_stale"))
+    return EXIT_STOPPED
+
+
+def _learn(
+    client: SessionClient, store: RetryStore, record: RetryRecord, outcome: TaskOutcome
+) -> int | None:
+    """Keep in the retry record what the answer established (a record: ``admitted``, or deleted
+    once read settled; a refusal: ``refused`` with its code; an unknown outcome: ``pending``).
+    For ``stale_selection``, print the ``stopped`` line and return exit 7. A record that cannot
+    be updated is reported on standard error; the answer stands."""
+    task_id = record.task_id
+    error = outcome.error
+    if error is not None and error.code is ErrorCode.STALE_SELECTION:
+        stale = _current_selection(client, store.now())
+        marked: RetryRecord | None = None
+        try:
+            marked = store.mark_stale(task_id, stale)
+        except RetryStoreError as exc:
+            _warn(task_id, exc)
+        print_json((marked or record.stale_selection(stale)).stopped_line("stale_selection"))
+        return EXIT_STOPPED
+    try:
+        if outcome.record is not None:
+            if outcome.settled:
+                store.forget(task_id)
+            else:
+                store.mark_admitted(task_id, outcome.record.engagement_id)
+        elif error is not None and outcome.status is TaskStatus.REJECTED:
+            store.mark_refused(task_id, error.code)
+    except RetryStoreError as exc:
+        _warn(task_id, exc)
+    return None
+
+
+def _current_selection(client: SessionClient, at: datetime) -> StaleSelection:
+    """The selection after a ``stale_selection`` refusal (each part null when it cannot be
+    read)."""
+    snapshot = client.selection()
+    if isinstance(snapshot, ErrorDetail):
+        return StaleSelection.found(None, None, None, at)
+    session, revision = selection_fields(snapshot)
+    return StaleSelection.found(session, revision, snapshot.get("last_transition"), at)
+
+
+def _warn(task_id: str, problem: Exception) -> None:
+    print(
+        f"orbital-bridge: warning: the retry record of task {task_id} was not updated: {problem}",
+        file=sys.stderr,
+    )
+
+
+def _refuse_with(task_id: str, code: ErrorCode, message: str, exit_code: int) -> int:
+    """A refusal found after the task id was printed: one NDJSON error line; nothing was
+    sent."""
+    print_json(TaskOutcome.failure(task_id, code, message).to_dict())
+    return exit_code
+
+
 def _refuse(task_id: str, message: str) -> int:
-    """A usage problem found after the task id was printed: one NDJSON error line; nothing
-    was sent."""
-    print_json(TaskOutcome.failure(task_id, ErrorCode.INVALID_REQUEST, message).to_dict())
-    return EXIT_USAGE
+    """A usage or configuration problem found after the task id was printed (exit 2)."""
+    return _refuse_with(task_id, ErrorCode.INVALID_REQUEST, message, EXIT_USAGE)
