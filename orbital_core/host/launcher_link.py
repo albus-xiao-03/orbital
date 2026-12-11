@@ -14,6 +14,7 @@ from orbital_core.bridges.models.launcher_command import (
     LauncherCommand,
     LauncherCommandKind,
 )
+from orbital_core.bridges.models.skill_installation import WorkerSkillFacts
 from orbital_core.bridges.models.utils import new_id, utc_now
 from orbital_core.bridges.utils import (
     LAUNCHER_COMMANDS_PATH,
@@ -251,14 +252,33 @@ class LauncherLink(CheckedLink):
             for record in records
         )
 
-    def context(self, session_id: str | None, *, as_is: bool = False) -> dict[str, Any]:
+    @property
+    def worker_skill(self) -> WorkerSkillFacts | None:
+        """The launcher's worker skill (R2 section 7.2: its scope, release revision, invocation
+        form and newest engagement plugins), from its hello; ``None`` for a launcher that
+        reports none, as R1a's, or an account that cannot be read, which the host treats as
+        scope ``off``: it then registers nothing and lists no skill."""
+        found = self.facts.document.get("worker_skill") if self.facts else None
+        if found is None:
+            return None
+        try:
+            return WorkerSkillFacts.from_dict(found)
+        except ValueError:
+            return None
+
+    def context(
+        self, session_id: str | None, *, as_is: bool = False, engagement: str | None = None
+    ) -> dict[str, Any]:
         """``GET /l1/context?session=``: the effective context and, for an existing session,
         its history head, for a decision document (section 6.4); *as_is*, the head of its
         transcript as it is, read without recording, for an adoption's document (section
-        8.4 step 8)."""
+        8.4 step 8); *engagement*, that engagement's worker plugin as the launcher hashes it
+        now (R2 section 8.1: ``skills`` and ``skill_problems``)."""
         query = {} if session_id is None else {"session": session_id}
         if as_is:
             query["as_is"] = "1"
+        if engagement is not None:
+            query["engagement"] = engagement
         path = f"{LAUNCHER_CONTEXT_PATH}?{urlencode(query)}" if query else LAUNCHER_CONTEXT_PATH
         reply = self.exchange("GET", path)
         if reply.status != 200:
