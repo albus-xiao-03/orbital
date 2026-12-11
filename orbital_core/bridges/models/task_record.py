@@ -1,4 +1,5 @@
-"""A task's v2 record: R1's result plus its binding, dispatch and evidence (R1a section 6.5)."""
+"""A task's v2 record: R1's result plus its binding, dispatch and evidence (R1a section 6.5),
+and from R2 its capsule, what a settled task reports (R2 section 6.5)."""
 
 from __future__ import annotations
 
@@ -12,11 +13,16 @@ from orbital_core.bridges.models.delivery_outcome import DeliveryOutcome
 from orbital_core.bridges.models.dispatch_state import DispatchState
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
+from orbital_core.bridges.models.execution_mode import ExecutionMode
+from orbital_core.bridges.models.executor_report import ExecutorReport
 from orbital_core.bridges.models.outcome_class import OutcomeClass
+from orbital_core.bridges.models.skill_installation import COORDINATOR_SKILL, revision_skill
 from orbital_core.bridges.models.task_result import TaskResult
 from orbital_core.bridges.models.task_status import TaskStatus
+from orbital_core.bridges.models.termination_state import TerminationState as TerminationState
 from orbital_core.bridges.models.time_bound import BoundedInstant
 from orbital_core.bridges.models.utils import (
+    check_non_negative_int,
     check_time,
     check_uuid,
     format_time,
@@ -33,6 +39,7 @@ from orbital_core.bridges.models.utils import (
     read_optional_enum,
     read_optional_int,
     read_optional_object,
+    read_optional_sha256,
     read_optional_str,
     read_optional_time,
     read_optional_uuid,
@@ -45,6 +52,8 @@ from orbital_core.bridges.models.utils import (
     require_keys,
     require_object,
 )
+from orbital_core.bridges.models.worker_claims import WorkerClaims
+from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode
 
 
 class TaskOrigin(StrEnum):
@@ -56,53 +65,86 @@ class TaskOrigin(StrEnum):
     TRANSITION = "transition"
 
 
-class TerminationState(StrEnum):
-    """``pending`` until every process of the task's tree is confirmed ended (``verified``)
-    or bounded termination could not confirm it (``unverified``, with ``leftover_running``).
-    The slot is released only on ``verified`` (section 8.2)."""
-
-    PENDING = "pending"
-    VERIFIED = "verified"
-    UNVERIFIED = "unverified"
-
-
 @dataclass(frozen=True, slots=True)
 class Termination:
-    """The termination of a task's tree, apart from its settlement."""
+    """The termination of a task's tree, apart from its settlement (R1a section 8.2).
+
+    ``at`` is when the state was established: required for ``verified``, which alone releases
+    the slot; allowed for ``unverified``; never for ``pending``. ``sides`` holds each side's
+    termination (``claude``, ``tools``) from R3 and is ``None`` in R2.
+
+    Two wire forms: :meth:`to_dict` is R1a's (``verified_at``), which the executor's state
+    documents carry over the executor link; :meth:`to_record_dict` is the record's, R2
+    section 6.5's ``{"state", "at", "leftovers_ended", "sides"}``.
+    """
 
     state: TerminationState = TerminationState.PENDING
-    verified_at: datetime | None = None
+    at: datetime | None = None
     leftovers_ended: int = 0
+    sides: Mapping[str, Any] | None = None
 
     KEYS: ClassVar[frozenset[str]] = frozenset({"state", "verified_at", "leftovers_ended"})
+    RECORD_KEYS: ClassVar[frozenset[str]] = frozenset({"state", "at", "leftovers_ended", "sides"})
 
     def __post_init__(self) -> None:
         if not isinstance(self.state, TerminationState):
             raise ValueError("termination.state must be a TerminationState")
-        if (self.state is TerminationState.VERIFIED) != (self.verified_at is not None):
-            raise ValueError("termination.verified_at is set exactly when verified")
-        check_time(self.verified_at, "termination.verified_at", optional=True)
+        if self.state is TerminationState.VERIFIED and self.at is None:
+            raise ValueError("a verified termination records when (termination.at)")
+        if self.state is TerminationState.PENDING and self.at is not None:
+            raise ValueError("a pending termination has no time (termination.at)")
+        check_time(self.at, "termination.at", optional=True)
         count = self.leftovers_ended
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ValueError("termination.leftovers_ended must be an integer of at least 0")
+        if self.sides is not None:
+            raise ValueError("termination.sides are recorded from R3; R2 records none")
+
+    @property
+    def verified_at(self) -> datetime | None:
+        """When every process was confirmed ended, for a ``verified`` termination."""
+        return self.at if self.state is TerminationState.VERIFIED else None
 
     def to_dict(self) -> dict[str, Any]:
-        """Wire form."""
+        """R1a's wire form, the executor's: ``verified_at`` only for ``verified``."""
         return {
             "state": self.state.value,
             "verified_at": optional_time(self.verified_at),
             "leftovers_ended": self.leftovers_ended,
         }
 
+    def to_record_dict(self) -> dict[str, Any]:
+        """The record's wire form (R2 section 6.5)."""
+        return {
+            "state": self.state.value,
+            "at": optional_time(self.at),
+            "leftovers_ended": self.leftovers_ended,
+            "sides": None,
+        }
+
     @classmethod
     def from_dict(cls, value: object) -> Self:
-        """Strictly parse the wire form."""
+        """Strictly parse R1a's wire form."""
         what = "termination"
         document = require_object(value, what)
         require_exact_keys(document, cls.KEYS, what)
+        state = read_enum(document, "state", TerminationState, what)
+        verified_at = read_optional_time(document, "verified_at", what)
+        if (state is TerminationState.VERIFIED) != (verified_at is not None):
+            raise ValueError("termination.verified_at is set exactly when verified")
+        return cls(state, verified_at, read_int(document, "leftovers_ended", what))
+
+    @classmethod
+    def from_record_dict(cls, value: object) -> Self:
+        """Strictly parse the record's wire form."""
+        what = "termination"
+        document = require_object(value, what)
+        require_exact_keys(document, cls.RECORD_KEYS, what)
+        if read_optional_object(document, "sides", what) is not None:
+            raise ValueError("termination.sides are recorded from R3; R2 records none")
         return cls(
             read_enum(document, "state", TerminationState, what),
-            read_optional_time(document, "verified_at", what),
+            read_optional_time(document, "at", what),
             read_int(document, "leftovers_ended", what),
         )
 
@@ -270,6 +312,372 @@ class DeadlineExtension:
         )
 
 
+class SkillLabel(StrEnum):
+    """One of the launcher's three worker skill labels (R2 section 8.1), each established
+    separately: ``verified``, ``unverified`` (a name proving nothing about bytes; never
+    *invoked*'s), ``failed`` or ``not_observed``."""
+
+    VERIFIED = "verified"
+    UNVERIFIED = "unverified"
+    FAILED = "failed"
+    NOT_OBSERVED = "not_observed"
+
+
+class SkillCheck(StrEnum):
+    """The host's advisory check of the Codex skill a delegation names: ``match`` when an
+    active Codex registration of the engagement has that install id and revision; otherwise
+    ``mismatch``. It refuses nothing; the file comparison is ``skills check``'s."""
+
+    MATCH = "match"
+    MISMATCH = "mismatch"
+
+
+class ReportsState(StrEnum):
+    """Whether a task's worker reports are all in (R2 section 6.2, step 5).
+
+    * ``pending``: the final report sequence has not been ingested; also while the link is
+      down.
+    * ``complete``: every event up to the final sequence is ingested, and ``cut_off`` is 0.
+    * ``incomplete``: an admitted report was lost (``cut_off`` above 0), events below the
+      final sequence cannot be read, or the final sequence did not arrive in time while the
+      executor's state stream was delivering.
+    """
+
+    PENDING = "pending"
+    COMPLETE = "complete"
+    INCOMPLETE = "incomplete"
+
+
+MAX_STATEMENT_TEXT = 200
+"""The longest value a worker statement keeps, in characters."""
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerStatement:
+    """The worker's own ``skill_loaded`` statement (R2 section 6.1): advisory, recorded beside
+    the launcher's labels and never changing them."""
+
+    event_id: str
+    skill: str
+    revision: str | None
+    install_id: str | None
+
+    KEYS: ClassVar[frozenset[str]] = frozenset({"event_id", "skill", "revision", "install_id"})
+
+    def __post_init__(self) -> None:
+        check_uuid(self.event_id, "worker_statement.event_id")
+        for name in ("skill", "revision", "install_id"):
+            value = getattr(self, name)
+            if value is None and name != "skill":
+                continue
+            if not isinstance(value, str) or not value or len(value) > MAX_STATEMENT_TEXT:
+                raise ValueError(
+                    f"worker_statement.{name} must be 1 to {MAX_STATEMENT_TEXT} characters"
+                )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Wire form."""
+        return {
+            "event_id": self.event_id,
+            "skill": self.skill,
+            "revision": self.revision,
+            "install_id": self.install_id,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> Self:
+        """Strictly parse the wire form."""
+        what = "worker_statement"
+        document = require_object(value, what)
+        require_exact_keys(document, cls.KEYS, what)
+        return cls(
+            read_uuid(document, "event_id", what),
+            read_str(document, "skill", what),
+            read_optional_str(document, "revision", what),
+            read_optional_str(document, "install_id", what),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerSkillEvidence:
+    """How the worker skill reached the task, and what established it (R2 section 6.5).
+
+    * ``mode``: ``loaded`` or ``quoted`` as the delegation asked, decided at intake;
+      ``disabled`` when the launcher loads no worker skill (scope ``off``, or a launcher
+      without worker skills) or the engagement has no worker skill registered.
+    * ``install_id``: the registered worker skill's at intake; at settlement, the one the
+      run carried, which the labels are about.
+    * ``installed``, ``selected``, ``invoked``: the launcher's labels, all three from the
+      dispatch's record once the process ended, or none when the run carried no worker
+      plugin (or has not ended).
+    * ``worker_statement``: the worker's own statement, kept apart from the labels.
+    """
+
+    mode: WorkerSkillMode = WorkerSkillMode.DISABLED
+    install_id: str | None = None
+    installed: SkillLabel | None = None
+    selected: SkillLabel | None = None
+    invoked: SkillLabel | None = None
+    worker_statement: WorkerStatement | None = None
+
+    KEYS: ClassVar[frozenset[str]] = frozenset(
+        {"mode", "install_id", "installed", "selected", "invoked", "worker_statement"}
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mode, WorkerSkillMode):
+            raise ValueError("worker_skill.mode must be a WorkerSkillMode")
+        check_uuid(self.install_id, "worker_skill.install_id", optional=True)
+        labels = (self.installed, self.selected, self.invoked)
+        if not all(label is None for label in labels) and not all(
+            isinstance(label, SkillLabel) for label in labels
+        ):
+            raise ValueError("worker_skill records all three labels or none")
+        if self.invoked is SkillLabel.UNVERIFIED:
+            raise ValueError("worker_skill.invoked is never unverified")
+        if self.worker_statement is not None and not isinstance(
+            self.worker_statement, WorkerStatement
+        ):
+            raise ValueError("worker_skill.worker_statement must be a WorkerStatement")
+
+    @property
+    def labelled(self) -> bool:
+        """Whether the launcher's labels are recorded."""
+        return self.installed is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Wire form."""
+        return {
+            "mode": self.mode.value,
+            "install_id": self.install_id,
+            "installed": None if self.installed is None else self.installed.value,
+            "selected": None if self.selected is None else self.selected.value,
+            "invoked": None if self.invoked is None else self.invoked.value,
+            "worker_statement": None
+            if self.worker_statement is None
+            else self.worker_statement.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> Self:
+        """Strictly parse the wire form."""
+        what = "worker_skill"
+        document = require_object(value, what)
+        require_exact_keys(document, cls.KEYS, what)
+        statement = read_optional_object(document, "worker_statement", what)
+        return cls(
+            mode=read_enum(document, "mode", WorkerSkillMode, what),
+            install_id=read_optional_uuid(document, "install_id", what),
+            installed=read_optional_enum(document, "installed", SkillLabel, what),
+            selected=read_optional_enum(document, "selected", SkillLabel, what),
+            invoked=read_optional_enum(document, "invoked", SkillLabel, what),
+            worker_statement=None if statement is None else WorkerStatement.from_dict(statement),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CodexSkill:
+    """The coordinator skill a delegation named (``--skill-revision``, ``--skill-install-id``)
+    and the host's advisory :class:`SkillCheck` of it (``None`` where none was made)."""
+
+    revision: str
+    install_id: str
+    check: SkillCheck | None = None
+
+    KEYS: ClassVar[frozenset[str]] = frozenset({"revision", "install_id", "check"})
+
+    def __post_init__(self) -> None:
+        if revision_skill(self.revision) != COORDINATOR_SKILL:
+            raise ValueError(
+                f"codex_skill.revision must be {COORDINATOR_SKILL}@<package version>+<12 hex "
+                f"digits>, not {self.revision!r}"
+            )
+        check_uuid(self.install_id, "codex_skill.install_id")
+        if self.check is not None and not isinstance(self.check, SkillCheck):
+            raise ValueError("codex_skill.check must be a SkillCheck or None")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Wire form."""
+        return {
+            "revision": self.revision,
+            "install_id": self.install_id,
+            "check": None if self.check is None else self.check.value,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> Self:
+        """Strictly parse the wire form."""
+        what = "codex_skill"
+        document = require_object(value, what)
+        require_exact_keys(document, cls.KEYS, what)
+        return cls(
+            read_str(document, "revision", what),
+            read_uuid(document, "install_id", what),
+            read_optional_enum(document, "check", SkillCheck, what),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EventSummary:
+    """A task's events at a glance (R2 sections 6.2, 6.5, 6.6).
+
+    * ``latest_seq``, ``earliest_retained_seq``: the host's sequence range for the task.
+    * ``late``: events ingested after ``reports_state`` became ``incomplete``.
+    * ``reports_state``: :class:`ReportsState`.
+    * ``final_sequence``: the executor's last ``executor_seq`` of each event class, once
+      published; ``None`` before.
+    * ``cut_off``: admitted reports lost in the drain or unfinished at its expiry.
+    * ``refused_late``: reports refused after the cutoff; never changes completeness.
+    * ``missing``: the ranges of ``executor_seq`` below the final sequence that cannot be read,
+      each ``[first, last]``.
+    """
+
+    latest_seq: int
+    earliest_retained_seq: int
+    late: int
+    reports_state: ReportsState
+    final_sequence: Mapping[str, int] | None
+    cut_off: int
+    refused_late: int
+    missing: tuple[tuple[int, int], ...] = ()
+
+    KEYS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "latest_seq",
+            "earliest_retained_seq",
+            "late",
+            "reports_state",
+            "final_sequence",
+            "cut_off",
+            "refused_late",
+            "missing",
+        }
+    )
+
+    def __post_init__(self) -> None:
+        for name in ("latest_seq", "earliest_retained_seq", "late", "cut_off", "refused_late"):
+            check_non_negative_int(getattr(self, name), f"events.{name}")
+        if not isinstance(self.reports_state, ReportsState):
+            raise ValueError("events.reports_state must be a ReportsState")
+        if self.final_sequence is not None:
+            for name, seq in self.final_sequence.items():
+                if not isinstance(name, str) or not name:
+                    raise ValueError("events.final_sequence is keyed by event class")
+                check_non_negative_int(seq, f"events.final_sequence.{name}")
+        previous = 0
+        for item in self.missing:
+            if (
+                not isinstance(item, tuple)
+                or len(item) != 2
+                or not all(isinstance(n, int) and not isinstance(n, bool) for n in item)
+                or not previous < item[0] <= item[1]
+            ):
+                raise ValueError("events.missing holds ascending, disjoint [first, last] ranges")
+            previous = item[1]
+        if self.reports_state is ReportsState.COMPLETE and (
+            self.cut_off or self.missing or self.final_sequence is None
+        ):
+            raise ValueError(
+                "complete reports have their final sequence, no cut-off and nothing missing"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Wire form."""
+        return {
+            "latest_seq": self.latest_seq,
+            "earliest_retained_seq": self.earliest_retained_seq,
+            "late": self.late,
+            "reports_state": self.reports_state.value,
+            "final_sequence": None
+            if self.final_sequence is None
+            else dict(sorted(self.final_sequence.items())),
+            "cut_off": self.cut_off,
+            "refused_late": self.refused_late,
+            "missing": [[first, last] for first, last in self.missing],
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> Self:
+        """Strictly parse the wire form."""
+        what = "events"
+        document = require_object(value, what)
+        require_exact_keys(document, cls.KEYS, what)
+        final = read_optional_object(document, "final_sequence", what)
+        missing: list[tuple[int, int]] = []
+        for item in read_list(document, "missing", what):
+            if not isinstance(item, list) or len(item) != 2:
+                raise ValueError("events.missing holds [first, last] ranges")
+            missing.append((item[0], item[1]))
+        return cls(
+            latest_seq=read_int(document, "latest_seq", what),
+            earliest_retained_seq=read_int(document, "earliest_retained_seq", what),
+            late=read_int(document, "late", what),
+            reports_state=read_enum(document, "reports_state", ReportsState, what),
+            final_sequence=None
+            if final is None
+            else {name: read_int(final, name, f"{what}.final_sequence") for name in final},
+            cut_off=read_int(document, "cut_off", what),
+            refused_late=read_int(document, "refused_late", what),
+            missing=tuple(missing),
+        )
+
+
+R1A_KEYS: frozenset[str] = frozenset(
+    {
+        "task_id",
+        "status",
+        "response",
+        "error",
+        "engagement_id",
+        "claude_session_id",
+        "selection_revision",
+        "thread_hint",
+        "attestation_id",
+        "origin",
+        "transition_id",
+        "prompt_sha256",
+        "payload_sha256",
+        "execution_timeout_seconds",
+        "credential_generation",
+        "authorization_epoch",
+        "dispatch_id",
+        "earlier_dispatch_ids",
+        "dispatch_state",
+        "outcome_class",
+        "deadline_at",
+        "deadline_extensions",
+        "session_verified",
+        "leftover_pids",
+        "termination",
+        "delivery",
+        "enforcement",
+        "response_pruned",
+        "accepted_at",
+        "settled_at",
+    }
+)
+"""R1a's record: what a task document written before R2 holds (its ``termination`` in R1a's
+form)."""
+
+CAPSULE_KEYS: frozenset[str] = frozenset(
+    {
+        "execution_mode",
+        "brief_sha256",
+        "brief_bytes",
+        "executor_report",
+        "worker_claims",
+        "discrepancy",
+        "worker_skill",
+        "codex_skill",
+        "follow_up_of",
+        "worker_reports_enabled",
+        "refused_reports",
+        "events",
+    }
+)
+"""R2 section 6.5's capsule, on every record R2 writes."""
+
+
 @dataclass(frozen=True, slots=True)
 class TaskRecord:
     """A task's record, stamped with its engagement, session and revision (R1a-07).
@@ -279,6 +687,12 @@ class TaskRecord:
     resubmission must match (otherwise ``task_id_conflict``); tombstones keep it for good.
     ``credential_generation`` and ``authorization_epoch`` record the authority the task was
     admitted under, against which the commitment revalidates (section 8.1).
+
+    The capsule (R2 section 6.5) is on every record, each field empty until its phase fills
+    it: ``brief_sha256`` and ``brief_bytes`` name the exact prompt bytes the grant releases
+    (``brief_sha256`` is ``prompt_sha256``; a record written before R2 has no byte count);
+    ``executor_report`` is frozen at settlement with the status; ``worker_claims`` and
+    ``discrepancy`` come from the reports admitted before the reporting cutoff.
     """
 
     task_id: str
@@ -311,41 +725,20 @@ class TaskRecord:
     enforcement: Mapping[str, EndpointEnforcement] = field(default_factory=dict)
     response_pruned: bool = False
     settled_at: datetime | None = None
+    execution_mode: ExecutionMode = ExecutionMode.HEADLESS
+    brief_sha256: str | None = None
+    brief_bytes: int | None = None
+    executor_report: ExecutorReport | None = None
+    worker_claims: WorkerClaims | None = None
+    discrepancy: str | None = None
+    worker_skill: WorkerSkillEvidence = field(default_factory=WorkerSkillEvidence)
+    codex_skill: CodexSkill | None = None
+    follow_up_of: str | None = None
+    worker_reports_enabled: bool = False
+    refused_reports: int = 0
+    events: EventSummary | None = None
 
-    KEYS: ClassVar[frozenset[str]] = frozenset(
-        {
-            "task_id",
-            "status",
-            "response",
-            "error",
-            "engagement_id",
-            "claude_session_id",
-            "selection_revision",
-            "thread_hint",
-            "attestation_id",
-            "origin",
-            "transition_id",
-            "prompt_sha256",
-            "payload_sha256",
-            "execution_timeout_seconds",
-            "credential_generation",
-            "authorization_epoch",
-            "dispatch_id",
-            "earlier_dispatch_ids",
-            "dispatch_state",
-            "outcome_class",
-            "deadline_at",
-            "deadline_extensions",
-            "session_verified",
-            "leftover_pids",
-            "termination",
-            "delivery",
-            "enforcement",
-            "response_pruned",
-            "accepted_at",
-            "settled_at",
-        }
-    )
+    KEYS: ClassVar[frozenset[str]] = R1A_KEYS | CAPSULE_KEYS
 
     def __post_init__(self) -> None:
         check_uuid(self.task_id, "task_id")
@@ -390,6 +783,43 @@ class TaskRecord:
             if name not in ENDPOINTS or not isinstance(value, EndpointEnforcement):
                 raise ValueError(f"enforcement endpoint {name!r} is unknown")
         self._check_status()
+        self._check_capsule()
+
+    def _check_capsule(self) -> None:
+        if not isinstance(self.termination, Termination):
+            raise ValueError("termination must be a Termination")
+        if not isinstance(self.execution_mode, ExecutionMode):
+            raise ValueError("execution_mode must be an ExecutionMode")
+        if self.brief_sha256 is None:
+            object.__setattr__(self, "brief_sha256", self.prompt_sha256)
+        elif self.brief_sha256 != self.prompt_sha256:
+            raise ValueError("brief_sha256 names the prompt's bytes (prompt_sha256)")
+        if self.brief_bytes is not None:
+            check_non_negative_int(self.brief_bytes, "brief_bytes")
+        if self.executor_report is not None and not isinstance(
+            self.executor_report, ExecutorReport
+        ):
+            raise ValueError("executor_report must be an ExecutorReport or None")
+        if self.executor_report is not None and not self.is_settled:
+            raise ValueError("an executor report is recorded at settlement")
+        if self.worker_claims is not None and not isinstance(self.worker_claims, WorkerClaims):
+            raise ValueError("worker_claims must be WorkerClaims or None")
+        if self.discrepancy is not None and (
+            not isinstance(self.discrepancy, str) or not self.discrepancy
+        ):
+            raise ValueError("discrepancy must be a sentence or None")
+        if not isinstance(self.worker_skill, WorkerSkillEvidence):
+            raise ValueError("worker_skill must be WorkerSkillEvidence")
+        if self.codex_skill is not None and not isinstance(self.codex_skill, CodexSkill):
+            raise ValueError("codex_skill must be a CodexSkill or None")
+        check_uuid(self.follow_up_of, "follow_up_of", optional=True)
+        if self.follow_up_of == self.task_id:
+            raise ValueError("a task is not a follow-up of itself")
+        if not isinstance(self.worker_reports_enabled, bool):
+            raise ValueError("worker_reports_enabled must be a boolean")
+        check_non_negative_int(self.refused_reports, "refused_reports")
+        if self.events is not None and not isinstance(self.events, EventSummary):
+            raise ValueError("events must be an EventSummary or None")
 
     def _check_status(self) -> None:
         if self.error is not None and not isinstance(self.error, ErrorDetail):
@@ -477,7 +907,7 @@ class TaskRecord:
             "deadline_extensions": [item.to_dict() for item in self.deadline_extensions],
             "session_verified": self.session_verified,
             "leftover_pids": list(self.leftover_pids),
-            "termination": self.termination.to_dict(),
+            "termination": self.termination.to_record_dict(),
             "delivery": None if self.delivery is None else self.delivery.value,
             "enforcement": {
                 name: value.to_dict() for name, value in sorted(self.enforcement.items())
@@ -485,17 +915,78 @@ class TaskRecord:
             "response_pruned": self.response_pruned,
             "accepted_at": format_time(self.accepted_at),
             "settled_at": optional_time(self.settled_at),
+            "execution_mode": self.execution_mode.value,
+            "brief_sha256": self.brief_sha256,
+            "brief_bytes": self.brief_bytes,
+            "executor_report": None
+            if self.executor_report is None
+            else self.executor_report.to_dict(),
+            "worker_claims": None if self.worker_claims is None else self.worker_claims.to_dict(),
+            "discrepancy": self.discrepancy,
+            "worker_skill": self.worker_skill.to_dict(),
+            "codex_skill": None if self.codex_skill is None else self.codex_skill.to_dict(),
+            "follow_up_of": self.follow_up_of,
+            "worker_reports_enabled": self.worker_reports_enabled,
+            "refused_reports": self.refused_reports,
+            "events": None if self.events is None else self.events.to_dict(),
+        }
+
+    @classmethod
+    def _written_before_r2(cls, document: Mapping[str, Any], *, strict: bool) -> bool:
+        """Whether *document* is a record written before R2 (exactly R1a's keys, its
+        ``termination`` in R1a's form) rather than R2's; a mixture is refused."""
+        present = frozenset(document)
+        if strict:
+            if present == R1A_KEYS:
+                return True
+            require_exact_keys(document, cls.KEYS, "task")
+            return False
+        if present >= R1A_KEYS and not present & CAPSULE_KEYS:
+            return True
+        require_keys(document, cls.KEYS, "task")
+        return False
+
+    @staticmethod
+    def _capsule(document: Mapping[str, Any]) -> dict[str, Any]:
+        """The capsule fields of an R2 record."""
+        what = "task"
+        report = read_optional_object(document, "executor_report", what)
+        claims = read_optional_object(document, "worker_claims", what)
+        codex = read_optional_object(document, "codex_skill", what)
+        events = read_optional_object(document, "events", what)
+        return {
+            "termination": Termination.from_record_dict(read_object(document, "termination", what)),
+            "execution_mode": read_enum(document, "execution_mode", ExecutionMode, what),
+            "brief_sha256": read_optional_sha256(document, "brief_sha256", what),
+            "brief_bytes": read_optional_int(document, "brief_bytes", what),
+            "executor_report": None if report is None else ExecutorReport.from_dict(report),
+            "worker_claims": None if claims is None else WorkerClaims.from_dict(claims),
+            "discrepancy": read_optional_str(document, "discrepancy", what),
+            "worker_skill": WorkerSkillEvidence.from_dict(
+                read_object(document, "worker_skill", what)
+            ),
+            "codex_skill": None if codex is None else CodexSkill.from_dict(codex),
+            "follow_up_of": read_optional_uuid(document, "follow_up_of", what),
+            "worker_reports_enabled": read_bool(document, "worker_reports_enabled", what),
+            "refused_reports": read_int(document, "refused_reports", what),
+            "events": None if events is None else EventSummary.from_dict(events),
         }
 
     @classmethod
     def from_dict(cls, value: object, *, strict: bool = True) -> Self:
-        """Parse the v2 wire form; ``strict=False`` ignores unknown keys (a client, D14)."""
+        """Parse the v2 wire form; ``strict=False`` ignores unknown keys (a client, D14).
+
+        A record written before R2 (R1a's keys exactly) reads with the capsule's R1a values:
+        ``headless``, the brief's digest from ``prompt_sha256`` and no byte count, no report,
+        the worker skill ``disabled``, worker reports off, no refused report."""
         what = "task"
         document = require_object(value, what)
-        if strict:
-            require_exact_keys(document, cls.KEYS, what)
+        if cls._written_before_r2(document, strict=strict):
+            capsule: dict[str, Any] = {
+                "termination": Termination.from_dict(read_object(document, "termination", what))
+            }
         else:
-            require_keys(document, cls.KEYS, what)
+            capsule = cls._capsule(document)
         error = read_optional_object(document, "error", what)
         status = read_str(document, "status", what)
         try:
@@ -530,7 +1021,6 @@ class TaskRecord:
             ),
             session_verified=read_bool(document, "session_verified", what),
             leftover_pids=tuple(read_int_list(document, "leftover_pids", what)),
-            termination=Termination.from_dict(read_object(document, "termination", what)),
             delivery=read_optional_enum(document, "delivery", DeliveryOutcome, what),
             enforcement={
                 name: EndpointEnforcement.from_dict(item)
@@ -539,4 +1029,5 @@ class TaskRecord:
             response_pruned=read_bool(document, "response_pruned", what),
             accepted_at=read_time(document, "accepted_at", what),
             settled_at=read_optional_time(document, "settled_at", what),
+            **capsule,
         )
