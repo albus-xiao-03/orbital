@@ -8,8 +8,9 @@ order:
 
 1. joins the dispatch's cgroup (still as the launcher's user, the cgroup's owner);
 2. builds the Landlock ruleset;
-3. drops to ``claude-run`` with the ``CAP_SETUID`` and ``CAP_SETGID`` its supervisor grants the
-   launcher;
+3. drops to ``claude-run`` with the ``CAP_SETUID`` and ``CAP_SETGID`` of the launcher's grant
+   (``CAP_SETUID``, ``CAP_SETGID`` and ``CAP_KILL``: S-LG2 as ``notes/R1a-amendment.md``
+   amends it);
 4. clears its ambient capabilities and empties its other sets, so the executed program holds
    none (a change between two non-root users keeps them otherwise);
 5. only then sets ``PR_SET_PDEATHSIG`` to SIGKILL, since a change of user clears it, and checks
@@ -28,9 +29,10 @@ At its own start the launcher kills every dispatch cgroup a previous incarnation
 records what it found, so no Claude Code process a crashed launcher left runs past its next
 start.
 
-Whether the parent-death signal reaches the process depends on the launcher's grant: the kernel
-delivers it only if the dying launcher may signal ``claude-run`` (``CAP_KILL``); the cgroup kill
-at the next start covers the gap otherwise (measured on Linux 7.0.14 during development).
+The parent-death signal ends the process when the launcher dies: the kernel delivers it because
+the launcher's ``CAP_KILL`` lets it signal ``claude-run``. It reaches that process alone (a
+child of a fork does not inherit it); whatever else the dispatch's cgroup holds ends at the
+launcher's next start, as above.
 """
 
 from __future__ import annotations
