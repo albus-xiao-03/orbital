@@ -23,6 +23,7 @@ from orbital_core.control import (
     requests_command,
     select_command,
     sessions_command,
+    skills_command,
     status_command,
     timeline_command,
     transition_command,
@@ -39,8 +40,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orbital-control",
         description=(
-            "ORBITAL's operator command line: the engagement, the sessions, Codex's requests "
-            "and your signed decisions, through the host service's operator socket."
+            "ORBITAL's operator command line: the engagement, the sessions, Codex's requests, "
+            "your signed decisions and the worker skill's enrolment, through the host "
+            "service's operator socket."
         ),
     )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
@@ -58,6 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     recover_command.register(commands)
     history_command.register(commands)
     timeline_command.register(commands)
+    skills_command.register(commands)
     return parser
 
 
