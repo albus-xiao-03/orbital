@@ -24,6 +24,7 @@ from orbital_core.bridges.models.utils import (
     require_exact_keys,
     require_object,
 )
+from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode
 
 
 class LaunchMode(StrEnum):
@@ -44,6 +45,12 @@ class DispatchGrant:
     the canonical deadline; the launcher and the exec service enforce it by their own time
     bounds. ``exec_token_sha256`` is the digest of the per-dispatch exec token, which the
     host gives the launcher and announces to the executor.
+
+    From R2, a grant to a launcher that reports a worker skill carries four more fields (R2
+    section 7.2), all four or none: ``worker_reports`` (whether the worker may report),
+    ``worker_skill`` (the task's mode), and the engagement's registered worker skill,
+    ``engagement_skill_install_id`` and its ``plugin_dir`` (``None`` when none is
+    registered). A grant without them is R1a's, and reads as before.
     """
 
     dispatch_id: str
@@ -62,7 +69,14 @@ class DispatchGrant:
     context_sha256: str | None = None
     decision: str | None = None
     signature: str | None = None
+    worker_reports: bool | None = None
+    worker_skill: WorkerSkillMode | None = None
+    engagement_skill_install_id: str | None = None
+    plugin_dir: str | None = None
 
+    SKILL_KEYS: ClassVar[frozenset[str]] = frozenset(
+        {"worker_reports", "worker_skill", "engagement_skill_install_id", "plugin_dir"}
+    )
     KEYS: ClassVar[frozenset[str]] = frozenset(
         {
             "dispatch_id",
@@ -110,6 +124,32 @@ class DispatchGrant:
             raise ValueError("an activation carries its authorized context's digest")
         if self.fresh_session and not activation:
             raise ValueError("only an approved creation starts a fresh session")
+        self._check_skill_fields()
+
+    def _check_skill_fields(self) -> None:
+        if self.worker_reports is None:
+            if (
+                self.worker_skill is not None
+                or self.engagement_skill_install_id is not None
+                or self.plugin_dir is not None
+            ):
+                raise ValueError("a grant carries its worker skill fields all four or none")
+            return
+        if not isinstance(self.worker_reports, bool):
+            raise ValueError("worker_reports must be a boolean")
+        if not isinstance(self.worker_skill, WorkerSkillMode):
+            raise ValueError("worker_skill must be a WorkerSkillMode")
+        check_uuid(self.engagement_skill_install_id, "engagement_skill_install_id", optional=True)
+        directory = self.plugin_dir
+        if (directory is None) != (self.engagement_skill_install_id is None):
+            raise ValueError("a registered worker skill comes with its plugin directory")
+        if directory is not None and (not isinstance(directory, str) or not directory):
+            raise ValueError("plugin_dir must be a non-empty string or None")
+
+    @property
+    def carries_skill_fields(self) -> bool:
+        """``True`` for a grant in R2's form (the four worker skill fields)."""
+        return self.worker_reports is not None
 
     @property
     def is_activation(self) -> bool:
@@ -117,7 +157,20 @@ class DispatchGrant:
         return self.transition_id is not None
 
     def to_dict(self) -> dict[str, Any]:
-        """Wire form."""
+        """Wire form: R1a's keys, and the four worker skill fields when it carries them."""
+        document = self._r1a_dict()
+        if self.carries_skill_fields:
+            document.update(
+                {
+                    "worker_reports": self.worker_reports,
+                    "worker_skill": None if self.worker_skill is None else self.worker_skill.value,
+                    "engagement_skill_install_id": self.engagement_skill_install_id,
+                    "plugin_dir": self.plugin_dir,
+                }
+            )
+        return document
+
+    def _r1a_dict(self) -> dict[str, Any]:
         return {
             "dispatch_id": self.dispatch_id,
             "task_id": self.task_id,
@@ -142,7 +195,8 @@ class DispatchGrant:
         """Strictly parse the wire form."""
         what = "dispatch"
         document = require_object(value, what)
-        require_exact_keys(document, cls.KEYS, what)
+        skill = document.keys() >= cls.SKILL_KEYS
+        require_exact_keys(document, cls.KEYS | cls.SKILL_KEYS if skill else cls.KEYS, what)
         return cls(
             dispatch_id=read_uuid(document, "dispatch_id", what),
             task_id=read_uuid(document, "task_id", what),
@@ -160,4 +214,14 @@ class DispatchGrant:
             context_sha256=read_optional_sha256(document, "context_sha256", what),
             decision=read_optional_str(document, "decision", what),
             signature=read_optional_str(document, "signature", what),
+            worker_reports=read_bool(document, "worker_reports", what) if skill else None,
+            worker_skill=read_enum(document, "worker_skill", WorkerSkillMode, what)
+            if skill
+            else None,
+            engagement_skill_install_id=read_optional_uuid(
+                document, "engagement_skill_install_id", what
+            )
+            if skill
+            else None,
+            plugin_dir=read_optional_str(document, "plugin_dir", what) if skill else None,
         )
