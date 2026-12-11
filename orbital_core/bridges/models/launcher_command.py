@@ -34,6 +34,10 @@ class LauncherCommandKind(StrEnum):
     DRAIN_SESSION = "drain_session"
     REVOKE_DRAIN = "revoke_drain"
     CLOSE_DISPATCH = "close_dispatch"
+    # R2 (sections 7.2 and 8.1): the engagement's worker plugin, written by the launcher from
+    # its release copy, and an external installation you enrol instead, hashed by the launcher.
+    REGISTER_ENGAGEMENT = "register_engagement"
+    ENROLL_SKILL = "enroll_skill"
 
 
 class ReceiptState(StrEnum):
