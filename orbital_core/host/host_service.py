@@ -33,7 +33,7 @@ from orbital_core.host.recovery_reconciler import ReconcilingAuthority
 from orbital_core.host.session_authority import SessionAuthority
 from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkError
 
-RELEASE = "R1a"
+RELEASE = "R2"
 # Leases are renewed at least every 2 s (section 6.6); the upkeep runs twice as often.
 UPKEEP_INTERVAL_SECONDS = 1.0
 
@@ -255,14 +255,17 @@ class HostService:
 
     def _upkeep(self) -> None:
         """One round: each link's hello (when it has none or the component restarted) and its
-        lease; then the attestation consumptions the relay has not acknowledged."""
+        lease; then the attestation consumptions the relay has not acknowledged, and, when the
+        launcher link (re)connected, the open engagement's worker skill (R2 section 7.2)."""
         authority = self._authority
         if authority is None:
             return
         epoch = authority.epoch
+        launcher_connected = False
         for link in self._links:
             try:
-                if link.facts is None or not link.up:
+                connecting = link.facts is None or not link.up
+                if connecting:
                     link.hello()
                 link.lease(epoch.value, epoch.host_instance_id)
             except LinkError as exc:
@@ -271,6 +274,8 @@ class HostService:
                     self._reported_down.add(link.name)
                     self.log.info("the %s link is down: %s", link.name, exc)
                 continue
+            if connecting and link.name == "launcher":
+                launcher_connected = True
             if link.name in self._reported_down:
                 self._reported_down.discard(link.name)
                 self.log.info("the %s link is up", link.name)
@@ -279,3 +284,7 @@ class HostService:
         authority.store.probe()
         if authority.store.unreported_attestation_uses():
             authority.report_attestations()
+        if launcher_connected:
+            # R2 section 7.2: registered "on first connection" for an engagement created
+            # before R2, and taken again as the launcher holds it after it restarted.
+            authority.launcher_connected()
