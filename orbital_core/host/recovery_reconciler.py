@@ -1155,8 +1155,10 @@ class ReconcilingAuthority(SessionAuthority):
             )
         purpose = _order_optional_text(order, "purpose")
         included = _included_instructions(order.get("instructions"))
+        # R2 section 8.1: the worker skill registered first, as for every document.
+        engagement_id = self._prepare_document(transition.engagement_id)
         try:
-            answer = self._launcher.context(session_id, as_is=True)
+            answer = self._launcher.context(session_id, as_is=True, engagement=engagement_id)
         except LinkError as exc:
             raise AuthorityError(
                 ErrorCode.LAUNCHER_UNREACHABLE,
@@ -1186,6 +1188,7 @@ class ReconcilingAuthority(SessionAuthority):
             if purpose is None:
                 purpose = known.purpose if known is not None and known.purpose else DEFAULT_PURPOSE
             self._require_synchronized()
+            context = self._with_worker_skill(context, eid)
             cutoff = _cutoff_time(order, now)
             decision = OperatorDecision(
                 decision_id=decision_id,
@@ -1212,6 +1215,7 @@ class ReconcilingAuthority(SessionAuthority):
             )
             rendered = self._render(decision, now)
         rendered["instruction_sources"] = sources
+        rendered["worker_skill"] = self._worker_skill_view(answer, context.skills)
         rendered["resolves"] = {
             "hold_id": hold.hold_id,
             "kind": hold.kind.value,
