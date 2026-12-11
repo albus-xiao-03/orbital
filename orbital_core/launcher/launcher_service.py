@@ -63,6 +63,24 @@ its delivery stated from evidence. Each is kept in its transition's record
 ``GET /l1/context`` describes what a session would load and its history head. A transcript
 ORBITAL did not produce is pinned the first time it is described: that query is its
 enrollment, and every later description returns the pinned head (section 6.4).
+
+R2 (sections 7.2 and 8.1) adds the worker skill, by ``ORBITAL_WORKER_SKILL_SCOPE``.
+``register_engagement`` answers with an engagement's worker plugin, which the host registers:
+with ``engagement`` (the default) the launcher writes it from the release copy it runs from
+into ``<state>/engagements/<E>/plugins/orbital/`` and records its per-file entries. It writes
+it again with a new install id for a new release revision, and with its own install id when
+its files no longer match the record, so the plugin holds exactly what was recorded, and
+signed, again; never while a live run carries it. With ``external``, ``enroll_skill`` records
+an installation you enrol once it lies outside the project tree, the run user can change
+nothing of it and it is laid out as the plugin; with ``off`` there is no worker skill, as in
+R1a. Before every launch the plugin a run carries is hashed as an exact set and compared with
+its record (``skill_files_changed``). An activation carries the engagement's plugin, whose
+entry your signed ``context.skills`` must list exactly (``context_changed`` when it would load
+unsigned, ``skill_files_changed`` for another installation); its release binds the session to
+that install id, and the session's ordinary tasks carry the plugin only while it is still the
+engagement's. A run that carries it is launched with ``--plugin-dir``, the directory in its
+Landlock read list. At the run's end the labels installed, selected and invoked are recorded
+(``skill_evidence``, and the dispatch document's ``worker_skill``).
 """
 
 from __future__ import annotations
@@ -91,12 +109,22 @@ from typing import Any
 
 from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
 from orbital_core.bridges.auth.nonce_cache import NonceCache
+from orbital_core.bridges.installation.skill_installer import (
+    WORKER_INVOCATION,
+    SkillSource,
+    compare_installation,
+    inspect_installation,
+    load_source,
+    render_installation,
+)
+from orbital_core.bridges.installation.utils import InstallationError, write_tree
 from orbital_core.bridges.models.admission_record import AdmissionRecord, AdmissionSource
 from orbital_core.bridges.models.decision_context import (
     MANAGED_HOOKS,
     DecisionContext,
     HistoryHead,
     HistoryKind,
+    SkillEntry,
 )
 from orbital_core.bridges.models.decision_verdict import DecisionVerdict
 from orbital_core.bridges.models.delivery_outcome import DeliveryOutcome
@@ -110,6 +138,17 @@ from orbital_core.bridges.models.launcher_command import (
     ReceiptState,
 )
 from orbital_core.bridges.models.operator_decision import DecisionOperation, OperatorDecision
+from orbital_core.bridges.models.skill_installation import (
+    MAX_HELLO_PLUGINS,
+    PLUGIN_SCOPES,
+    WORKER_SKILL,
+    SkillAgent,
+    SkillScope,
+    WorkerPlugin,
+    WorkerSkillAnswer,
+    WorkerSkillFacts,
+    check_absolute_path,
+)
 from orbital_core.bridges.models.time_bound import (
     KEPT_MEASUREMENTS,
     BoundedInstant,
@@ -126,6 +165,7 @@ from orbital_core.bridges.models.utils import (
     new_id,
     utc_now,
 )
+from orbital_core.bridges.models.worker_skill_mode import WorkerSkillScope
 from orbital_core.bridges.utils import (
     TOOL_ENVIRONMENT,
     ExclusiveLock,
@@ -170,7 +210,7 @@ from orbital_core.launcher.launch_check import (
     write_user_configuration,
 )
 from orbital_core.launcher.launcher_config import LauncherConfig, PlacementError
-from orbital_core.launcher.launcher_store import LauncherStore, ObjectRow
+from orbital_core.launcher.launcher_store import LauncherStore, LauncherStoreError, ObjectRow
 from orbital_core.launcher.process_owner import (
     CGROUP_PREFIX,
     Cgroup,
@@ -240,6 +280,19 @@ KIND_QUARANTINE = "quarantine"
 # An id the host's reconciliation read found never opened (section 8.6): never opened after.
 KIND_TOMBSTONE = "tombstone"
 STATE_NEVER_OPENED = "never_opened"
+# R2 (sections 7.2 and 8.1): each engagement's worker plugin, kept by engagement id, and the
+# worker skill each session's latest activation released with, kept by session id.
+KIND_PLUGIN = "plugin"
+KIND_SESSION_SKILL = "session_skill"
+STATE_RECORDED = "recorded"
+STATE_BOUND = "bound"
+# The directories above an engagement's plugin are the launcher's own and 0711, so the run user
+# reaches the plugin by its name and lists nothing else there; the plugin is readable by the
+# run user, never writable.
+PLUGIN_PARENT_MODE = 0o711
+PLUGIN_DIRECTORY_MODE = 0o755
+PLUGIN_FILE_MODE = 0o644
+MAX_SKILL_PROBLEMS = 20
 NOT_RECEIVED = "not_received"
 MAX_DISPATCH_RECORDS = 500
 HASH_CHUNK = 1024 * 1024
@@ -379,6 +432,15 @@ class _Prepared:
     trusted: TrustedHead | None
 
 
+@dataclass(frozen=True, slots=True)
+class _LaunchPlugin:
+    """The worker plugin a run carries (R2 section 8.1): the launcher's record, and the
+    ``SKILL.md`` text its check before the launch read."""
+
+    record: WorkerPlugin
+    skill_text: str
+
+
 ClockSample = Callable[[], tuple[int, int, int]]
 
 
@@ -499,6 +561,7 @@ class DispatchRun:
         control_token: str,
         basis: str | None,
         run_uid: int,
+        plugin: _LaunchPlugin | None = None,
     ) -> None:
         self.grant = grant
         self.command_id = command_id
@@ -507,7 +570,13 @@ class DispatchRun:
         self.control_token = control_token
         self.basis = basis
         self.lock = threading.RLock()
-        self.gate = DispatchGate(grant, run_uid)
+        # R2 section 8.1: the worker plugin the run carries, and where the session's transcript
+        # ended when it was launched (the run's skill expansions are read from there).
+        self.plugin = plugin
+        self.transcript_offset = 0
+        self.gate = DispatchGate(
+            grant, run_uid, plugin_dir=None if plugin is None else plugin.record.plugin_dir
+        )
         self.tracker = AdmissionTracker(grant.session_id)
         self.launch_done = threading.Event()
         self.ended = threading.Event()
@@ -669,6 +738,9 @@ class LauncherService:
         self._baseline: Baseline | None = None
         self._run_user: RunUser | None = None
         self._cgroup_problem: str | None = None
+        # R2 section 8.1: the worker skill's sources in the release copy, read at the start.
+        self._worker_skill: SkillSource | None = None
+        self._worker_skill_problem: str | None = "the launcher has not started"
 
     # --- life cycle ------------------------------------------------------------------------
 
@@ -722,6 +794,7 @@ class LauncherService:
         config.runtime_dir.mkdir(mode=0o711, exist_ok=True)
         config.runtime_dir.chmod(0o711)
         self._store = LauncherStore.open(config.store_path, release=RELEASE)
+        self._worker_skill, self._worker_skill_problem = _load_worker_skill()
         self.started_at = utc_now()
         self._started_boot_ns = self._boot_clock()
         self._claude_code = claude_version(config.claude_bin, self._probe_environment())
@@ -758,6 +831,11 @@ class LauncherService:
                 "cgroup_problem": self._cgroup_problem,
                 "user_configuration_error": user_error,
                 "baseline": None if self._baseline is None else self._baseline.to_dict(),
+                "worker_skill_scope": config.worker_skill_scope.value,
+                "worker_skill_revision": (
+                    None if self._worker_skill is None else self._worker_skill.revision
+                ),
+                "worker_skill_problem": self._worker_skill_problem,
             },
         )
         if swept or lost:
@@ -1038,6 +1116,7 @@ class LauncherService:
             "last_command_sequence": store.last_sequence(),
             "last_record_sequence": store.last_record_sequence(),
             "store": store.condition(),
+            "worker_skill": self._worker_skill_facts().to_dict(),
         }
 
     def lease(self, document: Mapping[str, Any]) -> dict[str, Any]:
@@ -1173,6 +1252,10 @@ class LauncherService:
             return self._abort_transition(command)
         if command.kind is LauncherCommandKind.SET_DEADLINE:
             return self._set_deadline(command)
+        if command.kind is LauncherCommandKind.REGISTER_ENGAGEMENT:
+            return self._register_engagement(command)
+        if command.kind is LauncherCommandKind.ENROLL_SKILL:
+            return self._enroll_skill(command)
         return _receipt(command, ReceiptState.REFUSED, "not_implemented"), None
 
     def _open_dispatch(self, command: LauncherCommand) -> tuple[CommandReceipt, _Effect | None]:
@@ -2215,6 +2298,542 @@ class LauncherService:
             )
         return {"boot_ns": self._boot(), "receipt": row.receipt}
 
+    # --- the worker skill (R2 sections 7.2 and 8.1) -------------------------------------------
+
+    def _register_engagement(
+        self, command: LauncherCommand
+    ) -> tuple[CommandReceipt, _Effect | None]:
+        """``register_engagement {"engagement_id"}`` (section 7.2): the engagement's worker
+        plugin as the launcher's scope gives it, which the host registers.
+
+        * ``engagement``: the plugin written from the release copy (:meth:`_engagement_plugin`).
+        * ``external``: the installation you enrolled while its files match their record
+          (otherwise ``skill_files_changed``: enrol it again), none while nothing is enrolled.
+        * ``off``: none.
+        """
+        payload = command.payload
+        engagement_id = payload.get("engagement_id")
+        if set(payload) != {"engagement_id"} or not is_uuid(engagement_id):
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "invalid_payload",
+                {"message": "register_engagement carries exactly its engagement_id"},
+            ), None
+        eid = str(engagement_id)
+        scope = self.config.worker_skill_scope
+        if scope is WorkerSkillScope.OFF:
+            return self._skill_answer(command, eid, None), None
+        record = self._plugin_record(eid)
+        if scope is WorkerSkillScope.ENGAGEMENT:
+            return self._engagement_plugin(command, eid, record)
+        if record is None:
+            return self._skill_answer(command, eid, None), None
+        _, problems = compare_installation(
+            Path(record.plugin_dir), SkillAgent.CLAUDE, record.entry()
+        )
+        if problems:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                ErrorCode.SKILL_FILES_CHANGED.value,
+                {
+                    "engagement_id": eid,
+                    "install_id": record.install_id,
+                    "plugin_dir": record.plugin_dir,
+                    "problems": problems[:MAX_SKILL_PROBLEMS],
+                },
+            ), None
+        return self._skill_answer(command, eid, record), None
+
+    def _engagement_plugin(
+        self, command: LauncherCommand, engagement_id: str, record: WorkerPlugin | None
+    ) -> tuple[CommandReceipt, _Effect | None]:
+        """Scope ``engagement``: *record* while its files match it and its revision is the
+        release copy's. Otherwise the plugin is written from the release copy, read back and
+        recorded: with a new install id the first time (``new``), for another revision
+        (``revision_changed``) or another state directory (``moved``); with its own install id
+        when its files changed (``restored``), so it holds exactly the recorded entries, which
+        your signed decisions list, again. Never while a live run carries it."""
+        source = self._worker_skill
+        if source is None:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "skill_unavailable",
+                {"message": self._worker_skill_problem},
+            ), None
+        target = self.config.plugin_dir(engagement_id)
+        problems: list[str] = []
+        if record is None:
+            reason, install_id = "new", new_id()
+        elif record.revision != source.revision:
+            reason, install_id = "revision_changed", new_id()
+        elif Path(record.plugin_dir) != target:
+            reason, install_id = "moved", new_id()
+        else:
+            _, problems = compare_installation(target, SkillAgent.CLAUDE, record.entry())
+            if not problems:
+                return self._skill_answer(command, engagement_id, record), None
+            reason, install_id = "restored", record.install_id
+        if self._plugin_in_use(engagement_id):
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "plugin_in_use",
+                {
+                    "engagement_id": engagement_id,
+                    "message": "a live run carries the engagement's plugin; it is not rewritten",
+                    "problems": problems[:MAX_SKILL_PROBLEMS],
+                },
+            ), None
+        rendered = render_installation(
+            SkillAgent.CLAUDE,
+            source,
+            install_id=install_id,
+            engagement_id=engagement_id,
+            scope=SkillScope.ENGAGEMENT,
+        )
+        if record is not None and reason == "restored" and rendered.entry() != record.entry():
+            # Not expected: one revision renders the same bytes for one install id.
+            reason = "revision_changed"
+            rendered = render_installation(
+                SkillAgent.CLAUDE,
+                source,
+                install_id=new_id(),
+                engagement_id=engagement_id,
+                scope=SkillScope.ENGAGEMENT,
+            )
+        now = utc_now()
+        try:
+            # The record first: one that cannot be made (a state directory path the record
+            # refuses) is refused before anything is written.
+            plugin = (
+                record
+                if record is not None and reason == "restored"
+                else WorkerPlugin(
+                    engagement_id=engagement_id,
+                    scope=SkillScope.ENGAGEMENT,
+                    skill=WORKER_SKILL,
+                    revision=source.revision,
+                    install_id=rendered.manifest.install_id,
+                    plugin_dir=str(target),
+                    files=rendered.manifest.files,
+                    invocation=WORKER_INVOCATION,
+                    recorded_at=now,
+                )
+            )
+        except ValueError as exc:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "write_failed",
+                {"message": f"the plugin at {target} cannot be recorded ({exc})"},
+            ), None
+        try:
+            self._plugin_parents(target)
+            write_tree(
+                target,
+                rendered.tree(),
+                directory_mode=PLUGIN_DIRECTORY_MODE,
+                file_mode=PLUGIN_FILE_MODE,
+            )
+        except (OSError, InstallationError) as exc:
+            return _receipt(
+                command, ReceiptState.REFUSED, "write_failed", {"message": str(exc)}
+            ), None
+        _, unlike = compare_installation(target, SkillAgent.CLAUDE, rendered.entry())
+        if unlike:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "write_failed",
+                {
+                    "message": f"{target} does not read back as written",
+                    "problems": unlike[:MAX_SKILL_PROBLEMS],
+                },
+            ), None
+        replaced = None if record is None or record.install_id == plugin.install_id else record
+        detail = {
+            "engagement_id": engagement_id,
+            "reason": reason,
+            "install_id": plugin.install_id,
+            "revision": plugin.revision,
+            "plugin_dir": plugin.plugin_dir,
+            "replaced": None if replaced is None else replaced.install_id,
+            "problems": problems[:MAX_SKILL_PROBLEMS],
+        }
+        store = self._require_store()
+
+        def effect() -> None:
+            document = {"plugin": plugin.to_dict(), "written": detail}
+            store.put(KIND_PLUGIN, engagement_id, STATE_RECORDED, document, now)
+            self._append("plugin_written", detail=detail)
+
+        return self._skill_answer(command, engagement_id, plugin), effect
+
+    def _enroll_skill(self, command: LauncherCommand) -> tuple[CommandReceipt, _Effect | None]:
+        """``enroll_skill {"engagement_id", "path"}`` (section 8.1, ``orbital-control skills
+        enroll``): with scope ``external``, the installation at *path* in the launch sandbox
+        becomes the engagement's worker plugin. It must lie outside the project tree and the
+        launcher's state (:meth:`_enrolment_problem`), be laid out as the plugin with a manifest
+        written for enrolment or for this engagement, and the run user must be unable to change
+        any of it (:meth:`_run_user_may_change`); the launcher hashes it itself. An install id
+        the engagement's record holds with other per-file entries is refused: an install id
+        names one set of files (D4). Refusals: ``scope_not_external``,
+        ``installation_in_project``, ``invalid_installation``, ``installation_writable``."""
+        payload = command.payload
+        engagement_id = payload.get("engagement_id")
+        text = payload.get("path")
+        if (
+            set(payload) != {"engagement_id", "path"}
+            or not is_uuid(engagement_id)
+            or not isinstance(text, str)
+        ):
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "invalid_payload",
+                {"message": "enroll_skill carries exactly engagement_id and path"},
+            ), None
+        eid = str(engagement_id)
+        scope = self.config.worker_skill_scope
+        if scope is not WorkerSkillScope.EXTERNAL:
+            return _receipt(
+                command, ReceiptState.REFUSED, "scope_not_external", {"scope": scope.value}
+            ), None
+        path = Path(text)
+        problem = self._enrolment_problem(text)
+        if problem is not None:
+            return _receipt(
+                command, ReceiptState.REFUSED, problem[0], {"path": text, "message": problem[1]}
+            ), None
+        copy = inspect_installation(path, SkillAgent.CLAUDE)
+        manifest = copy.manifest
+        problems = list(copy.problems)
+        if manifest is not None:
+            if manifest.scope is not SkillScope.EXTERNAL:
+                problems.append(f"its manifest's scope is {manifest.scope.value}, not external")
+            if manifest.engagement_id not in (None, eid):
+                problems.append(f"it was written for engagement {manifest.engagement_id}")
+        if manifest is None or problems:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "invalid_installation",
+                {
+                    "path": text,
+                    "problems": problems[:MAX_SKILL_PROBLEMS]
+                    or ["it is not an installation of the worker plugin"],
+                },
+            ), None
+        reach = self._run_user_may_change(path)
+        if reach is not None:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "installation_writable",
+                {"path": text, "message": reach},
+            ), None
+        record = self._plugin_record(eid)
+        if record is not None and record.plugin_dir == text and record.entry() == manifest.entry():
+            return self._skill_answer(command, eid, record), None
+        if (
+            record is not None
+            and record.install_id == manifest.install_id
+            and record.entry() != manifest.entry()
+        ):
+            # An install id is one-time (D4): it names one set of files, so a session bound to
+            # it can never come to carry others.
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                "invalid_installation",
+                {
+                    "path": text,
+                    "problems": [
+                        f"install id {manifest.install_id} is recorded with other per-file "
+                        "entries; an install id names one set of files, so enrol other files "
+                        "as a new installation (skills install --agent claude --target DIR "
+                        "into a new DIR)"
+                    ],
+                },
+            ), None
+        now = utc_now()
+        plugin = WorkerPlugin(
+            engagement_id=eid,
+            scope=SkillScope.EXTERNAL,
+            skill=manifest.skill,
+            revision=manifest.revision,
+            install_id=manifest.install_id,
+            plugin_dir=text,
+            files=manifest.files,
+            invocation=WORKER_INVOCATION,
+            recorded_at=now,
+        )
+        detail = {
+            "engagement_id": eid,
+            "reason": "enrolled",
+            "install_id": plugin.install_id,
+            "revision": plugin.revision,
+            "plugin_dir": text,
+            "replaced": None if record is None else record.install_id,
+        }
+        store = self._require_store()
+
+        def effect() -> None:
+            document = {"plugin": plugin.to_dict(), "written": detail}
+            store.put(KIND_PLUGIN, eid, STATE_RECORDED, document, now)
+            self._append("plugin_enrolled", detail=detail)
+
+        return self._skill_answer(command, eid, plugin), effect
+
+    def _enrolment_problem(self, text: str) -> tuple[str, str] | None:
+        """Why the path *text* cannot hold an enrolled installation, before it is read: not an
+        absolute, normalized path to a directory reached through no symbolic link, or inside
+        the project tree, which the agent can change, or the launcher's state."""
+        try:
+            check_absolute_path(text, "path")
+        except ValueError as exc:
+            return "invalid_installation", str(exc)
+        if os.path.realpath(text) != text:
+            return "invalid_installation", f"{text} is reached through a symbolic link"
+        path = Path(text)
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            return "invalid_installation", f"{text} cannot be read ({exc.strerror})"
+        if not stat.S_ISDIR(info.st_mode):
+            return "invalid_installation", f"{text} is not a directory"
+        project = Path(os.path.realpath(self.config.project_root))
+        if path == project or project in path.parents:
+            return "installation_in_project", f"{text} lies in the project tree"
+        state = Path(os.path.realpath(self.config.state_dir))
+        if path == state or state in path.parents:
+            return "invalid_installation", f"{text} lies in the launcher's state directory"
+        return None
+
+    def _run_user_may_change(self, path: Path) -> str | None:
+        """Where the run user could change the installation at *path* (section 8.1: "the agent
+        can change it"), or ``None``: an entry it owns, or one it may write by one of its groups
+        or as anyone, from *path* up to ``/`` and everything under *path*. A sticky directory
+        above *path* is safe while the run user owns neither it nor the entry below it. Access
+        control lists are not read."""
+        run_user = self._run_user
+        if run_user is None:
+            return "the run user is not known, so what it may change cannot be checked"
+        uid = run_user.uid
+        groups = set(os.getgrouplist(run_user.name, run_user.gid))
+
+        def may_write(info: os.stat_result) -> bool:
+            if info.st_uid == uid:
+                return True
+            if info.st_gid in groups and info.st_mode & stat.S_IWGRP:
+                return True
+            return bool(info.st_mode & stat.S_IWOTH)
+
+        try:
+            below = path
+            for directory in path.parents:
+                info = directory.lstat()
+                if may_write(info):
+                    sticky = bool(info.st_mode & stat.S_ISVTX)
+                    if info.st_uid == uid or not sticky or below.lstat().st_uid == uid:
+                        return f"the run user may change {directory}"
+                below = directory
+            entries = [path]
+            for walked, names, files in os.walk(path, followlinks=False):
+                entries.extend(Path(walked) / name for name in (*names, *files))
+            for entry in entries:
+                if may_write(entry.lstat()):
+                    return f"the run user may change {entry}"
+        except OSError as exc:
+            return f"{exc.filename} cannot be checked ({exc.strerror})"
+        return None
+
+    def _plugin_record(self, engagement_id: str) -> WorkerPlugin | None:
+        """The worker plugin recorded for *engagement_id* as the launcher's scope applies it:
+        ``None`` under scope ``off``, without a record, or for a record of the other scope."""
+        scope = PLUGIN_SCOPES.get(self.config.worker_skill_scope)
+        if scope is None:
+            return None
+        plugin = _plugin_of(self._require_store().get(KIND_PLUGIN, engagement_id))
+        return plugin if plugin is not None and plugin.scope is scope else None
+
+    def _plugin_parents(self, target: Path) -> None:
+        """Create the directories above an engagement's plugin, the launcher's own and
+        ``0711``: the run user reaches the plugin by its name and lists nothing else there."""
+        for directory in (target.parent.parent.parent, target.parent.parent, target.parent):
+            with contextlib.suppress(FileExistsError):
+                directory.mkdir(mode=PLUGIN_PARENT_MODE)
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                raise OSError(f"{directory} is not a directory of the launcher's own")
+            directory.chmod(PLUGIN_PARENT_MODE)
+
+    def _plugin_in_use(self, engagement_id: str) -> bool:
+        """Whether a live run carries *engagement_id*'s plugin."""
+        return any(
+            run.plugin is not None and run.plugin.record.engagement_id == engagement_id
+            for run in self._live_runs()
+        )
+
+    def _skill_answer(
+        self, command: LauncherCommand, engagement_id: str, plugin: WorkerPlugin | None
+    ) -> CommandReceipt:
+        """An applied answer naming *plugin*, or none, under the launcher's scope."""
+        answer = WorkerSkillAnswer(engagement_id, self.config.worker_skill_scope, plugin)
+        return _receipt(command, ReceiptState.APPLIED, None, answer.to_dict())
+
+    def _worker_skill_facts(self) -> WorkerSkillFacts:
+        """The hello's ``worker_skill`` (section 7.2): the scope, the release copy's revision
+        or why it cannot be rendered, the invocation, and the newest plugin records."""
+        rows = self._require_store().objects(KIND_PLUGIN, limit=MAX_HELLO_PLUGINS)
+        plugins = tuple(plugin for plugin in map(_plugin_of, rows) if plugin is not None)
+        source = self._worker_skill
+        return WorkerSkillFacts(
+            scope=self.config.worker_skill_scope,
+            release_revision=None if source is None else source.revision,
+            invocation=WORKER_INVOCATION,
+            plugins=plugins,
+            problem=(self._worker_skill_problem or "unknown") if source is None else None,
+        )
+
+    def _launch_plugin(self, grant: DispatchGrant) -> _LaunchPlugin | None:
+        """Section 8.1's check before every launch: the worker plugin the run carries, hashed
+        as an exact set and compared with its record. An activation carries the engagement's
+        plugin, if one applies. An ordinary task carries the one its session's activation
+        released with (:meth:`_bind_session_skill`), only while the engagement's record is still
+        that one (the same signed entry, per-file entries included, at the same directory), and
+        none when the activation carried none (or ran before R2). Nothing under scope ``off``.
+        Raises :class:`DecisionCheckError` (``skill_files_changed``)."""
+        if self.config.worker_skill_scope is WorkerSkillScope.OFF:
+            return None
+        record = self._plugin_record(grant.engagement_id)
+        if not grant.is_activation:
+            row = self._require_store().get(KIND_SESSION_SKILL, grant.session_id)
+            bound = _bound_plugin(grant.session_id, row)
+            if bound is None:
+                return None
+            entry, plugin_dir = bound
+            if record is None or record.entry() != entry or record.plugin_dir != plugin_dir:
+                if record is None:
+                    current = "none"
+                elif record.install_id != entry.install_id:
+                    current = f"install id {record.install_id}"
+                elif record.plugin_dir != plugin_dir:
+                    current = f"the same install id at {record.plugin_dir}"
+                else:
+                    current = "the same install id with other per-file entries"
+                raise DecisionCheckError(
+                    ErrorCode.SKILL_FILES_CHANGED,
+                    f"session {grant.session_id}'s activation carried the worker skill install "
+                    f"id {entry.install_id} at {plugin_dir}, and the engagement's plugin is now "
+                    f"{current}; a new decision selecting the session adopts it",
+                )
+        if record is None:
+            return None
+        copy, problems = compare_installation(
+            Path(record.plugin_dir), SkillAgent.CLAUDE, record.entry()
+        )
+        if problems or copy.skill_text is None:
+            found = "; ".join(problems[:5]) or "its SKILL.md cannot be read"
+            raise DecisionCheckError(
+                ErrorCode.SKILL_FILES_CHANGED,
+                f"the worker plugin at {record.plugin_dir} is not as recorded: {found}",
+            )
+        return _LaunchPlugin(record, copy.skill_text)
+
+    def _bind_released_session(self, run: DispatchRun) -> str | None:
+        """For an activation whose prompt passed the release check (the caller holds the run's
+        lock), :meth:`_bind_session_skill` before the release is marked; why the binding could
+        not be written, or ``None``. Nothing under scope ``off``, and nothing for an ordinary
+        task, whose session is bound already."""
+        if not run.grant.is_activation or self.config.worker_skill_scope is WorkerSkillScope.OFF:
+            return None
+        try:
+            self._bind_session_skill(run)
+        except LauncherStoreError as exc:
+            return f"the session's worker skill binding cannot be recorded ({exc})"
+        return None
+
+    def _bind_session_skill(self, run: DispatchRun) -> None:
+        """An activation's prompt passed the release check (the caller holds the run's lock and
+        marks the release next): its session's ordinary tasks carry the worker plugin it
+        carried, and only while the engagement's record is still that one, its whole signed
+        entry (install id, revision and per-file entries) at the same directory (section 8.1:
+        "bound to the signed activation"); none when it carried none. A write that fails
+        raises (:class:`LauncherStoreError`), and the prompt is refused, never released
+        unbound (:meth:`_bind_released_session`)."""
+        store = self._require_store()
+        grant = run.grant
+        plugin = None if run.plugin is None else run.plugin.record
+        row = store.get(KIND_DISPATCH, grant.dispatch_id)
+        now = utc_now()
+        document = {
+            "session_id": grant.session_id,
+            "engagement_id": grant.engagement_id,
+            "install_id": None if plugin is None else plugin.install_id,
+            "revision": None if plugin is None else plugin.revision,
+            "entry": None if plugin is None else plugin.entry().to_dict(),
+            "plugin_dir": None if plugin is None else plugin.plugin_dir,
+            "dispatch_id": grant.dispatch_id,
+            "decision_id": None if row is None else row.document.get("decision_id"),
+            "bound_at": format_time(now),
+        }
+        store.put(KIND_SESSION_SKILL, grant.session_id, STATE_BOUND, document, now)
+
+    def _skill_evidence(self, run: DispatchRun) -> dict[str, Any] | None:
+        """The worker skill's evidence of a run that carried the plugin, once its process
+        ended (section 8.1): *installed* (its check before the launch passed), *selected* and
+        *invoked* (:func:`context_inspector.skill_labels`), the plugin files a Read returned and
+        the Skill calls the gate recorded."""
+        plugin = run.plugin
+        if plugin is None:
+            return None
+        with run.lock:
+            calls = [dict(call) for call in run.gate.skill_calls]
+            reads = sorted(set(run.gate.plugin_reads))
+        expansions: list[context_inspector.SkillExpansion] = []
+        problem: str | None = "the run user is not known"
+        if self._run_user is not None:
+            path = transcript_path(
+                self._run_user.home, str(self.config.project_root), run.grant.session_id
+            )
+            expansions, problem = context_inspector.skill_expansions(path, run.transcript_offset)
+        record = plugin.record
+        labels = context_inspector.skill_labels(
+            record.plugin_dir, plugin.skill_text, expansions, calls
+        )
+        return {
+            "install_id": record.install_id,
+            "revision": record.revision,
+            "scope": record.scope.value,
+            "plugin_dir": record.plugin_dir,
+            "installed": context_inspector.VERIFIED,
+            "selected": labels["selected"],
+            "invoked": labels["invoked"],
+            "expansions": len(expansions),
+            "transcript_problem": problem,
+            "skill_calls": calls,
+            "files_read": reads,
+        }
+
+    def _context_skills(self, engagement_id: str | None) -> tuple[list[dict[str, Any]], list[str]]:
+        """``GET /l1/context``'s ``skills`` for *engagement_id* (section 8.1): its worker
+        plugin as the launcher hashes it now, or nothing and what differs from its record."""
+        if engagement_id is None:
+            return [], []
+        record = self._plugin_record(engagement_id)
+        if record is None:
+            return [], []
+        _, problems = compare_installation(
+            Path(record.plugin_dir), SkillAgent.CLAUDE, record.entry()
+        )
+        if problems:
+            return [], problems[:MAX_SKILL_PROBLEMS]
+        return [record.entry().to_dict()], []
+
     # --- start (section 8.2 step 2) --------------------------------------------------------------
 
     def _begin_start(
@@ -2303,10 +2922,16 @@ class LauncherService:
                 ErrorCode.SESSION_UNAVAILABLE.value,
                 {"message": f"session {grant.session_id} has no transcript"},
             )
+        try:
+            plugin = self._launch_plugin(grant)
+        except DecisionCheckError as exc:
+            return refused(exc.code.value, {"message": exc.message})
         prepared: _Prepared | None = None
         if grant.is_activation:
             try:
-                prepared = self._prepare_activation(row, grant, transcript, self._run_user.home)
+                prepared = self._prepare_activation(
+                    row, grant, transcript, self._run_user.home, plugin
+                )
             except DecisionCheckError as exc:
                 return refused(exc.code.value, {"message": exc.message})
         reached = self._time.reached(
@@ -2327,21 +2952,30 @@ class LauncherService:
             control_token=control_token,
             basis=basis,
             run_uid=self._run_user.uid,
+            plugin=plugin,
         )
         if prepared is not None:
             run.context = prepared.context
             run.derivation = prepared.derivation
             run.system_prompt = prepared.system_prompt
             run.trusted = prepared.trusted
+        if plugin is not None and not grant.fresh_session:
+            with contextlib.suppress(OSError):
+                run.transcript_offset = transcript.stat().st_size
         now = utc_now()
-        document = {
-            **row.document,
-            "start": {
-                "command_id": command.command_id,
-                "requested_at": format_time(now),
-                "basis": basis,
-            },
+        start: dict[str, Any] = {
+            "command_id": command.command_id,
+            "requested_at": format_time(now),
+            "basis": basis,
         }
+        if plugin is not None:
+            start["worker_plugin"] = {
+                "install_id": plugin.record.install_id,
+                "revision": plugin.record.revision,
+                "scope": plugin.record.scope.value,
+                "plugin_dir": plugin.record.plugin_dir,
+            }
+        document = {**row.document, "start": start}
 
         def effect() -> None:
             with store.transaction():
@@ -2386,10 +3020,16 @@ class LauncherService:
         }
 
     def _prepare_activation(
-        self, row: ObjectRow, grant: DispatchGrant, transcript: Path, home: Path
+        self,
+        row: ObjectRow,
+        grant: DispatchGrant,
+        transcript: Path,
+        home: Path,
+        plugin: _LaunchPlugin | None = None,
     ) -> _Prepared:
         """Section 6.4's steps before an activation's launch: your signed context from the bytes
-        the dispatch was opened with, the derivation, no shadowed name, nothing that would load
+        the dispatch was opened with, its skills exactly the worker plugin the run carries (R2,
+        :func:`_check_signed_skill`), the derivation, no shadowed name, nothing that would load
         unsigned, the signed pieces as one launch argument, and for an existing target its
         transcript at the signed history, the launcher's latest trusted head. Raises
         :class:`DecisionCheckError` with the refusal's code."""
@@ -2402,6 +3042,7 @@ class LauncherService:
             raise DecisionCheckError(ErrorCode.DECISION_INVALID, f"{exc}") from None
         if context is None:
             raise DecisionCheckError(ErrorCode.DECISION_INVALID, "the decision signs no context")
+        _check_signed_skill(context, None if plugin is None else plugin.record)
         derivation = context_inspector.derive(self.config.project_root, home)
         shadowed = context_inspector.shadowed(derivation, context)
         if shadowed:
@@ -2428,10 +3069,15 @@ class LauncherService:
         return _Prepared(context, derivation, text, trusted)
 
     def launch_argv(
-        self, grant: DispatchGrant, directory: LaunchDirectory, system_prompt: str | None = None
+        self,
+        grant: DispatchGrant,
+        directory: LaunchDirectory,
+        system_prompt: str | None = None,
+        plugin_dir: str | None = None,
     ) -> tuple[str, ...]:
         """Section 8.2 step 2's argument vector, through the per-launch link; an activation's
-        signed instruction pieces as ``--append-system-prompt``."""
+        signed instruction pieces as ``--append-system-prompt``, and the worker plugin the run
+        carries as ``--plugin-dir`` (R2 section 8.1)."""
         session = (
             ("--session-id", grant.session_id)
             if grant.fresh_session
@@ -2446,14 +3092,18 @@ class LauncherService:
             *LAUNCH_ARGS,
             str(self.config.mcp_config_path),
             *(() if system_prompt is None else ("--append-system-prompt", system_prompt)),
+            *(() if plugin_dir is None else ("--plugin-dir", plugin_dir)),
             *session,
         )
 
-    def launch_rules(self, directory: LaunchDirectory, home: Path) -> LandlockRules:
+    def launch_rules(
+        self, directory: LaunchDirectory, home: Path, plugin_dir: str | None = None
+    ) -> LandlockRules:
         """The launch's Landlock ruleset (section 5.7): execute the per-launch link, the
         forwarding programs, the interpreter they need and its loader; write the project tree
         and the run user's session state; read those, the binary's directory, the release
-        copy, the read-only configuration and the system's libraries."""
+        copy, the read-only configuration, the system's libraries and the worker plugin the
+        run carries (R2 section 8.1)."""
         interpreters = list(interpreter_paths(sys.executable))
         prefixes = [Path(sys.base_prefix).resolve()]
         script = script_interpreter(self.config.claude_bin)
@@ -2468,6 +3118,7 @@ class LauncherService:
             self.config.claude_bin.resolve().parent,
             self.config.mcp_config_path,
             self.config.managed_settings_path,
+            *(() if plugin_dir is None else (Path(plugin_dir),)),
         ]
         if resolver.is_symlink():
             read.append(resolver.resolve().parent)
@@ -2495,12 +3146,13 @@ class LauncherService:
             run.cgroup_rel = _cgroup_relative(cgroup.path)
             directory = owner.prepare(grant.dispatch_id, self.config.claude_bin)
             run.directory = directory
+            plugin_dir = None if run.plugin is None else run.plugin.record.plugin_dir
             plan = LaunchPlan(
                 grant.dispatch_id,
-                self.launch_argv(grant, directory, run.system_prompt),
+                self.launch_argv(grant, directory, run.system_prompt, plugin_dir),
                 self.launch_environment(run, directory),
                 self.config.project_root,
-                self.launch_rules(directory, run_user.home),
+                self.launch_rules(directory, run_user.home, plugin_dir),
                 run_user,
                 cgroup,
             )
@@ -2788,7 +3440,16 @@ class LauncherService:
                 return
             run.finishing = True
         outcome = self._outcome(run, ended)
-        self._update_row(run, state=STATE_ENDED, outcome=outcome)
+        try:
+            evidence = self._skill_evidence(run)
+        except Exception:  # the evidence never keeps a run from ending
+            self.log.exception("the worker skill's evidence of %s failed", run.dispatch_id)
+            evidence = None
+        if evidence is None:
+            self._update_row(run, state=STATE_ENDED, outcome=outcome)
+        else:
+            self._update_row(run, state=STATE_ENDED, outcome=outcome, worker_skill=evidence)
+            self._note(run, "skill_evidence", evidence)
         self._after_turn(run, outcome, ended)
         self._note(
             run,
@@ -3180,8 +3841,13 @@ class LauncherService:
         with run.lock:
             verdict = run.gate.release_check(call.payload, self._release_facts(run), peer_ok=True)
             if verdict.passed and verdict.prompt_id is not None:
-                run.tracker.mark_released(verdict.prompt_id)
-            elif not verdict.passed and run.grant.is_activation:
+                problem = self._bind_released_session(run)
+                if problem is None:
+                    run.tracker.mark_released(verdict.prompt_id)
+                else:
+                    # Never released unbound: the release is withdrawn and refused as any other.
+                    verdict = run.gate.withdraw_release(verdict, problem)
+            if not verdict.passed and run.grant.is_activation:
                 # The refusal's code closes the activation (section 8.4 step 4).
                 run.fail(_refusal_code(run, verdict), f"The prompt was refused: {verdict.reason}.")
             kind = "prompt_released" if verdict.passed else "prompt_refused"
@@ -3221,7 +3887,11 @@ class LauncherService:
         found.extend(context_inspector.loaded_problems(run.gate.loaded, context))
         if run.gate.loaded_dropped:
             found.append("the session reported more instruction files than the launcher keeps")
-        found.extend(context_inspector.init_problems(run.tracker.init_lists, derivation, context))
+        found.extend(
+            context_inspector.init_problems(
+                run.tracker.init_lists, derivation, context, run.gate.plugin_dir
+            )
+        )
         if run.context_refused is not None:
             found.append(run.context_refused)
         return found
@@ -3257,7 +3927,9 @@ class LauncherService:
             released = run.gate.released is not None
             if context is None or derivation is None:
                 return
-            problems = context_inspector.init_problems(run.tracker.init_lists, derivation, context)
+            problems = context_inspector.init_problems(
+                run.tracker.init_lists, derivation, context, run.gate.plugin_dir
+            )
         if problems and released:
             self._context_after_release(run, problems[0])
 
@@ -3913,10 +4585,14 @@ class LauncherService:
             "last_sequence": store.last_record_sequence(),
         }
 
-    def context_document(self, session_id: str | None, *, as_is: bool = False) -> dict[str, Any]:
+    def context_document(
+        self, session_id: str | None, *, as_is: bool = False, engagement_id: str | None = None
+    ) -> dict[str, Any]:
         """What a session would load beyond the brief and Claude Code's own system prompt,
         and, for an existing session, its history head (section 6.4); *as_is*, the head of
-        its transcript as it is, for an adoption's document (:meth:`_session_as_is`)."""
+        its transcript as it is, for an adoption's document (:meth:`_session_as_is`). With
+        *engagement_id*, its worker plugin's entry as hashed now (``skills``) or what differs
+        from its record (``skill_problems``; R2 section 8.1)."""
         session: dict[str, Any] | None = None
         if session_id is not None and as_is:
             session = self._session_as_is(session_id)
@@ -3939,13 +4615,15 @@ class LauncherService:
         except ValueError:
             home = None
         derivation = context_inspector.derive(self.config.project_root, home)
+        skills, skill_problems = self._context_skills(engagement_id)
         return {
             "boot_ns": self._boot(),
             "claude_code": self._claude_code,
             "builtin_tools_sha256": builtin,
             "instructions": [piece.to_dict() for piece in derivation.pieces],
             "derivation": derivation.to_dict(),
-            "skills": [],
+            "skills": skills,
+            "skill_problems": skill_problems,
             "mcp_servers": [],
             "agents": [],
             "output_style": "default",
@@ -4615,6 +5293,82 @@ def adoption_problem(
 def _refused(command: LauncherCommand, code: ErrorCode, message: str) -> CommandReceipt:
     """A refusal receipt with the code as its reason."""
     return _receipt(command, ReceiptState.REFUSED, code.value, {"message": message})
+
+
+def _load_worker_skill() -> tuple[SkillSource | None, str | None]:
+    """The worker skill's sources in the release copy the launcher runs from (R2 section 8.1),
+    or why they cannot be rendered."""
+    try:
+        return load_source(WORKER_SKILL), None
+    except InstallationError as exc:
+        return None, exc.message
+
+
+def _plugin_of(row: ObjectRow | None) -> WorkerPlugin | None:
+    """The worker plugin a ``plugin`` record holds; ``None`` for none or for a record that
+    cannot be read (logged)."""
+    if row is None:
+        return None
+    try:
+        return WorkerPlugin.from_dict(row.document.get("plugin"))
+    except ValueError:
+        LOG.warning("the plugin record of engagement %s cannot be read", row.object_id)
+        return None
+
+
+def _bound_plugin(session_id: str, row: ObjectRow | None) -> tuple[SkillEntry, str] | None:
+    """The worker plugin a session's activation released with (``session_skill``): its signed
+    entry and directory; ``None`` when the session has no binding (scope ``off``, or released
+    before R2) or its activation carried none. A binding that names a plugin and cannot be read
+    raises :class:`DecisionCheckError` (``skill_files_changed``): nothing is launched on it."""
+    if row is None or row.document.get("install_id") is None:
+        return None
+    try:
+        entry = SkillEntry.from_dict(row.document.get("entry"))
+        plugin_dir = row.document.get("plugin_dir")
+        if not isinstance(plugin_dir, str) or not plugin_dir:
+            raise ValueError("plugin_dir must be a non-empty string")
+    except ValueError as exc:
+        raise DecisionCheckError(
+            ErrorCode.SKILL_FILES_CHANGED,
+            f"session {session_id}'s worker skill binding cannot be read ({exc}); a new "
+            "decision selecting the session binds it again",
+        ) from None
+    return entry, plugin_dir
+
+
+def _check_signed_skill(context: DecisionContext, plugin: WorkerPlugin | None) -> None:
+    """An activation's signed ``context.skills`` against the worker plugin the run would carry
+    (R2 section 8.1): exactly that plugin's entry, or nothing when none applies. Raises
+    :class:`DecisionCheckError`: ``context_changed`` for a plugin that would load unsigned or a
+    signed skill nothing would load, ``skill_files_changed`` for another installation."""
+    skills = context.skills
+    if plugin is None:
+        if skills:
+            raise DecisionCheckError(
+                ErrorCode.CONTEXT_CHANGED,
+                f"the decision signs the skill install id {skills[0].install_id}, and no worker "
+                "plugin of the engagement applies",
+            )
+        return
+    if not skills:
+        raise DecisionCheckError(
+            ErrorCode.CONTEXT_CHANGED,
+            f"the engagement's worker plugin (install id {plugin.install_id}) would load and is "
+            "not signed",
+        )
+    if len(skills) > 1:
+        raise DecisionCheckError(
+            ErrorCode.CONTEXT_CHANGED,
+            f"the decision signs {len(skills)} skills; only the engagement's worker skill loads",
+        )
+    if skills[0] != plugin.entry():
+        raise DecisionCheckError(
+            ErrorCode.SKILL_FILES_CHANGED,
+            f"the decision signs the worker skill install id {skills[0].install_id} (revision "
+            f"{skills[0].revision}); the engagement's plugin is install id {plugin.install_id} "
+            f"(revision {plugin.revision})",
+        )
 
 
 def _receipt(
