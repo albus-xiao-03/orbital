@@ -15,7 +15,9 @@
   stream: process facts, gate events and admission records.
 - ``GET /l1/context?session=``: the effective context the launcher derives, for section 6.4's
   document, and a session's history head (with ``as_is=1`` the head of its transcript as it
-  is, read without recording, for an adoption's document, section 8.4 step 8).
+  is, read without recording, for an adoption's document, section 8.4 step 8). With
+  ``engagement=`` (R2 section 8.1) it lists that engagement's worker plugin as the launcher
+  hashes it now (``skills``), or what differs from its record (``skill_problems``).
 
 Every answer carries the launcher's boot-clock time ``boot_ns``; every lease and command from
 the host carries its clock stamp, from which the launcher keeps its time bound (D29).
@@ -94,7 +96,7 @@ class LauncherApi(Protocol):
     ) -> dict[str, Any]: ...
 
     def context_document(
-        self, session_id: str | None, *, as_is: bool = False
+        self, session_id: str | None, *, as_is: bool = False, engagement_id: str | None = None
     ) -> dict[str, Any]: ...
 
     def test_session(self, document: Mapping[str, Any]) -> dict[str, Any]: ...
@@ -154,7 +156,10 @@ class ControlRequestHandler(JsonRequestHandler):
             self.require_method(request, "GET")
             session = _optional_id(request, "session")
             as_is = _flag(request, "as_is")
-            return Reply(200, launcher.context_document(session, as_is=as_is))
+            engagement = _optional_id(request, "engagement")
+            return Reply(
+                200, launcher.context_document(session, as_is=as_is, engagement_id=engagement)
+            )
         if path == LAUNCHER_TEST_SESSION_PATH:
             self.require_method(request, "POST")
             return Reply(200, launcher.test_session(request.json()))
