@@ -30,7 +30,7 @@ from orbital_core.bridges.models.time_bound import (
 )
 from orbital_core.bridges.utils import SERVICE_NAME
 
-RELEASE = "R1a"
+RELEASE = "R2"
 EXECUTOR_SERVICE = "orbital-executor"
 # A step of the wall clock, or the boot and monotonic clocks diverging, by more than this
 # between two samples invalidates the time bound (section 6.6).
