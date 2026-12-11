@@ -4,15 +4,27 @@ This file belongs to the `orbital-coordinator` skill. Its digest and size are re
 
 ## Next actions
 
-The table below is machine-readable. Each outcome names a command, its exit code and, for `skills check`, the `result` its last line prints; `next` is your next action:
+The table below is machine-readable.
+
+- `outcomes` says what to do after a command. Take the entries with the command you ran (`delegate --print-delimiter` for that form of it; `delegate` for a resend too) and its exit status (`exit`). An entry that names a `code` applies when the last line printed with an `error` carries that `code`; for `skills check`, an entry that names a `result` applies when its last line prints that `result`. An entry that also names `after` applies only right after that outcome for the same task, and is chosen over the same entry without `after`; in `after`, `delegate --resend` is a resend and `delegate` a submission without `--resend`. When no such entry applies, the entry that names neither applies.
+- `states` says what a task record or a request means, wherever you read one: a task by its `status` and its `error`'s `code`, a request by its `state` (`superseded`: a request in `pending` whose `superseded_decision_ids` is not empty). The same rule picks the entry.
+
+`next` is your next action:
 
 - `run_selection`: run `orbital-bridge selection` next;
 - `report`: report the result to the user;
+- `continue`: go on with the next step of the `SKILL.md` section you are following;
+- `read_task`: run `orbital-bridge task TASK_ID`, with the task id the first line printed, and look its outcome up here;
+- `wait_then_read_task`: run `orbital-bridge task TASK_ID --max-wait 25`, again each time it exits 6, and look its outcome up here;
+- `resend`: run this task's submission again: the same command, unchanged, with `--resend` added after the task id, and the same brief on standard input; look its outcome up here;
+- `stop_and_ask`: stop, and do what the Selection changed section of `SKILL.md` says: read the selection, tell the user what changed, ask what to do with the brief, and do nothing with it until the user answers;
 - `stop_and_report`: report the outcome, with everything the command printed about it, and do nothing more for this request until the user answers.
+
+`say` tells you what the outcome means and what to tell the user. Nothing here makes you submit a brief by yourself: `resend` sends the same brief again under the same task id, checked against its retry record, once, and only after the host service said that it never received it.
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "skill": "orbital-coordinator",
   "outcomes": [
     {
@@ -77,6 +89,443 @@ The table below is machine-readable. Each outcome names a command, its exit code
       "exit": 5,
       "next": "stop_and_report",
       "say": "The host service refused the request: report the refusal code printed."
+    },
+    {
+      "command": "delegate --print-delimiter",
+      "exit": 0,
+      "next": "continue",
+      "say": "Use the delimiter, task id, session and revision it printed in the submission, exactly as printed."
+    },
+    {
+      "command": "delegate --print-delimiter",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error: report the error printed. Nothing was read or sent."
+    },
+    {
+      "command": "delegate --print-delimiter",
+      "exit": 4,
+      "next": "stop_and_report",
+      "say": "ORBITAL's host service could not be reached: the selection is unknown, so nothing can be submitted for it."
+    },
+    {
+      "command": "delegate --print-delimiter",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused the request: report the refusal code printed. Nothing was submitted."
+    },
+    {
+      "command": "delegate",
+      "exit": 0,
+      "next": "report",
+      "say": "The task settled and Claude Code reported that it finished: report the result as the Result section of `SKILL.md` says."
+    },
+    {
+      "command": "delegate",
+      "exit": 1,
+      "next": "report",
+      "say": "The task failed: report its error code and message, and the result as the Result section of `SKILL.md` says."
+    },
+    {
+      "command": "delegate",
+      "exit": 1,
+      "code": "not_started",
+      "next": "report",
+      "say": "Nothing was started for the task (`host_restarted` in the message: the host service restarted before the task started). Report it. Whether to submit the brief again is the user's call: never resubmit it by yourself."
+    },
+    {
+      "command": "delegate",
+      "exit": 3,
+      "next": "report",
+      "say": "The task ran out of time, as the Claude side confirmed: report it, and the result as the Result section of `SKILL.md` says."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "stale_selection",
+      "next": "stop_and_ask",
+      "say": "The task was taken in, then closed before it started because the selection had changed: nothing ran."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "authority_revoked",
+      "next": "stop_and_ask",
+      "say": "The authority the task was submitted under no longer holds (the coordinator credential was rotated, or the engagement was closed): nothing runs for this brief."
+    },
+    {
+      "command": "delegate",
+      "exit": 6,
+      "next": "wait_then_read_task",
+      "say": "The task was taken in, and Claude is working on it or about to."
+    },
+    {
+      "command": "delegate",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error, or retry records that cannot be used: report the error printed. Nothing was sent."
+    },
+    {
+      "command": "delegate",
+      "exit": 2,
+      "code": "resend_mismatch",
+      "next": "stop_and_report",
+      "say": "The resend differs from what was first submitted under this task id (the message names what differs), or no retry record of the task is left: nothing was sent. Never change the brief to make it match, and never submit it under a new task id by yourself."
+    },
+    {
+      "command": "delegate",
+      "exit": 4,
+      "next": "read_task",
+      "say": "The outcome is unknown: the brief may or may not have reached the host service. Never write a new brief and never take a new task id."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused the task, or closed it before it started: report the code and message printed. Nothing runs for this brief; never resubmit it by yourself."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "server_busy",
+      "next": "stop_and_report",
+      "say": "Claude's selected session is busy (the reason printed: `working`, `draining`, `activating` or `transition_pending`), so the task was not taken in and nothing runs for this brief. Work already running goes on, and a task you submitted earlier can still be read by its id. Never resubmit this brief by yourself, under this task id or another: tell the user it was not sent, and submit it again only when the user says so."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "task_id_conflict",
+      "next": "stop_and_report",
+      "say": "This task id was already used with another brief or other options: nothing new runs. Report it; never submit the brief under another task id by yourself."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "no_selection",
+      "next": "stop_and_report",
+      "say": "No Claude session is selected for the engagement: report it. Only the user selects a session."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "selection_held",
+      "next": "stop_and_report",
+      "say": "A hold stops new tasks on the selected session: report it, with the message printed. Nothing runs for this brief."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "attestation_missing",
+      "next": "stop_and_report",
+      "say": "The host service found no attestation of this command: it was not run in the form the Submit once section of `SKILL.md` shows, or not from this conversation. Report it; nothing runs for this brief."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "invalid_request",
+      "next": "stop_and_report",
+      "say": "The host service found the submission invalid (an engagement bound to this conversation needs the task id, the session and the revision on every submission): report the message printed. Nothing runs for this brief."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "payload_too_large",
+      "next": "stop_and_report",
+      "say": "The brief is larger than the host service takes: nothing was sent. Report it; shortening the brief is the user's call."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "storage_unavailable",
+      "next": "stop_and_report",
+      "say": "A part of ORBITAL the task needs is unavailable (the code names which), so the task was not taken in. Report it; never resubmit it by yourself."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "launcher_unreachable",
+      "next": "stop_and_report",
+      "say": "A part of ORBITAL the task needs is unavailable (the code names which), so the task was not taken in. Report it; never resubmit it by yourself."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "executor_unreachable",
+      "next": "stop_and_report",
+      "say": "A part of ORBITAL the task needs is unavailable (the code names which), so the task was not taken in. Report it; never resubmit it by yourself."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "relay_unreachable",
+      "next": "stop_and_report",
+      "say": "A part of ORBITAL the task needs is unavailable (the code names which), so the task was not taken in. Report it; never resubmit it by yourself."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "capability_missing",
+      "next": "stop_and_report",
+      "say": "ORBITAL's host service lacks a capability this command needs (the message names it): nothing was sent. Report it."
+    },
+    {
+      "command": "delegate",
+      "exit": 7,
+      "code": "stale_selection",
+      "next": "stop_and_ask",
+      "say": "The selection changed after the user authorized this brief for it: nothing was sent to Claude, and nothing runs anywhere."
+    },
+    {
+      "command": "delegate",
+      "exit": 7,
+      "code": "resend_stale",
+      "next": "stop_and_ask",
+      "say": "This task was already refused for a changed selection, and a resend never retargets: nothing was sent."
+    },
+    {
+      "command": "task",
+      "exit": 0,
+      "next": "report",
+      "say": "The task settled and Claude Code reported that it finished: report the result as the Result section of `SKILL.md` says."
+    },
+    {
+      "command": "task",
+      "exit": 1,
+      "next": "report",
+      "say": "The task failed: report its error code and message, and the result as the Result section of `SKILL.md` says."
+    },
+    {
+      "command": "task",
+      "exit": 1,
+      "code": "not_started",
+      "next": "report",
+      "say": "Nothing was started for the task (`host_restarted` in the message: the host service restarted before the task started). Report it. Whether to submit the brief again is the user's call: never resubmit it by yourself."
+    },
+    {
+      "command": "task",
+      "exit": 3,
+      "next": "report",
+      "say": "The task ran out of time, as the Claude side confirmed: report it, and the result as the Result section of `SKILL.md` says."
+    },
+    {
+      "command": "task",
+      "exit": 5,
+      "code": "stale_selection",
+      "next": "stop_and_ask",
+      "say": "The task was taken in, then closed before it started because the selection had changed: nothing ran."
+    },
+    {
+      "command": "task",
+      "exit": 5,
+      "code": "authority_revoked",
+      "next": "stop_and_ask",
+      "say": "The authority the task was submitted under no longer holds (the coordinator credential was rotated, or the engagement was closed): nothing runs for this brief."
+    },
+    {
+      "command": "task",
+      "exit": 6,
+      "next": "wait_then_read_task",
+      "say": "The task was taken in, and Claude is working on it or about to."
+    },
+    {
+      "command": "task",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error: report the error printed. Nothing was read."
+    },
+    {
+      "command": "task",
+      "exit": 4,
+      "next": "stop_and_report",
+      "say": "ORBITAL's host service could not be reached, or its answer did not verify: the task's outcome is still unknown. Keep the task id, never write a new brief, and read the task again when the user asks."
+    },
+    {
+      "command": "task",
+      "exit": 4,
+      "code": "outcome_unknown",
+      "next": "stop_and_report",
+      "say": "The host service could not establish the task's outcome: the brief may have reached Claude, and whether it ran is unknown. Report it, with its error message, and keep the task id. Never resubmit the brief by yourself."
+    },
+    {
+      "command": "task",
+      "exit": 4,
+      "code": "unknown_task",
+      "after": {
+        "command": "delegate",
+        "exit": 4
+      },
+      "next": "resend",
+      "say": "The host service never received the task: submit the same brief again under the same task id, as a resend."
+    },
+    {
+      "command": "task",
+      "exit": 4,
+      "code": "unknown_task",
+      "after": {
+        "command": "delegate --resend",
+        "exit": 4
+      },
+      "next": "stop_and_report",
+      "say": "The host service still has no task with this id after the resend: the brief has not reached it. Report it, with the task id; whether to try again is the user's call. Never resend again, and never submit the brief under a new task id by yourself."
+    },
+    {
+      "command": "task",
+      "exit": 4,
+      "code": "unknown_task",
+      "next": "stop_and_report",
+      "say": "The host service has no task with this id: report it. Never submit a brief for it by yourself."
+    },
+    {
+      "command": "task",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused the read, or closed the task before it started: report the code and message printed. Nothing runs for this brief; never resubmit it by yourself."
+    },
+    {
+      "command": "task",
+      "exit": 5,
+      "code": "selection_held",
+      "next": "stop_and_report",
+      "say": "The task was closed before it started because a hold was opened: nothing ran. Report it, with the message printed."
+    }
+  ],
+  "states": [
+    {
+      "of": "task",
+      "status": "running",
+      "next": "wait_then_read_task",
+      "say": "Claude is working on the task."
+    },
+    {
+      "of": "task",
+      "status": "succeeded",
+      "next": "report",
+      "say": "Claude Code reported that it finished: report the result as the Result section of `SKILL.md` says. `succeeded` is not proof."
+    },
+    {
+      "of": "task",
+      "status": "failed",
+      "next": "report",
+      "say": "Report the error code and message, and the result as the Result section of `SKILL.md` says."
+    },
+    {
+      "of": "task",
+      "status": "failed",
+      "code": "not_started",
+      "next": "report",
+      "say": "Nothing was started for the task (`host_restarted` in the message: the host service restarted before the task started). Report it. Whether to submit the brief again is the user's call: never resubmit it by yourself."
+    },
+    {
+      "of": "task",
+      "status": "timed_out",
+      "next": "report",
+      "say": "The task ran out of time, as the Claude side confirmed: report it, and the result as the Result section of `SKILL.md` says."
+    },
+    {
+      "of": "task",
+      "status": "communication_error",
+      "next": "stop_and_report",
+      "say": "The host service could not establish the task's outcome: the brief may have reached Claude, and whether it ran is unknown. Report it, with its error message, and keep the task id. Never resubmit the brief by yourself."
+    },
+    {
+      "of": "task",
+      "status": "rejected",
+      "next": "stop_and_report",
+      "say": "The task was closed before it started: report the code and message. Nothing ran; never resubmit it by yourself."
+    },
+    {
+      "of": "task",
+      "status": "rejected",
+      "code": "stale_selection",
+      "next": "stop_and_ask",
+      "say": "The task was taken in, then closed before it started because the selection had changed: nothing ran."
+    },
+    {
+      "of": "task",
+      "status": "rejected",
+      "code": "authority_revoked",
+      "next": "stop_and_ask",
+      "say": "The authority the task was submitted under no longer holds (the coordinator credential was rotated, or the engagement was closed): nothing runs for this brief."
+    },
+    {
+      "of": "task",
+      "status": "rejected",
+      "code": "selection_held",
+      "next": "stop_and_report",
+      "say": "The task was closed before it started because a hold was opened: nothing ran. Report it, with the message."
+    },
+    {
+      "of": "request",
+      "state": "pending",
+      "next": "report",
+      "say": "The request waits for the user's decision: report it."
+    },
+    {
+      "of": "request",
+      "state": "pending",
+      "superseded": true,
+      "next": "stop_and_report",
+      "say": "A restart of the host service superseded the user's decision, and the request waits for a decision again: tell the user, and wait for their new decision."
+    },
+    {
+      "of": "request",
+      "state": "approved",
+      "next": "report",
+      "say": "The user approved: report the signed cutoff, and that the first task starts only when the current work has ended, with the time then left."
+    },
+    {
+      "of": "request",
+      "state": "applied",
+      "next": "report",
+      "say": "The change was made: report the selection it produced."
+    },
+    {
+      "of": "request",
+      "state": "failed",
+      "next": "stop_and_report",
+      "say": "The activation was refused (the skill or the context changed after the user approved, or the time ran out: a new decision is needed), or it was aborted or left uncertain: report the selection and whether the brief may have reached the new session, from its delivery (`not_released`; `provider_error`, which means it reached the provider and failed; or `unknown`). Never resubmit the brief by yourself."
+    },
+    {
+      "of": "request",
+      "state": "denied",
+      "next": "report",
+      "say": "The user denied the request: keep the current context, and never submit the proposed work."
+    },
+    {
+      "of": "request",
+      "state": "expired",
+      "next": "report",
+      "say": "No decision came in time: report it. A new request needs the user's instruction."
+    },
+    {
+      "of": "request",
+      "state": "stale",
+      "next": "report",
+      "say": "The selection changed before the decision: report it. A new request needs the user's instruction."
+    },
+    {
+      "of": "request",
+      "state": "withdrawn",
+      "next": "report",
+      "say": "The request was withdrawn: report it."
+    },
+    {
+      "of": "request",
+      "state": "cancelled",
+      "next": "report",
+      "say": "The request was cancelled: report it."
+    },
+    {
+      "of": "request",
+      "state": "cutoff_passed",
+      "next": "report",
+      "say": "The signed cutoff passed before the earlier work ended, so the change was not made: report it, and never resubmit the brief to restart the clock. A new request needs a new decision of the user."
+    },
+    {
+      "of": "request",
+      "state": "unknown",
+      "next": "report",
+      "say": "The request was closed after a restore of the host service's store: its first task may already have run. Report it, and make a new request only on the user's instruction."
     }
   ]
 }
