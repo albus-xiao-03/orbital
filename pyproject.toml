@@ -30,6 +30,9 @@ where = ["."]
 include = ["orbital_core", "orbital_core.*"]
 namespaces = false
 
+[tool.setuptools.package-data]
+"orbital_core.bridges" = ["skills/*/*.md"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
