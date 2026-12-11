@@ -30,6 +30,7 @@ from orbital_core.bridges.models.engagement import Engagement
 from orbital_core.bridges.models.recovery_hold import RecoveryHold
 from orbital_core.bridges.models.selection_transition import SelectionTransition
 from orbital_core.bridges.models.session_request import SessionRequest
+from orbital_core.bridges.models.skill_installation import SkillAgent, SkillInstallation
 from orbital_core.bridges.models.task_record import TaskRecord, TerminationState
 from orbital_core.bridges.models.utils import format_time, new_id, parse_time, utc_now
 from orbital_core.host.store_schema import migrate
@@ -1037,6 +1038,76 @@ class AuthorityStore:
             (outcome,),
         )
         return [_extension_row(row) for row in rows]
+
+    # --- skill installations (R2 sections 7.1 and 8.1) -----------------------------------
+
+    def put_skill_installation(self, installation: SkillInstallation) -> None:
+        """Record a registration, or its later state; the store keeps one active worker
+        registration per engagement, one active path per agent and one active install id per
+        engagement (``StoreIntegrityError`` at the commit otherwise)."""
+        self._execute(
+            "INSERT INTO skill_installations (registration_id, engagement_id, agent, install_id, "
+            "path, is_active, registered_at, document) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (registration_id) DO UPDATE SET is_active = excluded.is_active, "
+            "document = excluded.document",
+            (
+                installation.registration_id,
+                installation.engagement_id,
+                installation.agent.value,
+                installation.install_id,
+                installation.path,
+                int(installation.is_active),
+                format_time(installation.registered_at),
+                _dump(installation.to_dict()),
+            ),
+        )
+
+    def skill_installation(self, registration_id: str) -> SkillInstallation | None:
+        row = self._one(
+            "SELECT document FROM skill_installations WHERE registration_id = ?",
+            (registration_id,),
+        )
+        return None if row is None else SkillInstallation.from_dict(_load(row[0]))
+
+    def skill_installations(
+        self, engagement_id: str, *, active_only: bool = False
+    ) -> list[SkillInstallation]:
+        """*engagement_id*'s registrations, oldest first; only the active ones if asked."""
+        clause = " AND is_active = 1" if active_only else ""
+        rows = self._all(
+            "SELECT document FROM skill_installations WHERE engagement_id = ?"  # noqa: S608 - the clause is a constant of this method
+            f"{clause} ORDER BY julianday(registered_at), rowid",
+            (engagement_id,),
+        )
+        return [SkillInstallation.from_dict(_load(row[0])) for row in rows]
+
+    def active_worker_installation(self, engagement_id: str) -> SkillInstallation | None:
+        """*engagement_id*'s one active worker skill registration, if any."""
+        return self._active_installation(
+            "engagement_id = ? AND agent = ?", (engagement_id, SkillAgent.CLAUDE.value)
+        )
+
+    def active_installation_at(self, agent: SkillAgent, path: str) -> SkillInstallation | None:
+        """The active registration of *agent*'s skill at *path*, of any engagement."""
+        return self._active_installation("agent = ? AND path = ?", (agent.value, path))
+
+    def active_installation_of(
+        self, engagement_id: str, install_id: str
+    ) -> SkillInstallation | None:
+        """*engagement_id*'s active registration of *install_id*, if any."""
+        return self._active_installation(
+            "engagement_id = ? AND install_id = ?", (engagement_id, install_id)
+        )
+
+    def _active_installation(
+        self, clause: str, parameters: tuple[Any, ...]
+    ) -> SkillInstallation | None:
+        row = self._one(
+            "SELECT document FROM skill_installations WHERE is_active = 1 AND "  # noqa: S608 - the clause is a constant of this module
+            f"{clause}",
+            parameters,
+        )
+        return None if row is None else SkillInstallation.from_dict(_load(row[0]))
 
     # --- links and commands --------------------------------------------------------------
 
