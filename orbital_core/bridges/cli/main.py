@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 from orbital_core.bridges.cli.delegate_command import DelegateCommand
 from orbital_core.bridges.cli.ping_command import PingCommand
 from orbital_core.bridges.cli.propose_command import ProposeCommand
+from orbital_core.bridges.cli.retries_command import RetriesCommand
 from orbital_core.bridges.cli.selection_command import SelectionCommand
 from orbital_core.bridges.cli.serve_command import ServeCommand
 from orbital_core.bridges.cli.skills_command import SkillsCommand
@@ -24,9 +25,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="orbital-bridge",
         description=(
             "Network bridge that delegates tasks to Claude Code: R1's submit and wait, and "
-            "the Codex-side delegate, task, selection, propose and skills. Results are "
-            "printed as JSON on stdout (delegate and propose print NDJSON, the task or "
-            "request id first; skills prints NDJSON); logs go to stderr."
+            "the Codex-side delegate, task, selection, propose, skills and retries. Results "
+            "are printed as JSON on stdout (delegate and propose print NDJSON, the task or "
+            "request id first; skills and retries print NDJSON); logs go to stderr."
         ),
         epilog=EXIT_CODES_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -41,6 +42,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     SelectionCommand().configure(commands)
     ProposeCommand().configure(commands)
     SkillsCommand().configure(commands)
+    RetriesCommand().configure(commands)
     tokens = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(tokens)
     # The tokens after the program's name, as the shell passed them: delegate and propose
