@@ -7,9 +7,9 @@ the executor's user, and in this order:
 
 1. joins the command's cgroup, a leaf of the dispatch's cgroup that the executor's user owns,
    where one is given;
-2. changes to the tool user with the ``CAP_SETUID`` and ``CAP_SETGID`` the sandbox's
-   supervisor grants the executor (not when the tool user is the executor's own user, outside
-   the protected profile);
+2. changes to the tool user with the ``CAP_SETUID`` and ``CAP_SETGID`` of the executor's grant
+   (``CAP_SETUID``, ``CAP_SETGID`` and ``CAP_KILL``: S-LW as ``notes/R1a-amendment.md`` amends
+   it), except where the tool user is the executor's own user, outside the protected profile;
 3. clears its ambient capabilities and empties its other sets, so the command holds none;
 4. sets ``no_new_privs``, so nothing the command executes gains a privilege;
 5. sets ``PR_SET_PDEATHSIG`` to SIGKILL (a change of user clears it) and checks that its parent
@@ -342,8 +342,8 @@ def boot_id() -> str:
 
 
 def send_signal(pid: int, signal_number: int) -> str:
-    """Signal *pid*: ``sent``, ``gone`` (no such process) or ``denied`` (the kernel refused:
-    another user's process without ``CAP_KILL``)."""
+    """Signal *pid*: ``sent``, ``gone`` (no such process) or ``denied`` (the kernel refused
+    it: ``EPERM``)."""
     try:
         os.kill(pid, signal_number)
     except ProcessLookupError:
