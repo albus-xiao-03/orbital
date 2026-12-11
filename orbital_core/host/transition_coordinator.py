@@ -86,7 +86,11 @@ from orbital_core.host.authority_store import (
 )
 from orbital_core.host.authorization_epoch import AuthorizationEpoch, return_to_pending
 from orbital_core.host.executor_link import ExecutorLink
-from orbital_core.host.launcher_link import LauncherLink
+from orbital_core.host.launcher_link import (
+    LauncherLink,
+    grant_skill_fields,
+    intake_worker_skill,
+)
 from orbital_core.host.utils import (
     COMMAND_BUDGET_SECONDS,
     DISPATCH_POLL_SECONDS,
@@ -925,6 +929,11 @@ class TransitionCoordinator:
         deadline = first.execution_cutoff_at
         exec_token = secrets.token_urlsafe(TOKEN_BYTES)
         control_token = secrets.token_urlsafe(TOKEN_BYTES)
+        # R2: the first task's worker skill as a delegation's at intake (section 6.5), and its
+        # grant's worker skill fields (section 7.2); worker reports at their default.
+        facts = self._launcher.worker_skill
+        registered = self._store.active_worker_installation(transition.engagement_id)
+        worker_skill = intake_worker_skill(facts, registered)
         grant = DispatchGrant(
             dispatch_id=dispatch_id,
             task_id=first.task_id,
@@ -942,6 +951,7 @@ class TransitionCoordinator:
             context_sha256=context.digest(),
             decision=encode_base64(row.document),
             signature=row.signature,
+            **grant_skill_fields(facts, registered, worker_skill, worker_reports=True),
         )
         timeout = (
             request.execution_timeout_seconds
@@ -968,6 +978,9 @@ class TransitionCoordinator:
             credential_generation=None if engagement is None else engagement.credential_generation,
             dispatch_id=dispatch_id,
             deadline_at=deadline,
+            brief_bytes=len(data),
+            worker_skill=worker_skill,
+            worker_reports_enabled=True,
         )
         recorded = transition.advanced(TransitionEvent.SOURCE_ENDED, now, dispatch_id=dispatch_id)
         with self._store.transaction():
