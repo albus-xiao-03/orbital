@@ -12,7 +12,9 @@ the release check, the admission record and the outcome need:
   silence, a ``message_start`` before the release or of a subagent (``parent_tool_use_id``
   set), and any line naming another session never admit.
 - ``result``: the final record, kept whole in memory for the outcome; the record holds only
-  its subtype, flags, counts and the digest and size of its text.
+  its subtype, flags, counts and the digest and size of its text, and from R2 the executor
+  report's fields (R2 section 6.5; D10): ``terminal_reason``, ``duration_ms`` and the
+  permission denials counted by tool name, never a tool's input.
 - A provider error with no response: a ``result`` that reports an API error when no response
   started (delivery ``provider_error``).
 
@@ -29,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.executor_report import fold_denials
 
 MAX_LINE_BYTES = 32 * 1024 * 1024
 EXCERPT_CHARS = 1000
@@ -235,12 +238,18 @@ def init_summary(document: dict[str, Any]) -> dict[str, Any]:
 
 
 def result_summary(document: dict[str, Any]) -> dict[str, Any]:
-    """``result`` without its text: subtype, flags, counts, the text's digest and size."""
+    """``result`` without its text: subtype, flags, counts, the text's digest and size, and
+    the executor report's fields: ``terminal_reason``, ``duration_ms`` and
+    ``denials_by_tool`` (:func:`denials_by_tool`). ``permission_denials`` stays the count."""
     text = document.get("result")
     encoded = text.encode("utf-8") if isinstance(text, str) else None
     denials = document.get("permission_denials")
     errors = document.get("errors")
+    duration = _count(document.get("duration_ms"))
     return {
+        "terminal_reason": _short(document.get("terminal_reason")),
+        "duration_ms": None if duration is None or duration < 0 else duration,
+        "denials_by_tool": denials_by_tool(denials),
         "subtype": _short(document.get("subtype")),
         "is_error": document.get("is_error")
         if isinstance(document.get("is_error"), bool)
@@ -257,6 +266,20 @@ def result_summary(document: dict[str, Any]) -> dict[str, Any]:
         "permission_denials": len(denials) if isinstance(denials, list) else None,
         "errors": len(errors) if isinstance(errors, list) else None,
     }
+
+
+def denials_by_tool(denials: object) -> list[dict[str, Any]] | None:
+    """A ``result``'s ``permission_denials`` counted by tool name (R2 D10): ``[{"tool_name",
+    "count"}]`` as :func:`fold_denials` lists them; ``None`` when the line carries no list.
+    Only each denial's ``tool_name`` is read, never its input."""
+    if not isinstance(denials, list):
+        return None
+    counts: dict[str, int] = {}
+    for item in denials:
+        name = item.get("tool_name") if isinstance(item, dict) else None
+        key = name if isinstance(name, str) else ""
+        counts[key] = counts.get(key, 0) + 1
+    return [denial.to_dict() for denial in fold_denials(counts)]
 
 
 def api_error(document: dict[str, Any]) -> bool:
