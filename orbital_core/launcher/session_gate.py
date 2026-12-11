@@ -27,7 +27,10 @@ gates, an activation's context, configuration and working-directory changes):
   the digest the launcher read when the hook arrived: the comparison's evidence that a file
   the managed settings exclude was loaded anyway.
 - ``PreToolUse`` and ``PostToolUse`` record each call (tool, ``tool_use_id``, the input's
-  digest, the prompt id) and block once new work is closed or for another session.
+  digest, the prompt id) and block once new work is closed or for another session. R2 (section
+  8.1) adds two facts of the worker skill's evidence: a ``Skill`` call's skill name (the
+  input's ``skill``, else ``command`` or ``name``; the keys are K1's assumption until F-1 or T-0
+  runs), and for a ``Read`` inside the run's worker plugin the file's path in the plugin.
   ``PreCompact`` blocks outside the authorized session or once new work is closed.
 - ``ConfigChange``: any change of Claude Code's configuration during the session is
   unauthorized; it closes new work and the launcher freezes the process (``config_changed``,
@@ -133,6 +136,14 @@ CONDITIONS = (BINDING, PROCESS, SESSION, PROMPT, CONTEXT, TIME, CONTROL)
 INIT_OTHER_SESSION = "init reports another session"
 # How many InstructionsLoaded records one dispatch keeps; past them the context check fails.
 MAX_LOADED = 256
+# R2 section 8.1: the tools whose calls are the worker skill's evidence, the Skill tool's input
+# keys that may name the skill (K1's assumption), and how many of each one dispatch keeps.
+SKILL_TOOL = "Skill"
+READ_TOOL = "Read"
+SKILL_INPUT_KEYS = ("skill", "command", "name")
+MAX_SKILL_NAME = 200
+MAX_SKILL_CALLS = 64
+MAX_PLUGIN_READS = 64
 
 
 class Decision(StrEnum):
@@ -269,6 +280,11 @@ class DispatchGate:
     held: str | None = None
     loaded: list[dict[str, Any]] = field(default_factory=list)
     loaded_dropped: int = 0
+    # R2 section 8.1: the worker plugin the run carries (``--plugin-dir``), the Skill calls
+    # PreToolUse reported, and the plugin's files a Read returned (PostToolUse).
+    plugin_dir: str | None = None
+    skill_calls: list[dict[str, Any]] = field(default_factory=list)
+    plugin_reads: list[str] = field(default_factory=list)
 
     @property
     def target(self) -> str:
@@ -385,6 +401,17 @@ class DispatchGate:
                 self.refusals += 1
         return verdict
 
+    def withdraw_release(self, verdict: ReleaseVerdict, reason: str) -> ReleaseVerdict:
+        """A release *verdict* passed, but what must be recorded with it could not be (the
+        session's worker skill binding, R2 section 8.1): the release is withdrawn and counted as
+        a refusal, and the verdict comes back refused on ``binding`` with *reason*, so the
+        caller refuses the prompt as it refuses any other."""
+        self.released = None
+        self.refusals += 1
+        return ReleaseVerdict(
+            ((BINDING, reason), *verdict.failures), verdict.prompt_id, verdict.prompt_sha256
+        )
+
     def _session_failures(self, payload: Mapping[str, Any] | None) -> list[tuple[str, str]]:
         failures = []
         started = self.started
@@ -424,7 +451,8 @@ class DispatchGate:
     # --- tool calls and compaction ---------------------------------------------------------------
 
     def tool_call(self, event: str, payload: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
-        """Whether a tool call may proceed, and its record (never its input or output)."""
+        """Whether a tool call may proceed, and its record (never its input or output, apart
+        from a ``Skill`` call's skill name and the plugin file a ``Read`` names)."""
         tool_input = payload.get("tool_input")
         detail: dict[str, Any] = {
             "event": event,
@@ -434,6 +462,11 @@ class DispatchGate:
             "prompt_id": _text(payload.get("prompt_id")),
             "session_id": _text(payload.get("session_id")),
         }
+        if isinstance(tool_input, Mapping):
+            if detail["tool"] == SKILL_TOOL:
+                detail["skill"] = _skill_name(tool_input)
+            elif detail["tool"] == READ_TOOL and self.plugin_dir is not None:
+                detail["plugin_file"] = _plugin_file(tool_input.get("file_path"), self.plugin_dir)
         reason = None
         if self.stopped is not None:
             reason = f"new work is closed ({self.stopped})"
@@ -441,6 +474,18 @@ class DispatchGate:
             reason = "the call belongs to another session"
         detail["allowed"] = reason is None
         detail["reason"] = reason
+        skill = detail.get("skill")
+        if event == PRE_TOOL_USE and skill is not None and len(self.skill_calls) < MAX_SKILL_CALLS:
+            self.skill_calls.append(
+                {"skill": skill, "tool_use_id": detail["tool_use_id"], "allowed": reason is None}
+            )
+        plugin_file = detail.get("plugin_file")
+        if (
+            event == POST_TOOL_USE
+            and plugin_file is not None
+            and len(self.plugin_reads) < MAX_PLUGIN_READS
+        ):
+            self.plugin_reads.append(plugin_file)
         return reason is None, detail
 
     # --- ConfigChange, CwdChanged, WorktreeCreate ----------------------------------------------
@@ -529,6 +574,28 @@ def event_detail(event: str, payload: Mapping[str, Any]) -> dict[str, Any]:
 def _short(value: object) -> str | None:
     """A short name from a payload (at most 200 characters), else ``None``."""
     return value if isinstance(value, str) and len(value) <= 200 else None
+
+
+def _skill_name(tool_input: Mapping[str, Any]) -> str | None:
+    """The skill a ``Skill`` call names: its input's first non-blank ``skill``, ``command`` or
+    ``name``, cut to :data:`MAX_SKILL_NAME` characters (the keys are K1's assumption)."""
+    for key in SKILL_INPUT_KEYS:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:MAX_SKILL_NAME]
+    return None
+
+
+def _plugin_file(value: object, plugin_dir: str) -> str | None:
+    """The path, relative to *plugin_dir*, of the absolute file path *value* when it lies inside
+    the plugin directory once normalized; ``None`` otherwise."""
+    if not isinstance(value, str) or not value.startswith("/") or "\x00" in value:
+        return None
+    root = os.path.normpath(plugin_dir)
+    path = os.path.normpath(value)
+    if not path.startswith(root + "/"):
+        return None
+    return path[len(root) + 1 :][:4096]
 
 
 def _inside(directory: str, project_root: Path) -> bool:
