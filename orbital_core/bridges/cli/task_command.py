@@ -2,7 +2,8 @@
 
 It prints the host's record of the task as one JSON object: its status, its response or error,
 its session and revision, its dispatch and its delivery. ``--max-wait`` waits for it to settle
-(default 0: one read); stopping waiting never cancels the task.
+(default 0: one read); stopping waiting never cancels the task. A read that shows the task
+settled deletes its retry record, if ``delegate`` kept one here (plan R2 section 6.7).
 """
 
 from __future__ import annotations
