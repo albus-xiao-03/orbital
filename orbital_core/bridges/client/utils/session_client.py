@@ -1,6 +1,6 @@
 """Helpers of SessionClient: the outcomes of tasks and requests, the mapping of verified ``/v2/``
-replies, the capability check, the here-document delimiter and the brief's bytes (plan R1a
-sections 7.2, 7.5)."""
+replies, the capability check, the here-document delimiter and the brief's bytes with their
+newline mode (plan R1a sections 7.2, 7.5; plan R2 section 6.7)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from orbital_core.bridges.client.retry_record import NewlineMode
 from orbital_core.bridges.models.attestation import apply_heredoc_rule
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
@@ -285,7 +286,20 @@ def new_delimiter() -> str:
 
 def brief_bytes(data: bytes, *, heredoc: bool) -> bytes:
     """The brief's bytes as read, after the ``--heredoc`` rule when it is given."""
-    return apply_heredoc_rule(data) if heredoc else data
+    return brief_ending(data, heredoc=heredoc)[0]
+
+
+def brief_ending(data: bytes, *, heredoc: bool) -> tuple[bytes, NewlineMode]:
+    """The brief's bytes as :func:`brief_bytes` gives them, and how their ending was treated:
+    ``exact`` without ``--heredoc``; with it, ``heredoc_removed`` when the rule removed the one
+    newline a here-document adds, else ``heredoc_none`` (a brief with no final newline is sent
+    with none). The mode is what the rule did, so the two cannot disagree."""
+    if not heredoc:
+        return data, NewlineMode.EXACT
+    body = apply_heredoc_rule(data)
+    if len(body) == len(data):
+        return body, NewlineMode.HEREDOC_NONE
+    return body, NewlineMode.HEREDOC_REMOVED
 
 
 def selection_fields(snapshot: Mapping[str, Any]) -> tuple[str | None, int | None]:
