@@ -39,6 +39,7 @@ RESPONSE_BEFORE_RELEASE = "response_before_release"
 SESSION_MISMATCH = "session_mismatch"
 RESULT = "result"
 MAX_INIT_NAMES = 1000
+MAX_INIT_PATH = 4096
 UNREADABLE = "stdout_unreadable"
 
 
@@ -57,7 +58,8 @@ class AdmissionTracker:
     session_id: str
     init: dict[str, Any] | None = None
     # What init lists by name (tools, MCP servers, agents, skills, plugins, slash commands,
-    # output style): an activation's context check compares it with your signed context.
+    # output style), and the paths it reports for plugins and skills: an activation's context
+    # check compares it with your signed context and the run's worker plugin (R2 8.1).
     init_lists: dict[str, Any] | None = None
     released_prompt_id: str | None = None
     admitted_message_id: str | None = None
@@ -183,19 +185,27 @@ class AdmissionTracker:
 
 def init_lists(document: dict[str, Any]) -> dict[str, Any]:
     """The names ``init`` lists: strings as they are, objects by their ``name`` (at most
-    :data:`MAX_INIT_NAMES` of each), and the output style."""
+    :data:`MAX_INIT_NAMES` of each), and the output style; and under ``paths``, for plugins and
+    skills reported as objects with a ``path``, each name with its path (R2 section 8.1: the
+    worker plugin is allowed only from the run's plugin directory)."""
     lists: dict[str, Any] = {}
+    paths: dict[str, list[list[str]]] = {"plugins": [], "skills": []}
     for name in ("tools", "mcp_servers", "agents", "skills", "plugins", "slash_commands"):
         value = document.get(name)
         names: list[str] = []
         for item in value if isinstance(value, list) else []:
+            path = None
             if isinstance(item, dict):
+                path = item.get("path")
                 item = item.get("name")
             if isinstance(item, str) and len(names) < MAX_INIT_NAMES:
                 names.append(item[:200])
+                if name in paths and isinstance(path, str):
+                    paths[name].append([item[:200], path[:MAX_INIT_PATH]])
         lists[name] = names
     style = document.get("output_style")
     lists["output_style"] = style if isinstance(style, str) else None
+    lists["paths"] = paths
     return lists
 
 
