@@ -15,8 +15,23 @@ written by a newer release is refused before any write. Its tables:
 - ``tools``: the persistent evidence record of every tool command, written before it runs,
   then completed with its process facts, its end and its reaping (section 7.7).
 
+Migration 2 is R2's, complete in its first phase (plan R2 sections 6.2 to 6.6, 7.2, 7.3; D18,
+D19):
+
+- ``capabilities``: each dispatch's worker capability, as its SHA-256 only (none for a task
+  delegated with ``--no-worker-reports``), its state (``open``, ``closing``, ``closed``) and,
+  in its document, its counters and final report sequences;
+- ``anchors``: each command process the exec service started, by boot id, pid and start time,
+  with the task and dispatch it serves (speaker attribution, section 6.4);
+- ``outbox``: every worker event received, in one global ``executor_seq`` never reused, with
+  its class and reserve part, until the host service has ingested it;
+- ``replies``: each reply delivered, bound at its first durable record to the engagement, task,
+  question, reply id and body digest and size, with the store incarnation and epoch then; its
+  body is kept until the helper acknowledged it;
+- ``reservations``: the control reserves granted to the host service (D18), by reservation id.
+
 Nothing here holds a command line, an environment, output or a token: only ids, digests,
-sizes, process facts, states and times.
+sizes, process facts, states and times, and the worker events and reply bodies R2 relays.
 """
 
 from __future__ import annotations
@@ -103,7 +118,79 @@ MIGRATION_1: Sequence[str] = (
     )""",
     "CREATE INDEX tools_by_state ON tools (state)",
 )
-MIGRATIONS: dict[int, Sequence[str]] = {1: MIGRATION_1}
+MIGRATION_2: Sequence[str] = (
+    """CREATE TABLE capabilities (
+        dispatch_id TEXT PRIMARY KEY REFERENCES dispatches (dispatch_id),
+        task_id TEXT NOT NULL,
+        token_sha256 TEXT UNIQUE,
+        state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        document TEXT NOT NULL
+    )""",
+    "CREATE INDEX capabilities_by_task ON capabilities (task_id)",
+    """CREATE TABLE anchors (
+        boot_id TEXT NOT NULL,
+        pid INTEGER NOT NULL CHECK (pid >= 1),
+        start_time INTEGER NOT NULL CHECK (start_time >= 0),
+        task_id TEXT NOT NULL,
+        dispatch_id TEXT NOT NULL REFERENCES dispatches (dispatch_id),
+        tool_id TEXT REFERENCES tools (tool_id),
+        recorded_at TEXT NOT NULL,
+        PRIMARY KEY (boot_id, pid, start_time)
+    )""",
+    "CREATE INDEX anchors_by_dispatch ON anchors (dispatch_id)",
+    """CREATE TABLE outbox (
+        executor_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT NOT NULL UNIQUE,
+        task_id TEXT NOT NULL,
+        dispatch_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        class TEXT NOT NULL CHECK (class IN ('control', 'progress')),
+        part TEXT CHECK (
+            part IS NULL
+            OR part IN ('questions', 'replies', 'blockers', 'handoffs', 'statements', 'system')
+        ),
+        content_sha256 TEXT NOT NULL,
+        logical_bytes INTEGER NOT NULL CHECK (logical_bytes >= 0),
+        received_at TEXT NOT NULL,
+        ingested INTEGER NOT NULL DEFAULT 0 CHECK (ingested IN (0, 1)),
+        document TEXT NOT NULL
+    )""",
+    "CREATE INDEX outbox_by_class ON outbox (class, executor_seq)",
+    "CREATE INDEX outbox_by_task ON outbox (task_id, class, executor_seq)",
+    "CREATE INDEX outbox_pending ON outbox (ingested, class)",
+    """CREATE TABLE replies (
+        reply_id TEXT PRIMARY KEY,
+        engagement_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        question_event_id TEXT NOT NULL,
+        body_sha256 TEXT NOT NULL,
+        body_bytes INTEGER NOT NULL CHECK (body_bytes >= 0),
+        store_incarnation TEXT NOT NULL,
+        epoch TEXT NOT NULL,
+        served_count INTEGER NOT NULL DEFAULT 0 CHECK (served_count >= 0),
+        acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (acknowledged IN (0, 1)),
+        stored_at TEXT NOT NULL,
+        body BLOB,
+        document TEXT NOT NULL,
+        UNIQUE (task_id, question_event_id)
+    )""",
+    """CREATE TABLE reservations (
+        reservation_id TEXT PRIMARY KEY,
+        engagement_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        dispatch_attempt TEXT NOT NULL,
+        authority_epoch TEXT NOT NULL,
+        bytes INTEGER NOT NULL CHECK (bytes >= 0),
+        state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        document TEXT NOT NULL
+    )""",
+    "CREATE INDEX reservations_by_state ON reservations (state)",
+)
+MIGRATIONS: dict[int, Sequence[str]] = {1: MIGRATION_1, 2: MIGRATION_2}
 LATEST_VERSION = max(MIGRATIONS)
 
 
