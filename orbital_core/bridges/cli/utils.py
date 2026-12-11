@@ -3,7 +3,8 @@ attested form's input.
 
 R1's commands build a :class:`BridgeClient` from ``ORBITAL_BRIDGE_KEY``; the Codex-side commands
 (``delegate``, ``task``, ``selection``, ``propose``) build a :class:`SessionClient` from the
-coordinator credential's file (plan R1a section 7.8)."""
+coordinator credential's file (plan R1a section 7.8), with the retry store of
+``ORBITAL_RETRY_RECORD_*`` (plan R2 section 6.7)."""
 
 from __future__ import annotations
 
@@ -17,8 +18,9 @@ from typing import Any, assert_never
 
 from orbital_core.bridges.client.bridge_client import BridgeClient
 from orbital_core.bridges.client.client_config import ClientConfig
+from orbital_core.bridges.client.retry_record import NewlineMode, RetryStore
 from orbital_core.bridges.client.session_client import SessionClient
-from orbital_core.bridges.client.utils.session_client import brief_bytes
+from orbital_core.bridges.client.utils.session_client import brief_ending
 from orbital_core.bridges.models.attestation import AttestedContent
 from orbital_core.bridges.models.task_status import TaskStatus
 
@@ -29,6 +31,7 @@ EXIT_TIMED_OUT = 3
 EXIT_COMMUNICATION_ERROR = 4
 EXIT_REJECTED = 5
 EXIT_RUNNING = 6
+EXIT_STOPPED = 7
 EXIT_CODES_HELP = """exit codes (the last printed status; 2 for a usage or configuration error):
   0  succeeded (as reported by Claude Code), ping ok, or serve stopped cleanly
   1  failed
@@ -36,7 +39,8 @@ EXIT_CODES_HELP = """exit codes (the last printed status; 2 for a usage or confi
   3  timed_out, confirmed by the Claude side
   4  communication_error: the outcome is unknown
   5  rejected
-  6  running: not finished, or the wait budget ran out"""
+  6  running: not finished, or the wait budget ran out
+  7  stopped: the selection changed (stale_selection, resend_stale); see the stopped line"""
 
 
 def exit_code_for(status: TaskStatus) -> int:
@@ -113,9 +117,15 @@ STDIN = "-"
 def read_brief(text: str, *, heredoc: bool) -> bytes:
     """The brief's bytes: standard input's for ``-`` (*heredoc* removes exactly the one newline
     a here-document adds before its delimiter), else the argument's UTF-8 encoding."""
+    return read_brief_ending(text, heredoc=heredoc)[0]
+
+
+def read_brief_ending(text: str, *, heredoc: bool) -> tuple[bytes, NewlineMode]:
+    """The brief's bytes, as :func:`read_brief` reads them, and how their ending was treated
+    (the retry record's newline mode, plan R2 section 6.7)."""
     if text == STDIN:
-        return brief_bytes(sys.stdin.buffer.read(), heredoc=heredoc)
-    return text.encode("utf-8")
+        return brief_ending(sys.stdin.buffer.read(), heredoc=heredoc)
+    return text.encode("utf-8"), NewlineMode.EXACT
 
 
 def attested_content(
@@ -148,7 +158,8 @@ def build_client(args: argparse.Namespace, env: Mapping[str, str]) -> BridgeClie
 
 def build_session_client(args: argparse.Namespace, env: Mapping[str, str]) -> SessionClient:
     """A Codex-side client from the coordinator credential, ``ORBITAL_BRIDGE_*`` and
-    ``ORBITAL_CODEX_THREAD_ID``, and the command-line options.
+    ``ORBITAL_CODEX_THREAD_ID``, and the command-line options, with the retry store
+    ``ORBITAL_RETRY_RECORD_*`` name (which is created on its first use).
 
     Raises ``ValueError`` for a missing or invalid setting, before any network traffic.
     """
@@ -158,4 +169,6 @@ def build_session_client(args: argparse.Namespace, env: Mapping[str, str]) -> Se
         changes["url"] = args.url
     if args.no_proxy:
         changes["use_env_proxy"] = False
-    return SessionClient(replace(config, **changes) if changes else config)
+    return SessionClient(
+        replace(config, **changes) if changes else config, retries=RetryStore.from_env(env)
+    )
