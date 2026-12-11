@@ -14,10 +14,14 @@ The methods never raise for task, request or communication outcomes; they raise 
 only for invalid arguments. A transient failure is retried with R1's backoff; a submission is
 resent unchanged, which is safe: the host answers an identical resubmission with the record it
 holds (``200``), whatever happened to the first copy.
+
+With a retry store (plan R2 section 6.7), a read that shows a task settled deletes the task's
+retry record ("settled and read"); ``delegate``'s own wait reads through :meth:`task` too.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections.abc import Callable, Mapping
@@ -25,6 +29,7 @@ from typing import Any
 
 from orbital_core.bridges.client.client_config import ClientConfig
 from orbital_core.bridges.client.http_transport import HttpTransport
+from orbital_core.bridges.client.retry_record import RetryStore, RetryStoreError
 from orbital_core.bridges.client.utils.bridge_client import (
     RETRYABLE_CODES,
     backoff_seconds,
@@ -61,6 +66,8 @@ from orbital_core.bridges.utils import (
 
 MAX_TRANSITIONS_PAGE = 500
 
+_LOG = logging.getLogger(__name__)
+
 
 class SessionClient:
     """Submits tasks to the selected session and reads the host's records of them."""
@@ -72,16 +79,23 @@ class SessionClient:
         transport: HttpTransport | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        retries: RetryStore | None = None,
     ) -> None:
         self._config = config
         self._transport = transport if transport is not None else HttpTransport(config)
         self._clock = clock
         self._sleep = sleep
+        self._retries = retries
         self._capable = False
 
     @property
     def config(self) -> ClientConfig:
         return self._config
+
+    @property
+    def retries(self) -> RetryStore | None:
+        """The retry store ``delegate`` writes its records in (plan R2 section 6.7)."""
+        return self._retries
 
     def capabilities(self) -> ErrorDetail | None:
         """``None`` once the bridge has shown it offers what this client needs (asked once)."""
@@ -155,6 +169,8 @@ class SessionClient:
                 if problem is not None:
                     return TaskOutcome(task_id, error=problem)
             outcome = record_outcome(task_id, *reply, GET_RECORD_STATUSES)
+            if outcome.record is not None and outcome.settled:
+                self._forget(task_id)
             if outcome.settled or budget == 0:
                 return outcome
             last_running = utc_now_text()
@@ -305,6 +321,16 @@ class SessionClient:
                 f"orbital-bridge propose status {request_id}",
             )
         return request_outcome(request_id, *reply, GET_RECORD_STATUSES)
+
+    def _forget(self, task_id: str) -> None:
+        """Delete the retry record of a task read settled. The read stands whatever happens:
+        a store that cannot be used is logged, and the record stays until it expires."""
+        if self._retries is None:
+            return
+        try:
+            self._retries.forget(task_id)
+        except RetryStoreError as exc:
+            _LOG.warning("the retry record of task %s was kept: %s", task_id, exc)
 
     def _read(self, path: str) -> dict[str, Any] | ErrorDetail:
         reply = self._exchange("GET", path, deadline=None)
