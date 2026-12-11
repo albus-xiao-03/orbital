@@ -3,6 +3,8 @@
 ``delegate`` submits a task to the selected session; ``task`` reads (and waits for) its record;
 ``selection`` reads the selection, its transitions and the sessions; ``propose``, ``request``,
 ``follow`` and ``withdraw`` make, read and withdraw a request for a new session or a switch.
+``skill_installations`` and ``register_skill`` read and make the engagement's skill
+registrations (plan R2 section 7.1).
 Every call is signed with the coordinator credential under R1's scheme, and only a reply whose
 signature verifies is believed. Before the first submission the client asks for the bridge's
 capabilities: an R1 server answers ``/v2/`` with a verified 404, which the client reports as
@@ -48,9 +50,11 @@ from orbital_core.bridges.utils import (
     SELECTION_PATH,
     SESSION_REQUESTS_PATH,
     SESSIONS_PATH,
+    SKILL_INSTALLATIONS_PATH,
     TRANSITIONS_PATH,
     V2_TASKS_PATH,
     WITHDRAW,
+    decode_json_object,
     encode_json,
     join_path,
 )
@@ -178,6 +182,50 @@ class SessionClient:
         """``GET /v2/sessions``: the engagement's sessions."""
         return self._read(SESSIONS_PATH)
 
+    def skill_installations(self) -> dict[str, Any] | ErrorDetail:
+        """``GET /v2/skills/installations`` (plan R2 section 7.1): the open engagement's skill
+        registrations, its worker skill's included, and the launcher's scope."""
+        reply = self._exchange("GET", SKILL_INSTALLATIONS_PATH, deadline=None)
+        if isinstance(reply, ErrorDetail):
+            return reply
+        status, body = reply
+        if status == 404:
+            return self.capabilities() or _no_skill_installations(self._config.url)
+        return read_document(status, body)
+
+    def register_skill(
+        self, submission: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], bool] | ErrorDetail:
+        """``POST /v2/skills/installations`` with *submission* (plan R2 section 7.1): the
+        answer and whether the registration is new (``201``) or an identical one (``200``).
+        A transient failure is retried: the same installation registered again changes
+        nothing."""
+        problem = self.capabilities()
+        if problem is not None:
+            return problem
+        body = encode_json(dict(submission))
+        if len(body) > self._config.max_request_bytes:
+            return ErrorDetail(
+                ErrorCode.PAYLOAD_TOO_LARGE,
+                f"The registration is {len(body)} bytes, over the "
+                f"{self._config.max_request_bytes}-byte limit; it was not sent.",
+            )
+        reply = self._exchange("POST", SKILL_INSTALLATIONS_PATH, body, deadline=None)
+        if isinstance(reply, ErrorDetail):
+            return reply
+        status, raw = reply
+        if status in (200, 201):
+            try:
+                return decode_json_object(raw), status == 201
+            except ValueError as exc:
+                return ErrorDetail(ErrorCode.INVALID_RESPONSE, f"Invalid reply ({exc}).")
+        if status == 404:
+            return _no_skill_installations(self._config.url)
+        found = read_document(status, raw)
+        if isinstance(found, ErrorDetail):
+            return found
+        return ErrorDetail(ErrorCode.INVALID_RESPONSE, f"Unexpected status {status}.")
+
     def propose(self, submission: Mapping[str, Any]) -> RequestOutcome:
         """``POST /v2/session-requests`` with *submission* (the request body, ``request_id``
         included)."""
@@ -287,6 +335,15 @@ class SessionClient:
             ):
                 return reply
             self._sleep(delay)
+
+
+def _no_skill_installations(url: str) -> ErrorDetail:
+    """An R1a host service answers the skill routes 404: it keeps no skill registrations."""
+    return ErrorDetail(
+        ErrorCode.CAPABILITY_MISSING,
+        f"The host service at {url} keeps no skill registrations (/v2/skills/installations); "
+        "it runs a release before R2. Nothing was registered.",
+    )
 
 
 def _request_id(value: object) -> str:
