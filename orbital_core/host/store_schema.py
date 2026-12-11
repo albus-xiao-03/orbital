@@ -6,6 +6,12 @@ version is newer than this code knows is refused, so older code never writes a n
 the columns that identify it, order it or enforce a rule the store must keep on its own: one
 open engagement, one live credential, one open transition and one open request per
 engagement, one live dispatch per task, gap-free command sequences.
+
+Migration 2 is R2's, complete in its first phase (R2 section 10.2): skill registrations (one
+active worker skill per engagement, one active path per agent), every task's events and their
+stream (per-task sequences, unique event ids), questions and replies (one reply per question,
+bound at its first acceptance, D19), the capacity ledger (one live reservation per task, D18),
+refusal receipts (D14), the executor streams' cursors, and a task's follow-up and deferral.
 """
 
 from __future__ import annotations
@@ -237,7 +243,139 @@ MIGRATION_1: Sequence[str] = (
     )""",
 )
 
-MIGRATIONS: dict[int, Sequence[str]] = {1: MIGRATION_1}
+MIGRATION_2: Sequence[str] = (
+    # Skill registrations (R2 sections 7.1 and 8.1): models/skill_installation.py
+    """CREATE TABLE skill_installations (
+        registration_id TEXT PRIMARY KEY,
+        engagement_id TEXT NOT NULL REFERENCES engagements (engagement_id),
+        agent TEXT NOT NULL CHECK (agent IN ('codex', 'claude')),
+        install_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        is_active INTEGER NOT NULL CHECK (is_active IN (0, 1)),
+        registered_at TEXT NOT NULL,
+        document TEXT NOT NULL
+    )""",
+    """CREATE UNIQUE INDEX skill_installations_one_worker ON skill_installations (engagement_id)
+        WHERE is_active = 1 AND agent = 'claude'""",
+    """CREATE UNIQUE INDEX skill_installations_one_path ON skill_installations (agent, path)
+        WHERE is_active = 1""",
+    """CREATE UNIQUE INDEX skill_installations_one_install
+        ON skill_installations (engagement_id, install_id) WHERE is_active = 1""",
+    # A task's events (R2 sections 6.1 and 6.6): seq is the task's own, gap-free in commit
+    # order, allocated from its stream's latest_seq; ingest_seq orders every event store-wide
+    # (oldest first for reclamation); part is the control reserve's part an event is charged
+    # to, none for progress and for late events; content_sha256 binds an event id to its first
+    # content (event_id_conflict), across compaction.
+    """CREATE TABLE events (
+        ingest_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL REFERENCES tasks (task_id),
+        seq INTEGER NOT NULL CHECK (seq >= 1),
+        event_id TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL,
+        class TEXT NOT NULL CHECK (class IN ('control', 'progress')),
+        part TEXT CHECK (
+            part IS NULL
+            OR part IN ('questions', 'replies', 'blockers', 'handoffs', 'statements', 'system')
+        ),
+        executor_seq INTEGER CHECK (executor_seq >= 1),
+        ingested_at TEXT NOT NULL,
+        late INTEGER NOT NULL DEFAULT 0 CHECK (late IN (0, 1)),
+        compacted INTEGER NOT NULL DEFAULT 0 CHECK (compacted IN (0, 1)),
+        content_sha256 TEXT NOT NULL,
+        logical_bytes INTEGER NOT NULL CHECK (logical_bytes >= 0),
+        document TEXT NOT NULL,
+        UNIQUE (task_id, seq)
+    )""",
+    "CREATE INDEX events_by_class ON events (task_id, class, seq)",
+    "CREATE INDEX events_reclaimable ON events (class, compacted, ingest_seq)",
+    # A task's event stream: its sequence, retention and reporting state; the document holds
+    # the final report sequence, cut_off, refused_late, missing ranges, gaps, the incomplete
+    # reason and the logical bytes used by part (section 6.2).
+    """CREATE TABLE event_streams (
+        task_id TEXT PRIMARY KEY REFERENCES tasks (task_id),
+        engagement_id TEXT,
+        latest_seq INTEGER NOT NULL DEFAULT 0 CHECK (latest_seq >= 0),
+        earliest_retained_seq INTEGER NOT NULL DEFAULT 1 CHECK (earliest_retained_seq >= 1),
+        reports_state TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        document TEXT NOT NULL
+    )""",
+    """CREATE INDEX event_streams_unfinished ON event_streams (engagement_id)
+        WHERE reports_state = 'pending'""",
+    # Questions (section 6.3): holds_share while it holds a question share of the control
+    # reserve, from when it is asked until its reply is acknowledged or the task ends.
+    """CREATE TABLE questions (
+        event_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks (task_id),
+        seq INTEGER NOT NULL CHECK (seq >= 1),
+        state TEXT NOT NULL,
+        holds_share INTEGER NOT NULL CHECK (holds_share IN (0, 1)),
+        document TEXT NOT NULL
+    )""",
+    "CREATE INDEX questions_by_task ON questions (task_id, state)",
+    # Replies (sections 6.3 and D19): bound at their first acceptance to the engagement, the
+    # task, the question, the reply id and the body's digest and size, looked up by them first;
+    # one per question (D9); level is the highest receipt level reached (levels only rise);
+    # body is kept until compaction; the document holds the receipt.
+    """CREATE TABLE replies (
+        reply_id TEXT PRIMARY KEY,
+        engagement_id TEXT NOT NULL,
+        task_id TEXT NOT NULL REFERENCES tasks (task_id),
+        question_event_id TEXT NOT NULL UNIQUE,
+        event_id TEXT NOT NULL UNIQUE,
+        body_sha256 TEXT NOT NULL,
+        body_bytes INTEGER NOT NULL CHECK (body_bytes >= 0),
+        level TEXT NOT NULL,
+        accepted_at TEXT NOT NULL,
+        body BLOB,
+        document TEXT NOT NULL
+    )""",
+    "CREATE INDEX replies_by_task ON replies (task_id, level)",
+    # The capacity ledger (D18): a task's reservation is live from its intake until its stream
+    # is final or it closes unused; bytes count toward the logical capacity while it is held.
+    # grant_state is the executor's grant for it, reconciled by reservation id after a restart.
+    """CREATE TABLE capacity_reservations (
+        reservation_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks (task_id),
+        engagement_id TEXT,
+        is_live INTEGER NOT NULL CHECK (is_live IN (0, 1)),
+        is_held INTEGER NOT NULL CHECK (is_held IN (0, 1)),
+        bytes INTEGER NOT NULL CHECK (bytes >= 0),
+        grant_state TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        document TEXT NOT NULL,
+        CHECK (is_live = 1 OR is_held = 0)
+    )""",
+    """CREATE UNIQUE INDEX capacity_reservations_one_live ON capacity_reservations (task_id)
+        WHERE is_live = 1""",
+    "CREATE INDEX capacity_reservations_held ON capacity_reservations (engagement_id, is_held)",
+    "CREATE INDEX capacity_reservations_grants ON capacity_reservations (grant_state)",
+    # Refusal receipts (D14): content-free, kept 24 hours.
+    """CREATE TABLE refusal_receipts (
+        task_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        payload_sha256 TEXT NOT NULL,
+        code TEXT NOT NULL,
+        refused_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX refusal_receipts_by_time ON refusal_receipts (refused_at)",
+    # The executor streams' cursors (section 6.6): the last executor_seq ingested from each,
+    # with the executor instance and epoch it was read from.
+    """CREATE TABLE stream_cursors (
+        stream TEXT PRIMARY KEY CHECK (stream IN ('control', 'progress')),
+        instance_id TEXT,
+        epoch TEXT,
+        last_executor_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_executor_seq >= 0),
+        updated_at TEXT NOT NULL
+    )""",
+    # A task's follow-up link and deferral (sections 6.3 and 6.6).
+    "ALTER TABLE tasks ADD COLUMN follow_up_of TEXT",
+    "ALTER TABLE tasks ADD COLUMN deferred_since TEXT",
+    "CREATE INDEX tasks_follow_ups ON tasks (follow_up_of) WHERE follow_up_of IS NOT NULL",
+    "CREATE INDEX tasks_deferred ON tasks (deferred_since) WHERE deferred_since IS NOT NULL",
+)
+
+MIGRATIONS: dict[int, Sequence[str]] = {1: MIGRATION_1, 2: MIGRATION_2}
 LATEST_VERSION = max(MIGRATIONS)
 
 
