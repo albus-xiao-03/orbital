@@ -4,7 +4,8 @@ Every request is authenticated with the open engagement's coordinator credential
 scheme. ``/v1/`` documents keep R1's exact shape: an error carries an R1 code (the v2 code's
 :attr:`~orbital_core.bridges.models.error_code.ErrorCode.v1_equivalent`) and nothing else, and a
 record is R1's. ``/v2/`` errors add ``reason`` where a state refines the code. Codex proposes,
-reads and withdraws its requests here; no route here decides one.
+reads and withdraws its requests here; no route here decides one. R2 adds the registration and
+the listing of Codex-side skill installations (R2 section 7.1).
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.skill_installation import SkillSubmission
 from orbital_core.bridges.models.task_record import TaskRecord
 from orbital_core.bridges.models.task_request import TaskRequest
 from orbital_core.bridges.models.task_status import TaskStatus
@@ -29,6 +31,7 @@ from orbital_core.bridges.utils import (
     SELECTION_PATH,
     SESSION_REQUESTS_PATH,
     SESSIONS_PATH,
+    SKILL_INSTALLATIONS_PATH,
     TASKS_PATH,
     TRANSITIONS_PATH,
     V2_TASKS_PATH,
@@ -104,6 +107,8 @@ class AgentRequestHandler(JsonRequestHandler):
                 ) from None
             record, created = authority.submit_task(submission, request.key)
             return Reply(202 if created else 200, record.to_dict())
+        if path == SKILL_INSTALLATIONS_PATH:
+            return self._skill_installations(request)
         task = path_segments(path, V2_TASKS_PATH + "/")
         if task is not None and len(task) == 1:
             self.require_method(request, "GET")
@@ -115,6 +120,22 @@ class AgentRequestHandler(JsonRequestHandler):
                 )
             return Reply(200, authority.task(task[0]).to_dict())
         return self._route_requests(request)
+
+    def _skill_installations(self, request: Request) -> Reply:
+        """R2 section 7.1: register a Codex installation for the engagement (201 new, 200
+        identical) or list its registrations; no attestation, as it acts for no thread."""
+        authority = self.authority
+        if request.method == "GET":
+            return Reply(200, authority.skills_document(request.key))
+        self.require_method(request, "POST")
+        try:
+            submission = SkillSubmission.from_dict(request.json())
+        except ValueError as exc:
+            raise RequestError(
+                400, ErrorCode.INVALID_REQUEST, f"Invalid skill installation: {exc}."
+            ) from None
+        answer, created = authority.register_skill(submission, request.key)
+        return Reply(201 if created else 200, answer)
 
     def _route_requests(self, request: Request) -> Reply:
         """Codex's requests (section 7.2): propose, read and withdraw; no route here decides
