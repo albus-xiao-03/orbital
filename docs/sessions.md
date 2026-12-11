@@ -2,7 +2,7 @@
 
 Requirement R1a puts every task Codex delegates under one **engagement**: one Codex thread, called thread C, and one selected Claude Code session in which each task continues. Only your signed decision starts a session or changes the selection. This document covers the engagement, its sessions and transitions; the four places R1a runs in and how you set them up; your commands; recovery after a restart; retention; and what has and has not been verified.
 
-[bridges.md](bridges.md) is the reference of the task interface itself: statuses, error codes, `/v1/` and `/v2/`, and the Codex-side commands. The requirement is [specs/R1a.md](../specs/R1a.md). The implementation plan, with its decisions (D1 … D34), launch gates (LG-1 … LG-10) and acceptance steps (S-0 … S-7, with the provisioning steps S-LG2, S-LG4 and S-LW), is [plans/R1a.md](../plans/R1a.md).
+[bridges.md](bridges.md) is the reference of the task interface itself: statuses, error codes, `/v1/` and `/v2/`, and the Codex-side commands. The requirement is [specs/R1a.md](../specs/R1a.md). The implementation plan, with its decisions (D1 … D34), launch gates (LG-1 … LG-10) and acceptance steps (S-0 … S-7, with the provisioning steps S-LG2, S-LG4 and S-LW), is [plans/R1a.md](../plans/R1a.md). [notes/R1a-amendment.md](../notes/R1a-amendment.md) amends it: the launcher and the executor each hold `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`.
 
 > **Status.** R1a is verified only by temporary tests on one machine. No run with real Claude Code or Codex has been made. No Claude Code version is qualified yet, so every real task is refused with `release_gate_unqualified` (see [Limits and verification status](#limits-and-verification-status)).
 
@@ -184,7 +184,7 @@ Every step here is yours. `orbital_core` never creates, configures or inspects a
 
 - Linux with Landlock, and a cgroup v2 directory delegated to the launcher's user (`ORBITAL_LAUNCHER_CGROUP`). The launcher creates one cgroup per dispatch there.
 - The users `orbital-launcher` and `claude-run`.
-- The launcher, started by the sandbox's root-owned supervisor, with `CAP_SETUID` and `CAP_SETGID` (S-LG2 says nothing more). Without `CAP_KILL`, the kernel does not deliver the parent-death signal to `claude-run` when the launcher dies; the cgroup kill at the launcher's next start ends what it left.
+- The launcher, started by the sandbox's root-owned supervisor with `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`, and no other capability (S-LG2, as [notes/R1a-amendment.md](../notes/R1a-amendment.md) amends it). `CAP_KILL` lets the kernel deliver the parent-death signal to `claude-run`, so Claude Code ends with the launcher. In `/proc/<pid>/status`, the launcher's `CapPrm` and `CapEff` read `00000000000000e0`. Claude Code holds no capability: its `CapInh`, `CapPrm`, `CapEff` and `CapAmb` read zero, with `NoNewPrivs: 1`.
 - Claude Code at the pinned version, with updates disabled (`ORBITAL_LAUNCHER_CLAUDE_BIN`). Each launch hard-links the binary into `<launcher state>/launches/<dispatch>/exe/`, so the binary must be on the same file system as the launcher's state, and the kernel must let the launcher's user link it. This was exercised only where `fs.protected_hardlinks` is `0`.
 - Your claude.ai login for `claude-run`, with Docker Sandboxes' injection (S-LG4).
 - The managed settings at `/etc/claude-code/managed-settings.json` ([below](#managed-settings)).
@@ -198,7 +198,7 @@ Every step here is yours. `orbital_core` never creates, configures or inspects a
 
 - The users `orbital-exec` (the executor) and `orbital-tool` (every tool command).
 - The tool user must not be root or the executor's user, and must belong to none of the groups `root`, `sudo`, `wheel`, `admin`, `docker`. It must have no access to the Docker socket, no `crontab`, `at` or `batch`, and no systemd user manager.
-- The executor, started by a root-owned supervisor from a root-owned release copy.
+- The executor, started by a root-owned supervisor from a root-owned release copy, with `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`, and no other capability (S-LW, as [notes/R1a-amendment.md](../notes/R1a-amendment.md) amends it): it runs each tool command as the tool user, and sends a task's leftover processes SIGTERM before it kills them. In `/proc/<pid>/status`, the executor's `CapPrm` and `CapEff` read `00000000000000e0`. A tool command holds no capability: its `CapInh`, `CapPrm`, `CapEff` and `CapAmb` read zero, with `NoNewPrivs: 1`.
 - A cgroup delegated to the executor (`ORBITAL_EXECUTOR_CGROUP`), owned by `orbital-exec` and not writable by the tool user.
 - The project tree, at the same path as in the launch sandbox. Stop R1's `orbital-bridge serve` and unpublish its port 8765 first.
 
@@ -645,7 +645,7 @@ Nothing is taken in while any store cannot be written: the host's own, or the la
 | Restarted | What is kept | What happens |
 |---|---|---|
 | Host service | Everything in `authority.sqlite3` (SQLite, WAL, `synchronous=FULL`): the engagement and its credential, the sessions, the selection and its revision, requests, decisions, tasks, holds and the timeline. A task id is never run twice | A new epoch, with unapplied decisions superseded as above. A task taken in whose dispatch never opened closes `not_started` (`host_restarted`). A task that was running is followed by its dispatch id from the launcher's record. Where nothing establishes its outcome, it reads `communication_error` / `outcome_unknown`, with a hold |
-| Launcher | Its record, `launcher.sqlite3`. A prompt and its tokens were never stored, only their digests | At start the launcher kills every dispatch cgroup its previous incarnation left and closes those dispatches by evidence. Until then, a Claude Code process whose launcher died keeps running: without `CAP_KILL` the parent-death signal does not reach `claude-run` ([What each place needs](#what-each-place-needs)). An extension still preparing becomes `not_propagated` (`launcher_restarted`) |
+| Launcher | Its record, `launcher.sqlite3`. A prompt and its tokens were never stored, only their digests | A Claude Code process ends with its launcher, by the parent-death signal ([What each place needs](#what-each-place-needs)). At start the launcher kills every dispatch cgroup its previous incarnation left, with anything still in it, and closes those dispatches by evidence. An extension still preparing becomes `not_propagated` (`launcher_restarted`) |
 | Executor | Its record, `executor.sqlite3` | A stop ends every dispatch's tools first |
 | Relay | `relay.sqlite3`, bound to thread C: connection incarnations and the attestation ledger, whose ids are never pruned. No command text, brief or output is stored | The relay restarts Codex's app-server if it exits; each reconnection is a new incarnation |
 
