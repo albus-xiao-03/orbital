@@ -15,11 +15,11 @@ The table below is machine-readable.
 - `report`: report the result to the user;
 - `continue`: go on with the next step of the `SKILL.md` section you are following;
 - `read_task`: run `orbital-bridge task TASK_ID`, with the task id the first line printed, and look its outcome up here;
-- `wait_then_read_task`: run `orbital-bridge task TASK_ID --max-wait 25`, again each time it exits 6, and look its outcome up here;
+- `follow_task`: follow the task as the Follow section of `SKILL.md` says: run `orbital-bridge events TASK_ID --after NEXT_AFTER --follow --max-wait 25`, with the task's id and NEXT_AFTER 0, look each run's outcome up here, tell the user what its events say, and run it again from its summary's `next_after` until the task's events have ended; then run `orbital-bridge task TASK_ID` and look its outcome up here;
 - `resend`: run this task's submission again: the same command, unchanged, with `--resend` added after the task id, and the same brief on standard input; look its outcome up here;
 - `read_request`: run `orbital-bridge propose status REQUEST_ID`, with the request id the first line printed, and look its outcome up here;
 - `wait_for_request`: tell the user what `say` says, then run `orbital-bridge propose status REQUEST_ID --wait`, with the request's `request_id`; it prints the request, then again each time its state changes, and ends once the request is closed: look its last line up here; if your tool stops it before it ends, run it again;
-- `follow_first_task`: tell the user what `say` says, then run `orbital-bridge task FIRST_TASK_ID --max-wait 25`, with the request's `first_task_id`, again each time it exits 6, and look its outcome up here: that task is the request's brief, which ORBITAL started in the new session;
+- `follow_first_task`: tell the user what `say` says, then follow the request's first task as `follow_task` says, with the request's `first_task_id` as its id: `orbital-bridge events FIRST_TASK_ID --after NEXT_AFTER --follow --max-wait 25` until its events have ended, then `orbital-bridge task FIRST_TASK_ID`, and look its outcome up here: that task is the request's brief, which ORBITAL started in the new session;
 - `report_delivery`: run `orbital-bridge selection`, then `orbital-bridge task FIRST_TASK_ID`, with the request's `first_task_id`; report the request's `state` and `closed_reason`, the selection, and whether the brief may have reached the new session, from that task's `delivery` (`not_released`: it was not released to Claude; `provider_error`: it reached the provider and failed; `unknown`: it may have reached Claude; `admitted`: Claude took it in), or, when the host service does not know the task (`unknown_task`), that the first task was never created and the brief reached nothing; then do nothing more for this request until the user answers;
 - `stop_and_ask`: stop, and do what the Selection changed section of `SKILL.md` says: read the selection, tell the user what changed, ask what to do with the brief, and do nothing with it until the user answers;
 - `stop_and_report`: report the outcome, with everything the command printed about it, and do nothing more for this request until the user answers.
@@ -160,7 +160,7 @@ The table below is machine-readable.
     {
       "command": "delegate",
       "exit": 6,
-      "next": "wait_then_read_task",
+      "next": "follow_task",
       "say": "The task was taken in, and Claude is working on it or about to."
     },
     {
@@ -328,7 +328,7 @@ The table below is machine-readable.
     {
       "command": "task",
       "exit": 6,
-      "next": "wait_then_read_task",
+      "next": "follow_task",
       "say": "The task was taken in, and Claude is working on it or about to."
     },
     {
@@ -391,6 +391,37 @@ The table below is machine-readable.
       "code": "selection_held",
       "next": "stop_and_report",
       "say": "The task was closed before it started because a hold was opened: nothing ran. Report it, with the message printed."
+    },
+    {
+      "command": "events",
+      "exit": 0,
+      "next": "continue",
+      "say": "The read ended: an event that needs you arrived, the task's events ended, or the wait did. Tell the user what the events say, then read on or read the task, as the Follow section says."
+    },
+    {
+      "command": "events",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error: report the error printed. Nothing was read."
+    },
+    {
+      "command": "events",
+      "exit": 4,
+      "next": "stop_and_report",
+      "say": "ORBITAL's host service could not be reached for the whole wait, or its answer was not valid: what the task did meanwhile is unknown, not failed. Keep the task id and the last `next_after`, never write a new brief, and follow the task again when the user asks."
+    },
+    {
+      "command": "events",
+      "exit": 4,
+      "code": "unknown_task",
+      "next": "stop_and_report",
+      "say": "The host service has no task with this id: report it. Never submit a brief for it by yourself."
+    },
+    {
+      "command": "events",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused the read: report the code and message printed."
     },
     {
       "command": "propose --print-delimiter",
@@ -584,7 +615,7 @@ The table below is machine-readable.
     {
       "of": "task",
       "status": "running",
-      "next": "wait_then_read_task",
+      "next": "follow_task",
       "say": "Claude is working on the task."
     },
     {
