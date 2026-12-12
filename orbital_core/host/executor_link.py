@@ -1,10 +1,21 @@
-"""The host service's link to the executor (``/x1/``, executor key; plan R1a section 7.4)."""
+"""The host service's link to the executor (``/x1/``, executor key; plan R1a section 7.4).
+
+R2 (section 6.2): the executor's control events are read by :class:`StateStream`, a thread with a
+link client of its own long-polling ``GET /x1/state`` from the host's cursor; ``progress_relay.py``
+reads the progress stream the same way (:class:`ExecutorStream`).
+"""
 
 from __future__ import annotations
 
-from typing import Any
+import logging
+import threading
+import time
+from collections.abc import Callable, Mapping
+from typing import Any, Protocol
 from urllib.parse import urlencode
 
+from orbital_core.bridges.models.event_class import EventClass
+from orbital_core.bridges.models.event_page import MAX_PAGE_EVENTS, MAX_WAIT_SECONDS
 from orbital_core.bridges.models.executor_command import ExecutorCommand, ExecutorCommandKind
 from orbital_core.bridges.models.launcher_command import CommandReceipt, HostClockStamp
 from orbital_core.bridges.models.utils import new_id, utc_now
@@ -17,6 +28,11 @@ from orbital_core.bridges.utils import (
 from orbital_core.host.authority_store import AuthorityStore
 from orbital_core.host.launcher_link import CheckedLink
 from orbital_core.host.utils import HostClock, LinkClient, LinkError
+
+LOG = logging.getLogger(__name__)
+
+STREAM_RETRY_SECONDS = 1.0
+"""The pause after a failed read of an executor stream before the next one."""
 
 
 class ExecutorLink(CheckedLink):
@@ -121,3 +137,134 @@ class ExecutorLink(CheckedLink):
         with self._store.transaction():
             self._store.record_receipt(command_id, receipt.to_dict(), utc_now())
         return receipt
+
+
+class StreamIngest(Protocol):
+    """Takes one answer of an executor stream (R2 section 6.2) and returns the stream's cursor."""
+
+    def __call__(
+        self, stream: EventClass, page: Mapping[str, Any], *, sent_ns: int, received_ns: int
+    ) -> int: ...
+
+
+class ExecutorStream:
+    """One of the executor's event streams, read by a thread of its own (R2 section 6.2).
+
+    Each read asks for the events after the host's cursor, the executor holding it up to
+    ``MAX_WAIT_SECONDS`` until one arrives, and *ingest* takes the answer. The reader has a
+    link client of its own, so its waits never hold up the executor link's exchanges or
+    change their measurement (D29), and a failed read is tried again a second later. Every
+    answer ingested, an empty one too (the stream's heartbeat), is a delivery: the host
+    judges a missing final notice only while the state stream delivers (section 6.2, D18).
+    """
+
+    stream: EventClass
+    thread_name = "orbital-host-stream"
+
+    def __init__(
+        self,
+        client: LinkClient,
+        ingest: StreamIngest,
+        cursor: Callable[[EventClass], int],
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._client = client
+        self._ingest = ingest
+        self._cursor = cursor
+        self._monotonic = monotonic
+        self._stopped = threading.Event()
+        # Held while an answer is ingested, so nothing is ingested once stop() has returned.
+        self._gate = threading.Lock()
+        self._delivered_at: float | None = None
+        self._failing = False
+        self._thread: threading.Thread | None = None
+
+    def path(self, after: int) -> str:
+        """The read of the events after *after*."""
+        raise NotImplementedError
+
+    def start(self) -> None:
+        """Read on a thread of its own until :meth:`stop`."""
+        thread = threading.Thread(target=self._run, name=self.thread_name, daemon=True)
+        self._thread = thread
+        thread.start()
+
+    def stop(self) -> None:
+        """Stop reading: once this returns, nothing more is ingested; a read in flight ends
+        within its wait, its answer unused."""
+        with self._gate:
+            self._stopped.set()
+
+    def join(self, timeout: float) -> None:
+        """Wait up to *timeout* seconds for the thread to end."""
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    def delivered_within(self, seconds: float) -> bool:
+        """Whether an answer was ingested in the last *seconds* seconds."""
+        delivered = self._delivered_at
+        return delivered is not None and self._monotonic() - delivered <= seconds
+
+    def read_once(self) -> bool:
+        """One read and its ingestion; ``False`` when either failed (logged once per outage)."""
+        try:
+            reply = self._client.call("GET", self.path(self._cursor(self.stream)))
+        except LinkError as exc:
+            return self._failed(str(exc))
+        except Exception:  # the store closing under a stop, or a fault: logged, then retried
+            if not self._stopped.is_set():
+                LOG.exception("reading the executor's %s stream failed", self.stream.value)
+            return False
+        if reply.status != 200:
+            return self._failed(f"the executor answered {reply.status}")
+        with self._gate:
+            if self._stopped.is_set():
+                return True
+            try:
+                self._ingest(
+                    self.stream,
+                    reply.document,
+                    sent_ns=reply.sent_ns,
+                    received_ns=reply.received_ns,
+                )
+            except ValueError as exc:
+                return self._failed(f"its answer was refused ({exc})")
+            except Exception:  # a fault in the store: logged, then retried
+                LOG.exception("ingesting the executor's %s stream failed", self.stream.value)
+                return False
+            self._delivered_at = self._monotonic()
+        if self._failing:
+            self._failing = False
+            LOG.info("the executor's %s stream is read again", self.stream.value)
+        return True
+
+    def _run(self) -> None:
+        while not self._stopped.is_set():
+            if not self.read_once():
+                self._stopped.wait(STREAM_RETRY_SECONDS)
+
+    def _failed(self, reason: str) -> bool:
+        if not self._failing:
+            self._failing = True
+            LOG.warning("the executor's %s stream cannot be read: %s", self.stream.value, reason)
+        return False
+
+
+class StateStream(ExecutorStream):
+    """The executor's control events (R2 section 6.2), read from ``GET /x1/state`` with no
+    dispatch and no record: everything a coordinator may act on arrives on this stream."""
+
+    stream = EventClass.CONTROL
+    thread_name = "orbital-host-events"
+
+    def path(self, after: int) -> str:
+        query = [
+            ("events_after", str(after)),
+            ("events_limit", str(MAX_PAGE_EVENTS)),
+            ("wait", str(MAX_WAIT_SECONDS)),
+            ("dispatches", "0"),
+            ("limit", "0"),
+        ]
+        return f"{EXECUTOR_STATE_PATH}?{urlencode(query)}"
