@@ -33,6 +33,16 @@ Settings section 7.8 does not name:
   ``PATH`` and ``HOME`` (default: the system's programs and the user database's home), so a
   fixture's programs are found as ``claude`` is in a worker sandbox. Refused otherwise.
 
+R2 adds (its sections 6.4, 6.6 and 12):
+
+- ``ORBITAL_WORKER_SOCKET`` (``<state>/worker.sock``): the worker socket, where ``orbital-report``
+  reaches the executor. Another path's directory must be the executor user's and writable by
+  no one else. The ``orbital-report`` shim is always in ``<state>/bin``.
+- ``ORBITAL_EVENT_MAX_PAYLOAD``, ``ORBITAL_EVENT_PROGRESS_RATE``, ``ORBITAL_EVENT_PROGRESS_BURST``,
+  ``ORBITAL_EVENT_PROGRESS_PER_TASK``, ``ORBITAL_EVENT_CONTROL_RESERVE``,
+  ``ORBITAL_EVENT_MAX_WAITERS`` and ``ORBITAL_EXECUTOR_OUTBOX_LIMIT``: the reporting bounds, each an
+  integer within its range (:class:`~orbital_core.bridges.reports.utils.ReportBounds`).
+
 The test profile is set only by ``serve --test-profile``, never from the environment or the
 host link: under it the executor serves dispatches where the worker profile does not hold, and
 its ``hello`` says so.
@@ -48,6 +58,7 @@ from typing import Self
 
 from orbital_core.bridges.auth.shared_key import SharedKey
 from orbital_core.bridges.models.time_bound import DEFAULT_DRIFT_PPM, NS_PER_SECOND
+from orbital_core.bridges.reports.utils import ReportBounds
 from orbital_core.bridges.utils import (
     env_float,
     env_int,
@@ -96,6 +107,9 @@ class ServerConfig:
     max_request_bytes: int = 16 * 1024 * 1024
     socket_timeout_seconds: float = 30.0
     clock_skew_seconds: int = 300
+    # R2: the worker socket (None: <state>/worker.sock) and the reporting bounds.
+    worker_socket: Path | None = None
+    report_bounds: ReportBounds = field(default_factory=ReportBounds)
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, SharedKey):
@@ -120,6 +134,12 @@ class ServerConfig:
             not isinstance(self.tool_home, Path) or not self.tool_home.is_absolute()
         ):
             raise ValueError("tool_home must be an absolute path")
+        if self.worker_socket is not None and (
+            not isinstance(self.worker_socket, Path) or not self.worker_socket.is_absolute()
+        ):
+            raise ValueError("worker_socket must be an absolute path")
+        if not isinstance(self.report_bounds, ReportBounds):
+            raise ValueError("report_bounds must be a ReportBounds")
         if not self.leftover_grace_seconds >= 0:
             raise ValueError("the leftover grace cannot be negative")
         if self.freeze_margin_ns < 0:
@@ -146,6 +166,16 @@ class ServerConfig:
     def owner_path(self) -> Path:
         """Who holds the executor's scope, for diagnosis."""
         return self.state_dir / "executor.owner"
+
+    @property
+    def worker_socket_path(self) -> Path:
+        """Where ``orbital-report`` reaches the executor (R2 section 6.4)."""
+        return self.worker_socket or self.state_dir / "worker.sock"
+
+    @property
+    def shim_dir(self) -> Path:
+        """The ``orbital-report`` shim's directory, first on each command's ``PATH``."""
+        return self.state_dir / "bin"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, *, test_profile: bool = False) -> Self:
@@ -178,6 +208,8 @@ class ServerConfig:
         if tool_home is not None and not test_profile:
             raise ValueError(f"ORBITAL_TOOL_HOME {TEST_ONLY}")
         workdir = env_text(source, "ORBITAL_BRIDGE_WORKDIR", "")
+        worker_socket = env_path(source, "ORBITAL_WORKER_SOCKET", None)
+        report_bounds = ReportBounds.from_env(source)
         return cls(
             key=key,
             bind=_address(source, "ORBITAL_EXECUTOR_BIND"),
@@ -195,6 +227,8 @@ class ServerConfig:
             test_profile=test_profile,
             tool_path=tool_path or TOOL_PATH,
             tool_home=tool_home,
+            worker_socket=worker_socket,
+            report_bounds=report_bounds,
         )
 
 
