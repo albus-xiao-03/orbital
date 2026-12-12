@@ -9,13 +9,23 @@ here is the executor of Claude Code's tool commands, one per worker sandbox user
   hello, the host's lease, the host's tool commands, their receipts and the executor's state;
 - ``/e1/``, the exec service, under each dispatch's own tokens (:mod:`.exec_service`): the
   commands the launcher's exec client sends, and its control operations;
+- the worker socket (R2 sections 6.4, 7.3; :mod:`.worker_server`), where ``orbital-report``
+  reports for its task, under the task's capability and from a command of the task;
 - a watch: the executor's clocks and time bound, each dispatch's deadline and leftover grace,
-  and the orphans it inherits as a subreaper.
+  each reporting window's cutoff, and the orphans it inherits as a subreaper.
 
 Every fact the executor states lives in its store (``executor.sqlite3``), written before the
-answer that depends on it; its evidence stream is the host's to read (``GET /x1/state``). At
-start the executor sweeps what an earlier incarnation left (its dispatch cgroups killed, every
-dispatch it had stated ``lost``) before it answers anyone, under a new epoch.
+answer that depends on it; its evidence stream is the host's to read (``GET /x1/state``), and
+from R2 the worker's events too: the control events with the state, the milestones at
+``GET /x1/progress``. At start the executor sweeps what an earlier incarnation left (its
+dispatch cgroups killed, every dispatch it had stated ``lost``, every reporting window it left
+open closed ``executor_restarted``) before it answers anyone, under a new epoch.
+
+R2's layout: the ``orbital-report`` shim is written to ``<state>/bin`` at start. When the
+commands run as another user than the executor, the state directory is ``0711`` and ``bin/``
+``0755``, so they reach the shim and the worker socket (``0666``; the worker server closes
+every connection of another user) without listing or creating anything there. Every other
+file stays ``0600``.
 """
 
 from __future__ import annotations
@@ -24,7 +34,9 @@ import contextlib
 import logging
 import os
 import secrets
+import shlex
 import shutil
+import stat
 import sys
 import threading
 from collections.abc import Callable, Mapping
@@ -38,8 +50,15 @@ from orbital_core.bridges.executor.claude_code_executor import ClaudeCodeExecuto
 from orbital_core.bridges.executor.process_inspector import KnownPrograms, ProcessInspector
 from orbital_core.bridges.executor.process_runner import ProcessRunner
 from orbital_core.bridges.executor.utils.claude_code_executor import ToolUser
-from orbital_core.bridges.executor.utils.process_runner import boot_id, set_child_subreaper
+from orbital_core.bridges.executor.utils.process_runner import (
+    boot_id,
+    parent_pid,
+    set_child_subreaper,
+    start_ticks,
+)
 from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.event_class import EventClass
+from orbital_core.bridges.models.event_page import DEFAULT_PAGE_EVENTS
 from orbital_core.bridges.models.executor_command import ExecutorCommand, ExecutorCommandKind
 from orbital_core.bridges.models.launcher_command import (
     CommandReceipt,
@@ -53,8 +72,12 @@ from orbital_core.bridges.models.utils import (
     is_uuid,
     utc_now,
 )
+from orbital_core.bridges.reports.capability_registry import CapabilityRegistry, CloseReason
+from orbital_core.bridges.reports.peer_attribution import PeerAttribution
+from orbital_core.bridges.reports.report_outbox import ReportOutbox, ReportStore, ReportStoreError
 from orbital_core.bridges.server.errors import ExecutorRefusalError, ExecutorStartError
 from orbital_core.bridges.server.exec_service import ExecServer
+from orbital_core.bridges.server.executor_store_schema import ExecutorStoreError
 from orbital_core.bridges.server.request_handler import ExecutorLinkServer
 from orbital_core.bridges.server.scope_lock import LockHeldError, ScopeLock
 from orbital_core.bridges.server.server_config import ServerConfig
@@ -69,6 +92,7 @@ from orbital_core.bridges.server.utils import (
     clock_sample,
     profile_report,
 )
+from orbital_core.bridges.server.worker_server import WorkerServer, WorkerService
 from orbital_core.bridges.utils import boot_clock_ns, make_non_dumpable
 
 LOG = logging.getLogger("orbital_core.bridges.server")
@@ -76,6 +100,17 @@ LOG = logging.getLogger("orbital_core.bridges.server")
 WATCH_SECONDS = 0.1
 SWEEP_TIMEOUT_SECONDS = 5.0
 JOIN_SECONDS = 10.0
+
+SHIM_NAME = "orbital-report"
+"""The helper's command in ``<state>/bin``, first on each command's ``PATH`` (R2 section
+6.4)."""
+
+SHIM_MODE = 0o755
+"""``<state>/bin`` and the shim: the tool user runs it; only the executor's user writes."""
+
+SHARED_STATE_MODE = 0o711
+"""The state directory when the commands run as another user: they traverse it to the
+worker socket and the shim, and can neither list it nor create anything in it."""
 
 
 def release_dir() -> Path:
@@ -121,7 +156,11 @@ class BridgeServer:
         self._trees: ToolTrees | None = None
         self._link_server: ExecutorLinkServer | None = None
         self._exec_server: ExecServer | None = None
-        self._serving: list[ExecutorLinkServer | ExecServer] = []
+        self._worker_server: WorkerServer | None = None
+        self._report_store: ReportStore | None = None
+        self._outbox: ReportOutbox | None = None
+        self._reports: CapabilityRegistry | None = None
+        self._serving: list[ExecutorLinkServer | ExecServer | WorkerServer] = []
         self._threads: list[threading.Thread] = []
         self._stopping = threading.Event()
         self._stop_requested = threading.Event()
@@ -153,6 +192,20 @@ class BridgeServer:
         if self._exec_server is None:
             raise RuntimeError("the executor is not serving")
         return self._exec_server.port
+
+    @property
+    def worker_socket(self) -> Path:
+        """The worker socket's path (R2 section 7.3)."""
+        if self._worker_server is None:
+            raise RuntimeError("the executor is not serving")
+        return self._worker_server.socket_path
+
+    @property
+    def reports(self) -> CapabilityRegistry:
+        """The capabilities and reporting windows (R2 section 6.4)."""
+        if self._reports is None:
+            raise RuntimeError("the executor is not serving")
+        return self._reports
 
     @property
     def registry(self) -> TaskRegistry:
@@ -200,6 +253,33 @@ class BridgeServer:
             self.log.warning("the executor could not become a subreaper (D17)")
         registry = TaskRegistry.open(config.store_path, release=RELEASE)
         self._registry = registry
+        # R2: the reports layer's own connection to the record the registry migrated.
+        try:
+            report_store = ReportStore.open(config.store_path)
+        except ReportStoreError as exc:
+            raise ExecutorStartError(str(exc)) from None
+        self._report_store = report_store
+        outbox = ReportOutbox(report_store)
+        self._outbox = outbox
+        reports = CapabilityRegistry(outbox, config.report_bounds, cutoff=self._report_cutoff)
+        self._reports = reports
+        try:
+            # Their tokens died with the process that held them.
+            windows_closed = reports.startup()
+        except ReportStoreError as exc:
+            raise ExecutorStartError(
+                f"the reporting windows an earlier executor left open cannot be closed ({exc})"
+            ) from None
+        boot: str | None = None
+        with contextlib.suppress(OSError):
+            boot = boot_id()
+        attribution = PeerAttribution(
+            report_store,
+            boot_id=boot or "unknown",
+            executor_pid=os.getpid(),
+            parent_of=parent_pid,
+            start_of=start_ticks,
+        )
         self.started_at = utc_now()
         self._started_boot_ns = self._boot()
         self._scope.record_owner(
@@ -222,6 +302,12 @@ class BridgeServer:
             raise ExecutorStartError(str(exc)) from None
         if config.tool_home is not None:
             user = ToolUser(user.name, user.uid, user.gid, user.groups, config.tool_home)
+        if not user.is_executor:
+            state.chmod(SHARED_STATE_MODE)
+        socket_path = config.worker_socket_path
+        if config.worker_socket is not None:
+            _check_socket_directory(socket_path.parent)
+        self._write_shim()
         try:
             shell = shutil.which(config.worker_shell, path=config.tool_path)
         except ValueError:
@@ -266,12 +352,11 @@ class BridgeServer:
                 tool_path=config.tool_path,
                 config_dir=user.home / ".claude",
             ),
+            reports=reports,
+            attribution=attribution,
         )
         self._supervisor = supervisor
         lost = supervisor.reconcile(swept)
-        boot: str | None = None
-        with contextlib.suppress(OSError):
-            boot = boot_id()
         self._append(
             "executor_started",
             detail={
@@ -287,6 +372,8 @@ class BridgeServer:
                 "cgroup": None if config.cgroup is None else str(config.cgroup),
                 "cgroup_problem": self._cgroup_problem,
                 "subreaper": self._subreaper,
+                "worker_socket": str(socket_path),
+                "report_windows_closed": windows_closed,
             },
         )
         if swept or lost:
@@ -311,10 +398,27 @@ class BridgeServer:
             max_request_bytes=config.max_request_bytes,
             socket_timeout_seconds=config.socket_timeout_seconds,
         )
-        for name, server in (
+        try:
+            worker_server = WorkerServer(
+                socket_path,
+                WorkerService(reports, attribution, supervisor.report_facts),
+                attribution,
+                allowed_uids={user.uid, os.geteuid()},
+                log=self.log,
+                socket_timeout_seconds=config.socket_timeout_seconds,
+            )
+        except OSError as exc:
+            raise ExecutorStartError(
+                f"the worker socket {socket_path} cannot be served ({exc})"
+            ) from None
+        self._worker_server = worker_server
+        reports.start()
+        servers: tuple[tuple[str, ExecutorLinkServer | ExecServer | WorkerServer], ...] = (
             ("executor-x1", self._link_server),
             ("executor-e1", self._exec_server),
-        ):
+            ("executor-worker", worker_server),
+        )
+        for name, server in servers:
             thread = threading.Thread(target=server.serve_forever, name=name, daemon=True)
             self._threads.append(thread)
             self._serving.append(server)
@@ -323,11 +427,13 @@ class BridgeServer:
         self._threads.append(watch)
         watch.start()
         self.log.info(
-            "executor serving /x1/ on %s:%s and /e1/ on %s:%s for %s (epoch %s%s)",
+            "executor serving /x1/ on %s:%s, /e1/ on %s:%s and the worker socket at %s "
+            "for %s (epoch %s%s)",
             config.bind,
             self._link_server.port,
             config.exec_bind,
             self._exec_server.port,
+            socket_path,
             config.workdir,
             self.epoch,
             ", test profile" if config.test_profile else "",
@@ -345,8 +451,9 @@ class BridgeServer:
         self._stop_requested.set()
 
     def stop(self) -> None:
-        """Stop serving and release everything (idempotent): new commands are refused first,
-        then every live dispatch's tools are ended, then the host's link closes."""
+        """Stop serving and release everything (idempotent): new commands and reports are
+        refused first, then every live dispatch's tools are ended, then the host's link
+        closes."""
         with self._stop_lock:
             if self._stopped:
                 return
@@ -354,6 +461,8 @@ class BridgeServer:
         self._stopping.set()
         if self._exec_server is not None and self._exec_server in self._serving:
             self._exec_server.shutdown()
+        if self._worker_server is not None and self._worker_server in self._serving:
+            self._worker_server.shutdown()
         if self._supervisor is not None:
             live = self._supervisor.live_ids()
             self._supervisor.stop()
@@ -383,11 +492,19 @@ class BridgeServer:
     def _close(self) -> None:
         self._stopping.set()
         self._serving = []
-        for server in (self._exec_server, self._link_server):
+        for server in (self._exec_server, self._worker_server, self._link_server):
             if server is not None:
                 server.server_close()
         self._exec_server = None
+        self._worker_server = None
         self._link_server = None
+        if self._reports is not None:
+            # Windows still closing are closed at the next start (executor_restarted).
+            self._reports.stop()
+        self._outbox = None
+        if self._report_store is not None:
+            self._report_store.close()
+            self._report_store = None
         if self._registry is not None:
             self._registry.close()
             self._registry = None
@@ -395,6 +512,27 @@ class BridgeServer:
         if self._previous_umask is not None:
             os.umask(self._previous_umask)
             self._previous_umask = None
+
+    def _write_shim(self) -> Path:
+        """``<state>/bin/orbital-report``, written when absent or different (R2 section 6.4).
+        The executor's interpreter runs isolated (``-I``): a command's working directory or
+        environment cannot put another ``orbital_core`` first."""
+        directory = self.config.shim_dir
+        try:
+            directory.mkdir(mode=SHIM_MODE, exist_ok=True)
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                raise ExecutorStartError(f"{directory} is not a directory of the executor's user")
+            directory.chmod(SHIM_MODE)
+            shim = directory / SHIM_NAME
+            text = shim_text(self._python, self._release)
+            if _current_shim(shim) != text:
+                _replace(shim, text.encode("utf-8"), SHIM_MODE)
+        except OSError as exc:
+            raise ExecutorStartError(
+                f"the orbital-report shim cannot be written in {directory} ({exc})"
+            ) from None
+        return shim
 
     def _watch(self) -> None:
         supervisor = self._require_supervisor()
@@ -441,6 +579,12 @@ class BridgeServer:
 
     def _append(self, kind: str, *, detail: Mapping[str, Any] | None = None) -> int:
         return self._require_supervisor().append(kind, detail=detail)
+
+    def _report_cutoff(self, dispatch_id: str) -> CloseReason | None:
+        """The capability registry's hook at each admission instant: the supervisor's
+        cutoff, once it runs (before, nothing is served)."""
+        supervisor = self._supervisor
+        return None if supervisor is None else supervisor.report_cutoff(dispatch_id)
 
     # --- /x1/hello and lease ---------------------------------------------------------------------
 
@@ -608,9 +752,22 @@ class BridgeServer:
     # --- /x1/state -------------------------------------------------------------------------------
 
     def state_document(
-        self, *, after: int, limit: int, dispatch_id: str | None, dispatches: int
+        self,
+        *,
+        after: int,
+        limit: int,
+        dispatch_id: str | None,
+        dispatches: int,
+        events_after: int | None = None,
+        events_limit: int = DEFAULT_PAGE_EVENTS,
+        wait: int = 0,
     ) -> dict[str, Any]:
-        """Each dispatch's tool tree now, and the evidence stream after *after*."""
+        """Each dispatch's tool tree now, and the evidence stream after *after*. With
+        *events_after* (R2 section 6.2), also the control events after it, waited for up to
+        *wait* seconds; the tool trees are read once the wait ends."""
+        events: dict[str, Any] = {}
+        if events_after is not None:
+            events = self._events(EventClass.CONTROL, events_after, events_limit, wait)
         registry = self._require_registry()
         supervisor = self._require_supervisor()
         records = registry.records(after=after, limit=limit, dispatch_id=dispatch_id)
@@ -622,6 +779,49 @@ class BridgeServer:
             "dispatches": supervisor.documents(dispatch_id, limit=dispatches),
             "records": [record.to_dict() for record in records],
             "last_record_sequence": registry.last_record_sequence(),
+            **events,
+        }
+
+    def progress_document(self, *, after: int, limit: int, wait: int) -> dict[str, Any]:
+        """``/x1/progress``: the milestones after *after* (R2 section 6.2's progress stream),
+        waited for up to *wait* seconds."""
+        events = self._events(EventClass.PROGRESS, after, limit, wait)
+        registry = self._require_registry()
+        return {
+            "boot_ns": self._boot(),
+            "instance_id": registry.instance_id,
+            "epoch": self.epoch,
+            **events,
+        }
+
+    def _events(self, event_class: EventClass, after: int, limit: int, wait: int) -> dict[str, Any]:
+        """A page of *event_class*'s events after *after*, and the outbox's newest sequence.
+
+        The read first marks that class's events up to *after* ingested: the host commits a
+        page before it asks for the next. Only the progress share counts what is not
+        ingested, so a mark that cannot be written is logged and the page still served. The
+        wait holds no lock; it returns at the first event after *after*, or when it ends
+        (an empty page: the stream's heartbeat)."""
+        outbox = self._require_outbox()
+        try:
+            try:
+                outbox.mark_ingested(event_class, after)
+            except ReportStoreError as exc:
+                self.log.warning(
+                    "the outbox could not mark the %s events up to %d ingested (%s)",
+                    event_class.value,
+                    after,
+                    exc,
+                )
+            if wait > 0:
+                outbox.wait(event_class, after, wait)
+            page = outbox.page(event_class, after, limit)
+            latest = outbox.latest_seq()
+        except ReportStoreError as exc:
+            raise ExecutorStoreError(f"the outbox could not be read ({exc})") from exc
+        return {
+            "events": [event.to_dict() for event in page],
+            "latest_executor_seq": latest,
         }
 
     def _require_registry(self) -> TaskRegistry:
@@ -630,6 +830,13 @@ class BridgeServer:
                 503, ErrorCode.EXECUTOR_UNAVAILABLE, "The executor's store is not open."
             )
         return self._registry
+
+    def _require_outbox(self) -> ReportOutbox:
+        if self._outbox is None:
+            raise ExecutorRefusalError(
+                503, ErrorCode.EXECUTOR_UNAVAILABLE, "The executor's store is not open."
+            )
+        return self._outbox
 
     def _require_supervisor(self) -> TaskSupervisor:
         if self._supervisor is None:
@@ -657,9 +864,76 @@ def _stamp(value: object) -> HostClockStamp:
         ) from None
 
 
+def shim_text(python: str, release: Path) -> str:
+    """The ``orbital-report`` shim: ``#!/bin/sh``, then ``exec <python> -I -c <code> "$@"``,
+    where the code puts *release* (the directory ``orbital_core`` is imported from) first on
+    ``sys.path`` and runs ``orbital_core.bridges.worker`` as ``__main__``."""
+    code = (
+        "import runpy, sys; "
+        f"sys.path.insert(0, {str(release)!r}); "
+        "runpy.run_module('orbital_core.bridges.worker', run_name='__main__', alter_sys=True)"
+    )
+    return f'#!/bin/sh\nexec {shlex.quote(python)} -I -c {shlex.quote(code)} "$@"\n'
+
+
+def _current_shim(path: Path) -> str | None:
+    """The shim's text if it is a regular file of the executor's user with its mode, else
+    ``None`` (it is written again)."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != SHIM_MODE
+    ):
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _replace(path: Path, data: bytes, mode: int) -> None:
+    """Write *data* to *path* whole, with *mode*: a new file beside it, synced, renamed over
+    it."""
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open(temporary, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
+
+
+def _check_socket_directory(directory: Path) -> None:
+    """Another worker socket path (``ORBITAL_WORKER_SOCKET``): its directory must be the
+    executor user's and writable by no one else, so no one else can create or replace the
+    socket."""
+    try:
+        info = directory.stat()
+    except OSError as exc:
+        raise ExecutorStartError(
+            f"the worker socket's directory {directory} cannot be read ({exc.strerror})"
+        ) from None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ExecutorStartError(
+            f"the worker socket's directory {directory} must be a directory of the executor's "
+            "user that no one else can write"
+        )
+
+
 def _content(envelope: Mapping[str, Any]) -> dict[str, Any]:
     """A command without its clock stamp, which every exchange renews."""
     return {key: value for key, value in envelope.items() if key != "clock"}
 
 
-__all__ = ["BridgeServer", "release_dir"]
+__all__ = ["BridgeServer", "release_dir", "shim_text"]
