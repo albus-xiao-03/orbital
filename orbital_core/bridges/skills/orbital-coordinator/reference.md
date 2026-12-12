@@ -6,8 +6,8 @@ This file belongs to the `orbital-coordinator` skill. Its digest and size are re
 
 The table below is machine-readable.
 
-- `outcomes` says what to do after a command. Take the entries with the command you ran (`delegate --print-delimiter` for that form of it; `delegate` for a resend too) and its exit status (`exit`). An entry that names a `code` applies when the last line printed with an `error` carries that `code`; for `skills check`, an entry that names a `result` applies when its last line prints that `result`. An entry that also names `after` applies only right after that outcome for the same task, and is chosen over the same entry without `after`; in `after`, `delegate --resend` is a resend and `delegate` a submission without `--resend`. When no such entry applies, the entry that names neither applies.
-- `states` says what a task record or a request means, wherever you read one: a task by its `status` and its `error`'s `code`, a request by its `state` (`superseded`: a request in `pending` whose `superseded_decision_ids` is not empty). The same rule picks the entry.
+- `outcomes` says what to do after a command. Take the entries with the command you ran (`delegate --print-delimiter` and `propose --print-delimiter` for those forms; `delegate` for a resend too; `propose` for `propose create` and `propose switch`) and its exit status (`exit`). An entry that names a `code` applies when the last line printed with an `error` carries that `code`; for `skills check`, an entry that names a `result` applies when its last line prints that `result`. An entry that also names `after` applies only right after that outcome for the same task or request, and is chosen over the same entry without `after`; in `after`, `delegate --resend` is a resend, `delegate` a submission without `--resend`, and `propose` a request for a change of session. When no such entry applies, the entry that names neither applies.
+- `states` says what a task record or a request means, wherever you read one: a task by its `status` and its `error`'s `code`, a request by its `state` (`superseded`: a request in `pending` whose `superseded_decision_ids` is not empty). The same rule picks the entry. When the last line a command printed holds a request (`request`), the request's entry here applies, whatever the exit status: `outcomes` names `propose` and its forms only for what they print without a request.
 
 `next` is your next action:
 
@@ -17,10 +17,14 @@ The table below is machine-readable.
 - `read_task`: run `orbital-bridge task TASK_ID`, with the task id the first line printed, and look its outcome up here;
 - `wait_then_read_task`: run `orbital-bridge task TASK_ID --max-wait 25`, again each time it exits 6, and look its outcome up here;
 - `resend`: run this task's submission again: the same command, unchanged, with `--resend` added after the task id, and the same brief on standard input; look its outcome up here;
+- `read_request`: run `orbital-bridge propose status REQUEST_ID`, with the request id the first line printed, and look its outcome up here;
+- `wait_for_request`: tell the user what `say` says, then run `orbital-bridge propose status REQUEST_ID --wait`, with the request's `request_id`; it prints the request, then again each time its state changes, and ends once the request is closed: look its last line up here; if your tool stops it before it ends, run it again;
+- `follow_first_task`: tell the user what `say` says, then run `orbital-bridge task FIRST_TASK_ID --max-wait 25`, with the request's `first_task_id`, again each time it exits 6, and look its outcome up here: that task is the request's brief, which ORBITAL started in the new session;
+- `report_delivery`: run `orbital-bridge selection`, then `orbital-bridge task FIRST_TASK_ID`, with the request's `first_task_id`; report the request's `state` and `closed_reason`, the selection, and whether the brief may have reached the new session, from that task's `delivery` (`not_released`: it was not released to Claude; `provider_error`: it reached the provider and failed; `unknown`: it may have reached Claude; `admitted`: Claude took it in), or, when the host service does not know the task (`unknown_task`), that the first task was never created and the brief reached nothing; then do nothing more for this request until the user answers;
 - `stop_and_ask`: stop, and do what the Selection changed section of `SKILL.md` says: read the selection, tell the user what changed, ask what to do with the brief, and do nothing with it until the user answers;
 - `stop_and_report`: report the outcome, with everything the command printed about it, and do nothing more for this request until the user answers.
 
-`say` tells you what the outcome means and what to tell the user. Nothing here makes you submit a brief by yourself: `resend` sends the same brief again under the same task id, checked against its retry record, once, and only after the host service said that it never received it.
+`say` tells you what the outcome means and what to tell the user. Nothing here makes you submit a brief or ask for a change of session by yourself: `resend` sends the same brief again under the same task id, checked against its retry record, once, and only after the host service said that it never received it.
 
 ```json
 {
@@ -387,6 +391,193 @@ The table below is machine-readable.
       "code": "selection_held",
       "next": "stop_and_report",
       "say": "The task was closed before it started because a hold was opened: nothing ran. Report it, with the message printed."
+    },
+    {
+      "command": "propose --print-delimiter",
+      "exit": 0,
+      "next": "continue",
+      "say": "Use the delimiter, request id, session and revision it printed in the request, exactly as printed."
+    },
+    {
+      "command": "propose --print-delimiter",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error: report the error printed. Nothing was read or sent."
+    },
+    {
+      "command": "propose --print-delimiter",
+      "exit": 4,
+      "next": "stop_and_report",
+      "say": "ORBITAL's host service could not be reached: the selection is unknown, so no change of session can be asked for from it."
+    },
+    {
+      "command": "propose --print-delimiter",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused the request: report the refusal code printed. Nothing was asked for."
+    },
+    {
+      "command": "propose",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error, or a brief that cannot be read or is empty: report the error printed. Nothing was sent."
+    },
+    {
+      "command": "propose",
+      "exit": 4,
+      "next": "read_request",
+      "say": "The outcome is unknown: the request may or may not have been recorded. Never write a new request and never take a new request id."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused the request: report the code and message printed. Nothing was recorded; never ask for the change again by yourself."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "stale_selection",
+      "next": "stop_and_ask",
+      "say": "The selection changed after the user authorized this request for it: nothing was recorded, and nothing runs anywhere."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "authority_revoked",
+      "next": "stop_and_ask",
+      "say": "The coordinator credential this request was signed with no longer holds (it was rotated, or the engagement was closed): nothing was recorded."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "request_pending",
+      "next": "stop_and_report",
+      "say": "Another request is still open (one at a time; the message names it): nothing was recorded. Report it; the user decides that request, or tells you to withdraw it."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "request_id_conflict",
+      "next": "stop_and_report",
+      "say": "This request id was already used for a different request: nothing new was recorded. Report it; never reuse a request id for other work, and take a new one only on the user's instruction."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "attestation_missing",
+      "next": "stop_and_report",
+      "say": "The host service found no attestation of this command: it was not run in the form the Sessions section of `SKILL.md` shows, or not from this conversation. Report it; nothing was recorded."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "codex_thread_mismatch",
+      "next": "stop_and_report",
+      "say": "The command did not come from the Codex thread this engagement is bound to: nothing was recorded. Report it."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "invalid_request",
+      "next": "stop_and_report",
+      "say": "The host service found the request invalid (an engagement bound to this conversation needs the request id, the session and the revision; a switch names a session that is available and not already selected): report the message printed. Nothing was recorded."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "session_not_found",
+      "next": "stop_and_report",
+      "say": "The session to switch to is not one of this engagement: nothing was recorded. Report it, and ask the user which session they mean."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "payload_too_large",
+      "next": "stop_and_report",
+      "say": "The brief is larger than the host service takes: nothing was sent. Report it; shortening the brief is the user's call."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "relay_unreachable",
+      "next": "stop_and_report",
+      "say": "The relay that attests this conversation's commands could not be asked: nothing was recorded. Report it; never ask for the change again by yourself."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
+      "code": "capability_missing",
+      "next": "stop_and_report",
+      "say": "ORBITAL's host service lacks a capability this command needs (the message names it): nothing was sent. Report it."
+    },
+    {
+      "command": "propose status",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error: report the error printed. Nothing was read."
+    },
+    {
+      "command": "propose status",
+      "exit": 4,
+      "next": "stop_and_report",
+      "say": "ORBITAL's host service could not be reached, or its answer did not verify: the request's state is not confirmed. Report it, with the request id, and read it again when the user says so."
+    },
+    {
+      "command": "propose status",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused the read: report the refusal code printed."
+    },
+    {
+      "command": "propose status",
+      "exit": 5,
+      "code": "request_not_found",
+      "next": "stop_and_report",
+      "say": "The host service knows no request with this id: report it."
+    },
+    {
+      "command": "propose status",
+      "exit": 5,
+      "code": "request_not_found",
+      "after": {
+        "command": "propose",
+        "exit": 4
+      },
+      "next": "stop_and_report",
+      "say": "The host service has no record of the request whose outcome was unknown: it was never recorded, and nothing waits for the user's decision. Report it; ask for the change again only on the user's instruction."
+    },
+    {
+      "command": "propose withdraw",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error: report the error printed. Nothing was sent."
+    },
+    {
+      "command": "propose withdraw",
+      "exit": 4,
+      "next": "stop_and_report",
+      "say": "The withdrawal was not confirmed: the request may or may not be withdrawn. Report it, with the request id, and read the request when the user says so."
+    },
+    {
+      "command": "propose withdraw",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused the withdrawal: report the code and message printed. The request is as it was."
+    },
+    {
+      "command": "propose withdraw",
+      "exit": 5,
+      "code": "request_not_found",
+      "next": "stop_and_report",
+      "say": "The host service knows no request with this id on this engagement: report it."
+    },
+    {
+      "command": "propose withdraw",
+      "exit": 5,
+      "code": "request_not_pending",
+      "next": "stop_and_report",
+      "say": "The request can no longer be withdrawn: it is closed, or the host service has recorded its authority to end the current session for it (the message says which). Report it."
     }
   ],
   "states": [
@@ -457,8 +648,8 @@ The table below is machine-readable.
     {
       "of": "request",
       "state": "pending",
-      "next": "report",
-      "say": "The request waits for the user's decision: report it."
+      "next": "wait_for_request",
+      "say": "The request waits for the user's decision, which they give in ORBITAL, not here: tell the user its request id, its purpose and the present session, then wait."
     },
     {
       "of": "request",
@@ -470,20 +661,20 @@ The table below is machine-readable.
     {
       "of": "request",
       "state": "approved",
-      "next": "report",
-      "say": "The user approved: report the signed cutoff, and that the first task starts only when the current work has ended, with the time then left."
+      "next": "wait_for_request",
+      "say": "The user approved: tell them the signed cutoff (`decision.execution_cutoff_at`), and that the first task starts only when the current work has ended, with the time then left until the cutoff. While the decision's `state` is `uncertain`, whether the change was made is not known yet: tell the user that too; ORBITAL's operator resolves it."
     },
     {
       "of": "request",
       "state": "applied",
-      "next": "report",
-      "say": "The change was made: report the selection it produced."
+      "next": "follow_first_task",
+      "say": "The change was made: tell the user the selection it produced (the session at `applied_revision`) and the signed cutoff. The brief runs in that session as the request's first task: follow it, and never submit the brief again."
     },
     {
       "of": "request",
       "state": "failed",
-      "next": "stop_and_report",
-      "say": "The activation was refused (the skill or the context changed after the user approved, or the time ran out: a new decision is needed), or it was aborted or left uncertain: report the selection and whether the brief may have reached the new session, from its delivery (`not_released`; `provider_error`, which means it reached the provider and failed; or `unknown`). Never resubmit the brief by yourself."
+      "next": "report_delivery",
+      "say": "The change was not made: the activation was refused (the skill or Claude Code's context changed after the user approved, or the time ran out: a new decision is needed), aborted, or left uncertain and then resolved by ORBITAL's operator; `closed_reason` says which. The brief may have reached the new session: the first task's delivery says whether. Never resubmit the brief by yourself."
     },
     {
       "of": "request",
@@ -495,13 +686,13 @@ The table below is machine-readable.
       "of": "request",
       "state": "expired",
       "next": "report",
-      "say": "No decision came in time: report it. A new request needs the user's instruction."
+      "say": "The request expired: no decision came in time, or the user's approval expired before the change could be made (`closed_reason` says which). Report it. A new request needs the user's instruction."
     },
     {
       "of": "request",
       "state": "stale",
       "next": "report",
-      "say": "The selection changed before the decision: report it. A new request needs the user's instruction."
+      "say": "The request went stale: the selection, the brief or Claude Code's context changed before the change could be made (`closed_reason` says which). Report it. A new request needs the user's instruction."
     },
     {
       "of": "request",
@@ -512,8 +703,8 @@ The table below is machine-readable.
     {
       "of": "request",
       "state": "cancelled",
-      "next": "report",
-      "say": "The request was cancelled: report it."
+      "next": "report_delivery",
+      "say": "ORBITAL's operator cancelled the request, before the change or while it was being made (`closed_reason`: `cancelled_by_operator` or `aborted_by_operator`). Never resubmit the brief by yourself."
     },
     {
       "of": "request",
