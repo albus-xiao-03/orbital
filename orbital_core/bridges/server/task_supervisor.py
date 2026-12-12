@@ -38,6 +38,17 @@ commands started:
   dispatch's tools are frozen (the kernel's ``frozen 1``), then ended (SIGTERM unless frozen,
   5 s, the kill). A freeze confirmed when U is already past the deadline (one that cannot be
   shown on time) is recorded ``freeze_late`` with its lateness.
+- **Reports (R2 sections 6.2, 6.4, 12).** For a dispatch whose ``open_tools`` says
+  ``worker_reports``, the capability is issued and persisted before the receipt. Its
+  reporting window closes at the root's end (the launcher's ``root_ended``, or the host's
+  ``close_tools``) and at the effective deadline, on the time bound with no margin: each
+  watch round for every open window, whatever the tools' state, and at each report's
+  admission (:meth:`TaskSupervisor.report_cutoff`). A lost time bound closes it too, for
+  good. Each command gets, added after R1a's allowlist, the shim directory first on
+  ``PATH`` and its task's ``ORBITAL_TASK_ID``, so that without a capability the helper
+  still names the task and exits 4 (section 6.4); while its dispatch's window is open,
+  also ``ORBITAL_WORKER_SOCKET`` and ``ORBITAL_WORKER_TOKEN``, and such a command is
+  anchored to its dispatch as soon as it starts.
 
 Every change is written to the dispatch's record before it acts (intent before effect); the
 record's points carry the bound [L, U] on the host's clock.
@@ -46,7 +57,9 @@ record's points carry the bound [L, U] on the host's clock.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
+import math
 import signal
 import threading
 import time
@@ -63,7 +76,7 @@ from orbital_core.bridges.executor.process_inspector import (
     session_files,
 )
 from orbital_core.bridges.executor.process_output import ENDED_TERMINATED, ProcessOutput
-from orbital_core.bridges.executor.process_runner import RunningTool, StartError
+from orbital_core.bridges.executor.process_runner import RunningTool, StartError, ToolSpec
 from orbital_core.bridges.executor.utils.claude_code_executor import ToolRequest
 from orbital_core.bridges.executor.utils.process_runner import (
     HelperFailure,
@@ -80,12 +93,20 @@ from orbital_core.bridges.models.utils import (
     format_time,
     new_id,
     optional_time,
+    read_bool,
+    read_enum,
+    read_int,
+    read_optional_uuid,
     read_sha256,
     read_time,
     read_uuid,
     require_exact_keys,
     utc_now,
 )
+from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode
+from orbital_core.bridges.reports.capability_registry import CapabilityRegistry, CloseReason
+from orbital_core.bridges.reports.peer_attribution import PeerAttribution, PendingStart
+from orbital_core.bridges.reports.report_outbox import ReportStoreError
 from orbital_core.bridges.server.errors import ExecutorRefusalError
 from orbital_core.bridges.server.executor_store_schema import (
     DispatchRow,
@@ -136,6 +157,11 @@ OPEN_KEYS = frozenset(
         "deadline_at",
     }
 )
+REPORT_KEYS = frozenset(
+    {"worker_reports", "worker_skill", "engagement_skill_install_id", "selection_revision"}
+)
+"""R2's ``open_tools`` keys, all four or none (section 7.2; ``selection_revision`` for
+``whoami``, section 7.3)."""
 EXTENSION_OPERATIONS = frozenset({"deadline_prepare", "deadline_commit"})
 CONTROL_OPERATIONS = (
     frozenset({"suspend_token", "freeze_tools", "terminate_tools", "root_ended"})
@@ -159,6 +185,39 @@ INSPECT_SECONDS = 1.0
 ClockSample = Callable[[], tuple[int, int, int]]
 # A host command's answer: its receipt state, reason and detail.
 Outcome = tuple[str, str | None, dict[str, Any]]
+
+
+@dataclass(frozen=True, slots=True)
+class ReportGrant:
+    """R2's part of ``open_tools``: whether the task's commands may report, how the worker
+    skill reaches the session, the engagement plugin's install id, and the selection
+    revision the dispatch runs under."""
+
+    worker_reports: bool
+    worker_skill: WorkerSkillMode
+    engagement_skill_install_id: str | None
+    selection_revision: int
+
+    @classmethod
+    def parse(cls, payload: Mapping[str, Any]) -> ReportGrant:
+        what = "open_tools"
+        revision = read_int(payload, "selection_revision", what)
+        if revision < 0:
+            raise ValueError("open_tools.selection_revision must be at least 0")
+        return cls(
+            read_bool(payload, "worker_reports", what),
+            read_enum(payload, "worker_skill", WorkerSkillMode, what),
+            read_optional_uuid(payload, "engagement_skill_install_id", what),
+            revision,
+        )
+
+    def fields(self) -> dict[str, Any]:
+        return {
+            "worker_reports": self.worker_reports,
+            "worker_skill": self.worker_skill.value,
+            "engagement_skill_install_id": self.engagement_skill_install_id,
+            "selection_revision": self.selection_revision,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,8 +247,11 @@ class DispatchTools:
         command_id: str,
         tree: ToolTree,
         opened_at: datetime,
+        reporting: ReportGrant | None = None,
     ) -> None:
         self.dispatch_id = dispatch_id
+        # R2's part of open_tools; None for R1a's six keys.
+        self.reporting = reporting
         self.task_id = task_id
         self.session_id = session_id
         self.deadline_at = deadline_at
@@ -234,7 +296,7 @@ class DispatchTools:
 
     def grant(self) -> dict[str, Any]:
         """What ``open_tools`` said, to compare a copy of it."""
-        return {
+        grant = {
             "dispatch_id": self.dispatch_id,
             "task_id": self.task_id,
             "session_id": self.session_id,
@@ -242,6 +304,9 @@ class DispatchTools:
             "control_token_sha256": self.control_digest,
             "deadline_at": format_time(self.deadline_at),
         }
+        if self.reporting is not None:
+            grant.update(self.reporting.fields())
+        return grant
 
     def document(self) -> dict[str, Any]:
         """The dispatch's record (tokens as digests only)."""
@@ -286,8 +351,14 @@ class TaskSupervisor:
         clock: ClockSample | None,
         log: logging.Logger | None = None,
         inspector: ProcessInspector | None = None,
+        reports: CapabilityRegistry | None = None,
+        attribution: PeerAttribution | None = None,
     ) -> None:
         self.config = config
+        # R2's reporting: capabilities and windows, and the commands' anchors. Without
+        # them (R1a's executor) nothing of R2 happens.
+        self.reports = reports
+        self.attribution = attribution
         self.registry = registry
         self.trees = trees
         self.executor = executor
@@ -399,7 +470,9 @@ class TaskSupervisor:
     def open_tools(self, command_id: str, payload: Mapping[str, Any]) -> Outcome:
         """``open_tools``: the dispatch's permission to run tools, persisted before the answer."""
         try:
-            require_exact_keys(payload, OPEN_KEYS, "open_tools")
+            reports = bool(REPORT_KEYS & set(payload))
+            keys = OPEN_KEYS | REPORT_KEYS if reports else OPEN_KEYS
+            require_exact_keys(payload, keys, "open_tools")
             what = "open_tools"
             dispatch_id = read_uuid(payload, "dispatch_id", what)
             task_id = read_uuid(payload, "task_id", what)
@@ -407,6 +480,7 @@ class TaskSupervisor:
             exec_digest = read_sha256(payload, "exec_token_sha256", what)
             control_digest = read_sha256(payload, "control_token_sha256", what)
             deadline_at = read_time(payload, "deadline_at", what)
+            reporting = ReportGrant.parse(payload) if reports else None
         except ValueError as exc:
             return "refused", "invalid_payload", {"message": str(exc)}
         grant = {
@@ -417,6 +491,8 @@ class TaskSupervisor:
             "control_token_sha256": control_digest,
             "deadline_at": format_time(deadline_at),
         }
+        if reporting is not None:
+            grant.update(reporting.fields())
         with self._lock:
             existing = self._dispatches.get(dispatch_id)
             stored = self.registry.dispatch(dispatch_id) if existing is None else None
@@ -445,6 +521,7 @@ class TaskSupervisor:
                 command_id=command_id,
                 tree=tree,
                 opened_at=now,
+                reporting=reporting,
             )
             try:
                 self.registry.insert_dispatch(
@@ -471,6 +548,7 @@ class TaskSupervisor:
                 "evidence": dispatch.document()["evidence"],
             },
         )
+        self._issue_capability(dispatch)
         return "applied", None, self._summary(dispatch)
 
     def _reopened(
@@ -485,6 +563,8 @@ class TaskSupervisor:
         if existing is not None:
             if existing.grant() != dict(grant):
                 return "refused", "dispatch_conflict", {"dispatch_id": dispatch_id}
+            # A copy after a capability write that failed: issued now (idempotent).
+            self._issue_capability(existing)
             return "applied", None, self._summary(existing)
         state = stored.state if stored is not None else LOST
         return "refused", "dispatch_lost", {"dispatch_id": dispatch_id, "state": state}
@@ -517,6 +597,19 @@ class TaskSupervisor:
         if self.registry.token_in_use(exec_digest, control_digest):
             return "refused", "token_reused", {}
         return None
+
+    def _issue_capability(self, dispatch: DispatchTools) -> None:
+        """The dispatch's capability, issued and persisted before ``open_tools`` is
+        receipted when its task reports (R2 section 6.4). A write that fails refuses the
+        command whole (``storage_unavailable``, no receipt), so the host sends it again and
+        the copy issues it (idempotent)."""
+        reporting = dispatch.reporting
+        if self.reports is None or reporting is None or not reporting.worker_reports:
+            return
+        try:
+            self.reports.issue(dispatch.dispatch_id, dispatch.task_id)
+        except ReportStoreError as exc:
+            raise ExecutorStoreError(f"the capability could not be stored: {exc}") from exc
 
     def freeze_tools(self, payload: Mapping[str, Any]) -> Outcome:
         """``freeze_tools``: the dispatch's tools frozen (the kernel's ``frozen 1``)."""
@@ -902,9 +995,16 @@ class TaskSupervisor:
         tool_id = prepared.tool_id
         row = self.registry.tool(tool_id)
         document = {} if row is None else dict(row.document)
+        spec, reporting = self._spec(prepared)
+        # A command that may report is anchored; a speaker reaching the executor waits for
+        # its registration while it is pending.
+        attribution = self.attribution if reporting else None
+        pending = None if attribution is None else attribution.pending_start()
         try:
-            running = self.executor.start(prepared.request, prepared.leaf)
+            running = self.executor.runner.start(spec)
         except StartError as exc:
+            if attribution is not None and pending is not None:
+                attribution.release(pending)
             with dispatch.lock:
                 dispatch.starting -= 1
             failure = exc.failure
@@ -912,6 +1012,12 @@ class TaskSupervisor:
             self.registry.update_tool(tool_id, TOOL_FAILED, {**document, **detail}, utc_now())
             self.append("tool_start_failed", dispatch=dispatch, tool_id=tool_id, detail=detail)
             return failure
+        except BaseException:
+            if attribution is not None and pending is not None:
+                attribution.release(pending)
+            raise
+        if attribution is not None and pending is not None:
+            self._anchor(attribution, pending, prepared, running)
         with dispatch.lock:
             dispatch.starting -= 1
             dispatch.running[tool_id] = running
@@ -942,6 +1048,50 @@ class TaskSupervisor:
         self.registry.update_tool(tool_id, TOOL_EXITED, document, utc_now())
         self.append("tool_ended", dispatch=dispatch, tool_id=tool_id, detail=output.to_dict())
         return output
+
+    def _spec(self, prepared: PreparedTool) -> tuple[ToolSpec, bool]:
+        """How the command runs: R1a's spec, with R2's variables added after R1a's allowlist
+        so a request cannot carry its own (section 6.4): the shim directory first on ``PATH``
+        and the task id on every command, so that without a capability the helper still
+        names the task and exits 4; while the dispatch's window is open, also the worker
+        socket and the capability. Also whether the command may report."""
+        spec = self.executor.spec(prepared.request, prepared.leaf)
+        if self.reports is None:
+            return spec, False
+        environment = dict(spec.environment)
+        environment["PATH"] = f"{self.config.shim_dir}:{environment['PATH']}"
+        dispatch = prepared.dispatch
+        environment["ORBITAL_TASK_ID"] = dispatch.task_id
+        token = self.reports.token(dispatch.dispatch_id)
+        if token is not None:
+            environment.update(
+                {
+                    "ORBITAL_WORKER_SOCKET": str(self.config.worker_socket_path),
+                    "ORBITAL_WORKER_TOKEN": token,
+                }
+            )
+        return dataclasses.replace(spec, environment=environment), token is not None
+
+    def _anchor(
+        self,
+        attribution: PeerAttribution,
+        pending: PendingStart,
+        prepared: PreparedTool,
+        running: RunningTool,
+    ) -> None:
+        """Anchor the started command to its dispatch at once. Without its
+        start time (it already ended), nothing could match it: the pending start is released."""
+        if running.start_ticks is None:
+            attribution.release(pending)
+            return
+        attribution.register(
+            pending,
+            pid=running.pid,
+            start_time=running.start_ticks,
+            task_id=prepared.dispatch.task_id,
+            dispatch_id=prepared.dispatch.dispatch_id,
+            tool_id=prepared.tool_id,
+        )
 
     # --- freezing, the root's end and termination ---------------------------------------------
 
@@ -1023,8 +1173,13 @@ class TaskSupervisor:
         self._terminate(dispatch, "deadline")
 
     def _root_ended(self, dispatch: DispatchTools, how: str) -> None:
-        """The root ended (or the host closed the dispatch): the token closes, and what the
-        tools left may run until the leftover grace (D17)."""
+        """The root ended (or the host closed the dispatch): the reporting window closes
+        (R2), the token closes, and what the tools left may run until the leftover grace
+        (D17). The window closes whatever the tools' state, after a termination too."""
+        self._close_window(
+            dispatch.dispatch_id,
+            CloseReason.ROOT_ENDED if how == "root_ended" else CloseReason.CLOSED,
+        )
         with dispatch.lock:
             first = dispatch.root_ended_at is None
             if first:
@@ -1124,19 +1279,24 @@ class TaskSupervisor:
     def _remove_tree(self, dispatch: DispatchTools) -> None:
         with contextlib.suppress(CgroupError, OSError):
             dispatch.tree.remove()
+        if self.attribution is not None:
+            # Every process ended: its anchors can no longer attribute anyone.
+            self.attribution.forget_dispatch(dispatch.dispatch_id)
 
     # --- the watch ----------------------------------------------------------------------------
 
     def watch_round(self) -> None:
         """One round of the executor's watch: its clocks, each live dispatch's time, leftovers
-        and termination, the orphans it inherited, and each second the Claude Code processes
-        of the sandbox (section 8.5)."""
+        and termination, each open reporting window's deadline (R2), the orphans it
+        inherited, and each second the Claude Code processes of the sandbox (section 8.5).
+        """
         self._check_clocks()
         with self._lock:
             live = [dispatch for dispatch in self._dispatches.values() if dispatch.live]
         for dispatch in live:
             self._check_time(dispatch)
             self._check_end(dispatch)
+        self._check_windows()
         with contextlib.suppress(OSError):
             self.trees.reap()
         if self.inspector is not None and time.monotonic() >= self._inspect_next:
@@ -1324,6 +1484,77 @@ class TaskSupervisor:
         """Whether the last inspection saw a foreign run."""
         return bool(self._foreign)
 
+    # --- reports (R2 sections 6.2, 6.4, 7.3) -----------------------------------------------
+
+    def _close_window(self, dispatch_id: str, reason: CloseReason) -> None:
+        """The reporting cutoff for the dispatch; the first reason stays."""
+        if self.reports is not None:
+            self.reports.close(dispatch_id, reason)
+
+    def _check_windows(self) -> None:
+        """Each open window against its dispatch's effective deadline, two rounds ahead as
+        R1a's closure, with no margin, whatever the tools' state. R1a's
+        own deadline check acts at the deadline minus m, and only for open or draining tools."""
+        if self.reports is None:
+            return
+        boot = self._boot() + WATCH_AHEAD_NS
+        for dispatch_id in self.reports.open_dispatches():
+            reason = self._cutoff(dispatch_id, boot)
+            if reason is not None:
+                self.reports.close(dispatch_id, reason)
+
+    def report_cutoff(self, dispatch_id: str) -> CloseReason | None:
+        """The capability registry's hook for each report (steps 5 and 7 of its admission:
+        before its window is judged, and at its admission instant): the cutoff judged now,
+        with no margin, so a report is never admitted past the deadline between two watch
+        rounds. Called outside the registry's lock."""
+        return self._cutoff(dispatch_id, self._boot())
+
+    def _cutoff(self, dispatch_id: str, boot_ns: int) -> CloseReason | None:
+        """``deadline`` once U(*boot_ns*) reaches the effective deadline, ``time_bound_lost``
+        without a bound (the deadline can no longer be judged; the window does not reopen),
+        else ``None``."""
+        with self._lock:
+            dispatch = self._dispatches.get(dispatch_id)
+        if dispatch is None:
+            return None
+        with dispatch.lock:
+            deadline_ns = dispatch.effective_ns
+        reached = self.time.reached(deadline_ns, boot_ns, 0)
+        if reached is None:
+            return CloseReason.TIME_BOUND_LOST
+        return CloseReason.DEADLINE if reached else None
+
+    def report_facts(self, dispatch_id: str) -> dict[str, Any] | None:
+        """What ``whoami`` says of the dispatch (section 7.3), ``None`` when this process
+        does not know it: the task, the Claude session, the selection revision, the
+        effective deadline and the whole seconds left until it on the time bound (``None``
+        without a bound)."""
+        with self._lock:
+            dispatch = self._dispatches.get(dispatch_id)
+        if dispatch is None:
+            return None
+        with dispatch.lock:
+            deadline_ns, deadline_at = dispatch.effective_ns, dispatch.effective_at
+        left = self.time.seconds_left(deadline_ns, self._boot(), 0)
+        reporting = dispatch.reporting
+        return {
+            "task_id": dispatch.task_id,
+            "claude_session_id": dispatch.session_id,
+            "selection_revision": None if reporting is None else reporting.selection_revision,
+            "deadline_at": format_time(deadline_at),
+            "remaining_execution_seconds": None if left is None else max(0, math.floor(left)),
+        }
+
+    def _reports_document(self, dispatch_id: str) -> dict[str, Any]:
+        """``reports`` in the dispatch's document, with R2's reporting."""
+        if self.reports is None:
+            return {}
+        try:
+            return {"reports": self.reports.reports_document(dispatch_id)}
+        except ReportStoreError as exc:
+            raise ExecutorStoreError(f"the dispatch's reports could not be read: {exc}") from exc
+
     # --- what the host reads ----------------------------------------------------------------
 
     def _summary(self, dispatch: DispatchTools) -> dict[str, Any]:
@@ -1366,7 +1597,12 @@ class TaskSupervisor:
             stored = self.registry.dispatch(dispatch_id)
             if stored is None:
                 return None
-            return {**stored.document, "tools": _tool_counts(tools, None), "processes": None}
+            return {
+                **stored.document,
+                "tools": _tool_counts(tools, None),
+                "processes": None,
+                **self._reports_document(dispatch_id),
+            }
         with dispatch.lock:
             document = dispatch.document()
             live = dispatch.live
@@ -1377,6 +1613,7 @@ class TaskSupervisor:
             **document,
             "tools": _tool_counts(tools, alive),
             "processes": dispatch.tree.facts() if live else None,
+            **self._reports_document(dispatch_id),
         }
 
     # --- threads ------------------------------------------------------------------------------
