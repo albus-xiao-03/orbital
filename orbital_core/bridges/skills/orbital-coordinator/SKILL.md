@@ -7,7 +7,7 @@ description: Coordinate work delegated from Codex to Claude Code through ORBITAL
 
 ORBITAL skill identity: revision `{{ORBITAL_SKILL_REVISION}}`, install id `{{ORBITAL_SKILL_INSTALL_ID}}`.
 
-With this skill you hand a task to Claude Code through ORBITAL: you write a brief, submit it once to the session the user selected, and report what came back. `reference.md`, beside this file, maps every outcome of the commands below to your next action. Follow it. No outcome there makes you submit a brief: only the user's request does, once.
+With this skill you hand a task to Claude Code through ORBITAL: you write a brief, submit it once to the session the user selected, and report what came back. For independent work, or to go back to an earlier session, you ask the user to decide a change of session first. `reference.md`, beside this file, maps every outcome of the commands below to your next action. Follow it. No outcome there makes you submit a brief or ask for a change of session: only the user's request does, once.
 
 ## Activation
 
@@ -84,13 +84,13 @@ Never write the brief into a file in the workspace. It goes to `delegate` on sta
 
 ## Selection changed
 
-A command that exits 7 with a last line of type `stopped` (reason `stale_selection` or `resend_stale`), or a task closed `stale_selection`, means that the selection changed after the user authorized this brief for it; `reference.md` says `stop_and_ask`. Stop:
+A command that exits 7 with a last line of type `stopped` (reason `stale_selection` or `resend_stale`), a task closed `stale_selection`, or a request for a change of session refused `stale_selection` (`propose`, exit 5), means that the selection changed after the user authorized this brief for it; `reference.md` says `stop_and_ask`. Stop:
 
 1. Read the selection with `orbital-bridge selection`.
-2. Tell the user the task id, the session and revision the command was authorized for, the current session and revision, and the transition between them: the `stopped` line's `authorized`, `current` and `current.transition` (for a task closed before it started, the record's `claude_session_id` and `selection_revision`, and the selection you just read).
-3. Ask whether to send the brief to the current session as a new task, keep it for a later return, or drop it.
+2. Tell the user the task id, the session and revision the command was authorized for, the current session and revision, and the transition between them: the `stopped` line's `authorized`, `current` and `current.transition` (for a task closed before it started, the record's `claude_session_id` and `selection_revision`, and the selection you just read; for a request, its request id, the session and revision you gave it, and the selection you just read).
+3. Ask whether to send the brief to the current session as a new task, keep it for a later return, or drop it; for a request, also whether to ask for the change again from the current selection.
 
-Do nothing with the brief until the user answers. Never resubmit it by yourself, as a resend or as a new task. Only on the user's instruction submit it again, as a new task: from step 1 of Submit once, with a new task id, for the current session and revision.
+Do nothing with the brief until the user answers. Never resubmit it by yourself, as a resend, as a new task or as a new request. Only on the user's instruction submit it again, as a new task: from step 1 of Submit once, with a new task id, for the current session and revision; or ask for the change again: from step 1 of Sessions, with a new request id.
 
 ## Result
 
@@ -102,3 +102,60 @@ When the task has settled, report to the user:
 - the checks still open: what the brief's acceptance evidence asks for that the response does not show, and each `worker_skill` label (`installed`, `selected`, `invoked`) that is not `verified`, reported as it is, never as a pass.
 
 A run that `succeeded` with denials and without a `met` statement is an objective that may be unmet: report it as such. `succeeded` is Claude Code's own report that it finished, not proof that the work is done: judge the work by its acceptance evidence.
+
+## Sessions
+
+Every brief goes to the selected session unless the user decides otherwise. Ask the user for another session only for independent work, which needs a fresh session, or to return to an earlier session. The user decides in ORBITAL, not in this conversation, and you wait for that decision; a return to an earlier session always needs a new one. Claude works on one task at a time: while a task you submitted runs, submit nothing else. Never submit the proposed work yourself: ORBITAL starts it in that session once the change is made.
+
+1. Get a delimiter, a request id and the current selection:
+
+   ```
+   orbital-bridge propose --print-delimiter
+   ```
+
+   It prints one line with `delimiter`, `request_id`, `session_id` and `revision`.
+
+2. Write the brief for the work as the Brief section says, and a purpose: one line saying why the work needs that session. Tell the user the purpose and the present session, `session_id` at `revision`. Then ask for the change as a single shell command, in the same form as a submission: the first line below with the values in place of PURPOSE (in single quotes, with no single quote inside), REQUEST_ID, SESSION_ID and REVISION, then the brief, then the delimiter alone on the last line, with nothing before or after it. While no session is selected (`session_id` null, `revision` 0), leave out `--session SESSION_ID`.
+
+   - For independent work, a new session, whose first task is the brief:
+
+     ```
+     orbital-bridge propose create --purpose PURPOSE --request-id REQUEST_ID --session SESSION_ID --revision REVISION - --heredoc <<'DELIMITER'
+     BRIEF
+     DELIMITER
+     ```
+
+   - To return to an earlier session, TARGET_SESSION_ID, a switch to it: the brief is the next input that session gets, which every switch needs:
+
+     ```
+     orbital-bridge propose switch TARGET_SESSION_ID --purpose PURPOSE --request-id REQUEST_ID --session SESSION_ID --revision REVISION - --heredoc <<'DELIMITER'
+     BRIEF
+     DELIMITER
+     ```
+
+   The first line it prints names the request id: keep it.
+
+3. Look the outcome up in `reference.md`: a request the command printed by its `state`, anything else by the command, its exit status and the `code` it printed. While the request waits for the user's decision, wait with:
+
+   ```
+   orbital-bridge propose status REQUEST_ID --wait
+   ```
+
+   It prints the request, then again each time its state changes, and ends once the request is closed: look its last line up. If your tool stops it before it ends, run it again.
+
+What the outcomes mean, as `reference.md` details them:
+
+- **Approved**: report the signed cutoff, `decision.execution_cutoff_at`, and that the first task starts only when the current work has ended, with the time then left until the cutoff.
+- **Applied**: the change was made, and the brief runs in that session as the request's first task, `first_task_id`. Report the selection, follow that task as step 3 of Submit once says, with `first_task_id` as its task id, and report its result. Never submit the brief again.
+- **`cutoff_passed`**: the cutoff passed before the current work ended, so the change was not made. Report it, and never submit the brief again to restart the clock: a new request needs a new decision.
+- **Refused, aborted or left uncertain** (`failed`, `cancelled`): report the selection and whether the brief may have reached the new session, from the first task's `delivery`: `not_released`; `provider_error`, which means it reached the provider and failed; or `unknown`. Never resubmit the brief by yourself.
+- **Superseded by a restart** (`pending` again, with `superseded_decision_ids`): tell the user, and wait for their new decision.
+- **A task failed `not_started`** with `host_restarted`: report it; whether to submit the brief again is the user's call.
+- **Closed after a restore** (`unknown`): its first task may already have run. Report it, and ask for a change again only on the user's instruction.
+- **Denied**: keep working in the current session, and never submit the proposed work.
+
+If the user tells you to drop a request that is still `pending` or `approved`, withdraw it, as a command alone:
+
+```
+orbital-bridge propose withdraw REQUEST_ID
+```
