@@ -17,6 +17,7 @@ orbital-host = "orbital_core.host.main:main"
 orbital-launcher = "orbital_core.launcher.main:main"
 orbital-codex = "orbital_core.codex.main:main"
 orbital-control = "orbital_core.control.main:main"
+orbital-report = "orbital_core.bridges.worker.main:main"
 
 [dependency-groups]
 dev = [
