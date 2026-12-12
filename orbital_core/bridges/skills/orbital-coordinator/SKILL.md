@@ -7,7 +7,7 @@ description: Coordinate work delegated from Codex to Claude Code through ORBITAL
 
 ORBITAL skill identity: revision `{{ORBITAL_SKILL_REVISION}}`, install id `{{ORBITAL_SKILL_INSTALL_ID}}`.
 
-With this skill you hand a task to Claude Code through ORBITAL: you write a brief, submit it once to the session the user selected, and report what came back. For independent work, or to go back to an earlier session, you ask the user to decide a change of session first. `reference.md`, beside this file, maps every outcome of the commands below to your next action. Follow it. No outcome there makes you submit a brief or ask for a change of session: only the user's request does, once.
+With this skill you hand a task to Claude Code through ORBITAL: you write a brief, submit it once to the session the user selected, follow Claude's progress, and report what came back. For independent work, or to go back to an earlier session, you ask the user to decide a change of session first. `reference.md`, beside this file, maps every outcome of the commands below to your next action. Follow it. No outcome there makes you submit a brief or ask for a change of session: only the user's request does, once.
 
 ## Activation
 
@@ -70,7 +70,7 @@ Never write the brief into a file in the workspace. It goes to `delegate` on sta
 
    The first line it prints names the task id: keep it before anything else.
 
-3. Look the outcome up in `reference.md`, by the command, its exit status and the `code` it printed. While Claude works on the task the exit status is 6: wait with `orbital-bridge task TASK_ID --max-wait 25`, again each time it exits 6, until the task settles.
+3. Look the outcome up in `reference.md`, by the command, its exit status and the `code` it printed. While Claude works on the task the exit status is 6: follow the task as the Follow section says, until its events have ended, then read it.
 
 4. After an unknown outcome (exit 4), never write a new brief and never take a new task id. Read the task first, with `orbital-bridge task TASK_ID`. If the host does not know the task (`unknown_task`), repeat the same command with the same brief, unchanged, adding `--resend`:
 
@@ -92,14 +92,32 @@ A command that exits 7 with a last line of type `stopped` (reason `stale_selecti
 
 Do nothing with the brief until the user answers. Never resubmit it by yourself, as a resend, as a new task or as a new request. Only on the user's instruction submit it again, as a new task: from step 1 of Submit once, with a new task id, for the current session and revision; or ask for the change again: from step 1 of Sessions, with a new request id.
 
+## Follow
+
+While Claude works on a task, follow its events: what Claude reports as it works, and what ORBITAL records of the task.
+
+1. Read the task's events, waiting up to 25 seconds for one that needs you:
+
+   ```
+   orbital-bridge events TASK_ID --after NEXT_AFTER --follow --max-wait 25
+   ```
+
+   NEXT_AFTER is 0 the first time. It prints a line of type `event` for each event it read, in order, then a last line of type `summary`: the task's `task_status`; whether it has `settled`; its `reports_state`, `pending` while the worker's reports may still arrive, then `complete` or `incomplete`; `next_after`; and `actionable`, the events that need you.
+
+2. Tell the user what the events say, as they come: each `milestone` briefly, by its `activity`, `summary`, the paths `changed`, the `checks` with their outcomes and the `next` step; each `blocker` at once, with what blocks Claude (`blocked_by`) and its next step. Keep the task's `handoff` event for the result. ORBITAL's own events (`task_accepted`, `session_verified`, `skill_evidence`, `task_settled`) and the worker's `skill_loaded` need no word of their own: the result covers them.
+
+3. Look the outcome up in `reference.md`: a read that ended normally (exit 0) continues here. Run the command again, with the summary's `next_after` as NEXT_AFTER, while the task has not settled, while its `reports_state` is `pending`, or when the run printed an event: a run returns at once when nothing more will come. Otherwise the task's events have ended: read the task with `orbital-bridge task TASK_ID`, and look its outcome up in `reference.md`.
+
 ## Result
 
-When the task has settled, report to the user:
+When the task has settled, and you have followed its events to their end as the Follow section says, report to the user:
 
 - its `status` and Claude's `response`, and, for a task that did not succeed, its `error` code and message;
 - the denials, as denials: each tool in `executor_report.permission_denials` with its count. A denial is something Claude asked to do and was not allowed to do;
-- the worker's statement about the objective, `worker_claims.objective`: `met`, `unmet` with its `reason`, or `not_stated` (`worker_claims` is null when the worker sent no report);
-- the checks still open: what the brief's acceptance evidence asks for that the response does not show, and each `worker_skill` label (`installed`, `selected`, `invoked`) that is not `verified`, reported as it is, never as a pass.
+- the hand-off evidence, from the task's `handoff` event: its `summary`, the `files` that hold the result, and its `checks` with their outcomes. It is the worker's own account, not proof;
+- the worker's statement about the objective, that event's `objective`: `met`, `unmet` with its `reason`, or `not_stated`. Without a `handoff` event the worker made no statement: say so;
+- the checks still open: what the brief's acceptance evidence asks for that the response and the hand-off evidence do not show, and each `worker_skill` label (`installed`, `selected`, `invoked`) that is not `verified`, reported as it is, never as a pass;
+- when the task's `reports_state` is `incomplete`, that some of the worker's reports may be missing.
 
 A run that `succeeded` with denials and without a `met` statement is an objective that may be unmet: report it as such. `succeeded` is Claude Code's own report that it finished, not proof that the work is done: judge the work by its acceptance evidence.
 
