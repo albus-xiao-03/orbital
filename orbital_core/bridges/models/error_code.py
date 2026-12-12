@@ -64,6 +64,31 @@ class ErrorCode(StrEnum):
     CAPABILITY_MISSING = "capability_missing"
     # rejected, v2 (R2): skill installations
     SKILL_INSTALLATION_CONFLICT = "skill_installation_conflict"
+    # rejected, v2 and the worker socket (R2): events, replies and receipts, the
+    # reporting capability and its speaker, the bounds, cursors, follow-ups and the
+    # credential guard (section 6.8); defined together, raised by the phase that
+    # delivers each command
+    EVENT_ID_CONFLICT = "event_id_conflict"
+    REPLY_ID_CONFLICT = "reply_id_conflict"
+    RATE_LIMITED = "rate_limited"
+    PROGRESS_QUOTA_EXHAUSTED = "progress_quota_exhausted"
+    QUESTION_QUOTA_EXHAUSTED = "question_quota_exhausted"
+    BLOCKER_QUOTA_EXHAUSTED = "blocker_quota_exhausted"
+    HANDOFF_QUOTA_EXHAUSTED = "handoff_quota_exhausted"
+    STATEMENT_QUOTA_EXHAUSTED = "statement_quota_exhausted"
+    TOO_MANY_WAITERS = "too_many_waiters"
+    CAPABILITY_INVALID = "capability_invalid"
+    CAPABILITY_EXPIRED = "capability_expired"
+    WRONG_TASK = "wrong_task"
+    WRONG_TURN = "wrong_turn"
+    CURSOR_EXPIRED = "cursor_expired"
+    TASK_SETTLED = "task_settled"
+    FOLLOW_UP_NOT_SETTLED = "follow_up_not_settled"
+    QUESTION_ANSWERED = "question_answered"
+    REPLY_OUTCOME_UNKNOWN = "reply_outcome_unknown"
+    QUESTION_NOT_FOUND = "question_not_found"
+    REPLY_NOT_FOUND = "reply_not_found"
+    PAYLOAD_CONTAINS_CREDENTIAL = "payload_contains_credential"
     # rejected, v2 (R2): delegate --resend checked against its retry record; client only
     RESEND_MISMATCH = "resend_mismatch"
     RESEND_STALE = "resend_stale"
@@ -153,6 +178,27 @@ class ErrorCode(StrEnum):
                 | ErrorCode.DISPATCH_CONSUMED
                 | ErrorCode.CAPABILITY_MISSING
                 | ErrorCode.SKILL_INSTALLATION_CONFLICT
+                | ErrorCode.EVENT_ID_CONFLICT
+                | ErrorCode.REPLY_ID_CONFLICT
+                | ErrorCode.RATE_LIMITED
+                | ErrorCode.PROGRESS_QUOTA_EXHAUSTED
+                | ErrorCode.QUESTION_QUOTA_EXHAUSTED
+                | ErrorCode.BLOCKER_QUOTA_EXHAUSTED
+                | ErrorCode.HANDOFF_QUOTA_EXHAUSTED
+                | ErrorCode.STATEMENT_QUOTA_EXHAUSTED
+                | ErrorCode.TOO_MANY_WAITERS
+                | ErrorCode.CAPABILITY_INVALID
+                | ErrorCode.CAPABILITY_EXPIRED
+                | ErrorCode.WRONG_TASK
+                | ErrorCode.WRONG_TURN
+                | ErrorCode.CURSOR_EXPIRED
+                | ErrorCode.TASK_SETTLED
+                | ErrorCode.FOLLOW_UP_NOT_SETTLED
+                | ErrorCode.QUESTION_ANSWERED
+                | ErrorCode.REPLY_OUTCOME_UNKNOWN
+                | ErrorCode.QUESTION_NOT_FOUND
+                | ErrorCode.REPLY_NOT_FOUND
+                | ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL
                 | ErrorCode.RESEND_MISMATCH
                 | ErrorCode.RESEND_STALE
             ):
@@ -281,9 +327,11 @@ _V1_BUSY_CODES = frozenset(
 
 
 # R1's server answers (as R1's handler sends them), revision 2's table (R1a section 6.6 there),
-# revision 9's additions and R2's (R2 section 6.8): 400 malformed or mismatched content, 403 an
-# authority that does not hold, 404 an unknown id, 409 a state that refuses the request, 503 a
-# dependency that is unavailable, so nothing was done.
+# revision 9's additions and R2's (R2 section 6.8): 400 malformed or mismatched content, 401 a
+# missing, unknown or expired credential or capability, 403 an authority that does not hold,
+# 404 an unknown id, 409 a state that refuses the request, 410 a cursor whose events are gone,
+# 413 a body over its bound, 429 a rate, quota or waiter bound reached, 503 a dependency that
+# is unavailable, so nothing was done.
 _HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.INVALID_REQUEST: 400,
     ErrorCode.UNAUTHORIZED: 401,
@@ -324,6 +372,27 @@ _HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.CREDENTIAL_NOT_SUBSCRIPTION: 409,
     ErrorCode.DISPATCH_CONSUMED: 409,
     ErrorCode.SKILL_INSTALLATION_CONFLICT: 409,
+    ErrorCode.EVENT_ID_CONFLICT: 409,
+    ErrorCode.REPLY_ID_CONFLICT: 409,
+    ErrorCode.RATE_LIMITED: 429,
+    ErrorCode.PROGRESS_QUOTA_EXHAUSTED: 429,
+    ErrorCode.QUESTION_QUOTA_EXHAUSTED: 429,
+    ErrorCode.BLOCKER_QUOTA_EXHAUSTED: 429,
+    ErrorCode.HANDOFF_QUOTA_EXHAUSTED: 429,
+    ErrorCode.STATEMENT_QUOTA_EXHAUSTED: 429,
+    ErrorCode.TOO_MANY_WAITERS: 429,
+    ErrorCode.CAPABILITY_INVALID: 401,
+    ErrorCode.CAPABILITY_EXPIRED: 401,
+    ErrorCode.WRONG_TASK: 403,
+    ErrorCode.WRONG_TURN: 403,
+    ErrorCode.CURSOR_EXPIRED: 410,
+    ErrorCode.TASK_SETTLED: 409,
+    ErrorCode.FOLLOW_UP_NOT_SETTLED: 409,
+    ErrorCode.QUESTION_ANSWERED: 409,
+    ErrorCode.REPLY_OUTCOME_UNKNOWN: 409,
+    ErrorCode.QUESTION_NOT_FOUND: 404,
+    ErrorCode.REPLY_NOT_FOUND: 404,
+    ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL: 400,
     ErrorCode.STORAGE_UNAVAILABLE: 503,
     ErrorCode.EXECUTOR_UNREACHABLE: 503,
     ErrorCode.LAUNCHER_UNREACHABLE: 503,
