@@ -7,15 +7,22 @@ decision that no longer verifies opens an ``integrity_failure`` hold), begins a 
 authorization epoch (superseding decisions the last one left unapplied) and only then serves:
 the agent gateway, the operator socket and the upkeep of the launcher, executor and relay links
 (``hello``, then a lease at least every 2 s, and the relay's attestation reports).
+
+R2 (section 6.2): the executor's two event streams are read by threads of their own
+(:class:`StateStream`, :class:`ProgressRelay`), and each task's reports are judged every second
+from the executor's statement of its dispatch, on a thread of its own so that no executor read
+delays a lease.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Mapping
 from datetime import timedelta
 
 from orbital_core.bridges.auth.shared_key import SharedKey
+from orbital_core.bridges.models.event_page import MAX_WAIT_SECONDS
 from orbital_core.bridges.models.hold_kind import HoldKind
 from orbital_core.bridges.models.utils import utc_now
 from orbital_core.bridges.utils import read_secret_file
@@ -24,11 +31,13 @@ from orbital_core.host.authority_store import AuthorityStore, DecisionRow
 from orbital_core.host.authorization_epoch import begin_epoch
 from orbital_core.host.codex_link import CodexLink
 from orbital_core.host.decision_verifier import DecisionRefusedError, DecisionVerifier
-from orbital_core.host.executor_link import ExecutorLink
+from orbital_core.host.event_log import FINAL_NOTICE_SECONDS, DispatchReports
+from orbital_core.host.executor_link import ExecutorLink, ExecutorStream, StateStream
 from orbital_core.host.host_config import HostConfig
 from orbital_core.host.host_lock import HostLock
 from orbital_core.host.launcher_link import LauncherLink
 from orbital_core.host.operator_server import OperatorServer
+from orbital_core.host.progress_relay import ProgressRelay
 from orbital_core.host.recovery_reconciler import ReconcilingAuthority
 from orbital_core.host.session_authority import SessionAuthority
 from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkError
@@ -36,6 +45,8 @@ from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkEr
 RELEASE = "R2"
 # Leases are renewed at least every 2 s (section 6.6); the upkeep runs twice as often.
 UPKEEP_INTERVAL_SECONDS = 1.0
+# A stream read's socket timeout: the executor's longest wait and this margin (R2 section 6.2).
+STREAM_TIMEOUT_MARGIN_SECONDS = 5.0
 
 
 class HostStartError(Exception):
@@ -52,6 +63,9 @@ class HostService:
         self._store: AuthorityStore | None = None
         self._authority: SessionAuthority | None = None
         self._links: list[ComponentLink] = []
+        self._executor: ExecutorLink | None = None
+        self._state_stream: StateStream | None = None
+        self._streams: list[ExecutorStream] = []
         self._agent: AgentServer | None = None
         self._operator: OperatorServer | None = None
         self._threads: list[threading.Thread] = []
@@ -113,6 +127,7 @@ class HostService:
             store,
         )
         self._links = [launcher, executor, relay]
+        self._executor = executor
         authority = ReconcilingAuthority(
             store,
             epoch,
@@ -124,6 +139,30 @@ class HostService:
             retained_tasks=config.retained_tasks,
         )
         self._authority = authority
+        # R2 section 6.2: each stream's reader has a link client of its own (D29).
+        stream_timeout = MAX_WAIT_SECONDS + STREAM_TIMEOUT_MARGIN_SECONDS
+        state_stream = StateStream(
+            LinkClient(
+                "executor-stream",
+                config.executor_url,
+                keys["executor"],
+                timeout_seconds=stream_timeout,
+            ),
+            authority.ingest_events,
+            authority.events.cursor,
+        )
+        progress_relay = ProgressRelay(
+            LinkClient(
+                "executor-progress",
+                config.executor_progress_url,
+                keys["executor"],
+                timeout_seconds=stream_timeout,
+            ),
+            authority.ingest_events,
+            authority.events.cursor,
+        )
+        self._state_stream = state_stream
+        self._streams = [state_stream, progress_relay]
         for row, reason in failures:
             authority.open_hold(
                 HoldKind.INTEGRITY_FAILURE,
@@ -167,10 +206,13 @@ class HostService:
             ("orbital-host-agent", self._agent.serve_forever),
             ("orbital-host-operator", self._operator.serve_forever),
             ("orbital-host-upkeep", self._upkeep_loop),
+            ("orbital-host-reports", self._reports_loop),
         ):
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self._threads.append(thread)
+        for stream in self._streams:
+            stream.start()
         self.log.info(
             "orbital-host serving: agent %s:%d, operator socket %s, epoch started",
             config.agent_host,
@@ -209,6 +251,10 @@ class HostService:
         if self._stopping.is_set():
             return
         self._stopping.set()
+        # The stream readers ingest nothing more once stopped; a read in flight ends within
+        # its wait, its answer unused.
+        for stream in self._streams:
+            stream.stop()
         for server in (self._agent, self._operator):
             if server is not None:
                 server.shutdown()
@@ -288,3 +334,49 @@ class HostService:
             # R2 section 7.2: registered "on first connection" for an engagement created
             # before R2, and taken again as the launcher holds it after it restarted.
             authority.launcher_connected()
+
+    def _reports_loop(self) -> None:
+        while not self._stopping.wait(UPKEEP_INTERVAL_SECONDS):
+            try:
+                self._judge_reports()
+            except Exception:  # the judgement keeps running; each failure is logged
+                self.log.exception("the judgement of task reports failed")
+
+    def _judge_reports(self) -> None:
+        """R2 section 6.2: each stream the event log names, judged from the executor's
+        statement of the task's dispatch (none while the executor link is down) and from
+        whether the state stream delivered in the last 30 s."""
+        authority = self._authority
+        executor = self._executor
+        state_stream = self._state_stream
+        if authority is None or executor is None or state_stream is None:
+            return
+        events = authority.events
+        delivering = state_stream.delivered_within(FINAL_NOTICE_SECONDS)
+        for chosen in events.streams_to_read():
+            if self._stopping.is_set():
+                return
+            read = self._read_reports(executor, chosen.dispatch_id)
+            events.judge(
+                chosen.task_id,
+                read,
+                delivering=delivering,
+                after_termination=chosen.after_termination,
+            )
+
+    @staticmethod
+    def _read_reports(executor: ExecutorLink, dispatch_id: str) -> DispatchReports:
+        """The executor's ``reports`` of one dispatch: unreachable, a dispatch it does not
+        hold, or the window, its counts and the final notice once written."""
+        if not executor.up:
+            return DispatchReports(reachable=False)
+        try:
+            found = executor.dispatch(dispatch_id)
+        except LinkError:
+            return DispatchReports(reachable=False)
+        reports = None if found is None else found.get("reports")
+        return DispatchReports(
+            reachable=True,
+            known=found is not None,
+            reports=reports if isinstance(reports, Mapping) else None,
+        )
