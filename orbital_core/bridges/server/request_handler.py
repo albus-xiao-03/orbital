@@ -13,20 +13,36 @@ worker side answers the host's executor link only:
 - ``GET /x1/commands/<id>``: the receipt of a command (``404`` when none was received).
 - ``GET /x1/state?dispatch=&after=&limit=``: each dispatch's tool tree (commands started,
   running, ended and reaped; under the protected profile its cgroup's ``populated`` and
-  ``frozen``), its termination, and the executor's evidence stream.
+  ``frozen``), its termination, and the executor's evidence stream. R2 adds
+  ``events_after`` (the host's control cursor; absent, no events), ``events_limit`` (100,
+  at most 500) and ``wait`` (at most 25 s): the control events after the cursor, the
+  outbox's newest sequence, and each dispatch's ``reports``. The read returns at once when
+  such events exist, else at the first new one or when ``wait`` ends; an empty answer then
+  is the stream's heartbeat (R2 section 6.2).
+- ``GET /x1/progress?after=&limit=&wait=`` (R2): milestones after the progress cursor, in
+  the same page and limits.
 
 Every answer carries the executor's boot-clock time ``boot_ns``; every lease and command from
-the host carries its clock stamp, from which the executor keeps its time bound (D29).
+the host carries its clock stamp, from which the executor keeps its time bound (D29). Every
+answer, refusals included, also carries ``executor_time``, the executor's UTC wall clock,
+from which the host keeps its offset estimate (R2 section 7.2).
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any, Protocol, cast
 
 from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
 from orbital_core.bridges.models.error_code import ErrorCode
-from orbital_core.bridges.models.utils import is_uuid
+from orbital_core.bridges.models.event_page import (
+    DEFAULT_PAGE_EVENTS,
+    EXECUTOR_PROGRESS_PATH,
+    MAX_PAGE_EVENTS,
+    MAX_WAIT_SECONDS,
+)
+from orbital_core.bridges.models.utils import format_time, is_uuid, utc_now
 from orbital_core.bridges.server.errors import ExecutorRefusalError
 from orbital_core.bridges.server.executor_store_schema import ExecutorStoreError
 from orbital_core.bridges.server.json_request_handler import (
@@ -60,8 +76,18 @@ class ExecutorApi(Protocol):
     def command_status(self, command_id: str) -> dict[str, Any]: ...
 
     def state_document(
-        self, *, after: int, limit: int, dispatch_id: str | None, dispatches: int
+        self,
+        *,
+        after: int,
+        limit: int,
+        dispatch_id: str | None,
+        dispatches: int,
+        events_after: int | None = None,
+        events_limit: int = DEFAULT_PAGE_EVENTS,
+        wait: int = 0,
     ) -> dict[str, Any]: ...
+
+    def progress_document(self, *, after: int, limit: int, wait: int) -> dict[str, Any]: ...
 
 
 class ExecutorServing(Protocol):
@@ -79,7 +105,7 @@ class ExecutorRequestHandler(JsonRequestHandler):
 
     def route(self, request: Request) -> Reply:
         try:
-            return self._route(request)
+            reply = self._route(request)
         except ExecutorRefusalError as refusal:
             raise RequestError(refusal.status, refusal.code, str(refusal)) from None
         except ExecutorStoreError as exc:
@@ -89,6 +115,20 @@ class ExecutorRequestHandler(JsonRequestHandler):
                 ErrorCode.STORAGE_UNAVAILABLE,
                 f"The executor's record failed ({exc}); nothing was applied.",
             ) from None
+        return Reply(reply.status, {**reply.document, "executor_time": _now()}, reply.headers)
+
+    def error_document(
+        self,
+        code: ErrorCode,
+        message: str,
+        task_id: str | None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """A refusal carries ``executor_time`` too, so any exchange serves the host's
+        offset estimate (R2 section 7.2)."""
+        document = super().error_document(code, message, task_id, extra)
+        document["executor_time"] = _now()
+        return document
 
     def _route(self, request: Request) -> Reply:
         executor = self.executor
@@ -116,6 +156,19 @@ class ExecutorRequestHandler(JsonRequestHandler):
                     dispatches=request.query_int(
                         "dispatches", 50, minimum=0, maximum=MAX_DISPATCHES
                     ),
+                    events_after=_events_after(request),
+                    events_limit=_page_limit(request, "events_limit"),
+                    wait=_wait(request),
+                ),
+            )
+        if path == EXECUTOR_PROGRESS_PATH:
+            self.require_method(request, "GET")
+            return Reply(
+                200,
+                executor.progress_document(
+                    after=request.query_int("after", 0, minimum=0, maximum=2**53),
+                    limit=_page_limit(request, "limit"),
+                    wait=_wait(request),
                 ),
             )
         segments = path_segments(path, EXECUTOR_COMMANDS_PATH + "/")
@@ -125,6 +178,26 @@ class ExecutorRequestHandler(JsonRequestHandler):
             self.require_method(request, "GET")
             return Reply(200, executor.command_status(segments[0]))
         raise self.unknown_route(request)
+
+
+def _now() -> str:
+    return format_time(utc_now())
+
+
+def _events_after(request: Request) -> int | None:
+    """The control cursor; absent (or empty), the read asks for no events."""
+    text = request.query_value("events_after")
+    if text is None or text == "":
+        return None
+    return request.query_int("events_after", 0, minimum=0, maximum=2**53)
+
+
+def _page_limit(request: Request, name: str) -> int:
+    return request.query_int(name, DEFAULT_PAGE_EVENTS, minimum=1, maximum=MAX_PAGE_EVENTS)
+
+
+def _wait(request: Request) -> int:
+    return request.query_int("wait", 0, minimum=0, maximum=MAX_WAIT_SECONDS)
 
 
 class ExecutorLinkServer(JsonHttpServer):
