@@ -1,4 +1,5 @@
-"""Settings of the host service (plan R1a section 7.8)."""
+"""Settings of the host service (plan R1a section 7.8), with R2's reporting bounds and the
+progress stream's address (R2 sections 6.2 and 6.6)."""
 
 from __future__ import annotations
 
@@ -6,11 +7,12 @@ import os
 import shutil
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Self
 
 import orbital_core
+from orbital_core.bridges.reports.utils import MIB, EventBounds
 from orbital_core.bridges.utils import (
     env_float,
     env_int,
@@ -21,6 +23,12 @@ from orbital_core.bridges.utils import (
 )
 from orbital_core.host.utils import check_outside_mounts, parse_mounts
 
+EVENT_STORE_VARIABLE = "ORBITAL_EVENT_STORE_LIMIT"
+DEFAULT_EVENT_STORE_LIMIT = 256 * MIB
+"""The bound of the host's task events in its store (R2 section 6.6)."""
+MIN_EVENT_STORE_LIMIT = 10 * MIB
+"""The smallest event store the host starts with (R2 section 6.6)."""
+
 
 @dataclass(frozen=True, slots=True)
 class HostConfig:
@@ -30,6 +38,11 @@ class HostConfig:
     :meth:`from_env` refuses settings that would put an ORBITAL authority under a directory
     mounted into an agent sandbox (section 8.6): the package, the interpreter, the state, the
     socket and the trusted signers.
+
+    R2: ``executor_progress_url`` is where the progress relay reads the executor's progress
+    stream (``ORBITAL_EXECUTOR_PROGRESS_URL``; empty, the executor link's address); the
+    ``ORBITAL_EVENT_*`` bounds are parsed as the executor parses them, and ``event_store_limit``
+    (``ORBITAL_EVENT_STORE_LIMIT``) is at least 10 MiB (R2 section 6.6).
     """
 
     state_dir: Path
@@ -50,6 +63,9 @@ class HostConfig:
     socket_timeout_seconds: float = 30.0
     clock_skew_seconds: int = 300
     link_timeout_seconds: float = 5.0
+    executor_progress_url: str = ""
+    event_bounds: EventBounds = field(default_factory=EventBounds)
+    event_store_limit: int = DEFAULT_EVENT_STORE_LIMIT
 
     STORE_NAME: ClassVar[str] = "authority.sqlite3"
     LOCK_NAME: ClassVar[str] = "host.lock"
@@ -70,6 +86,18 @@ class HostConfig:
             raise ValueError("agent_port must be a port number")
         for name in ("executor_url", "launcher_url", "relay_url"):
             object.__setattr__(self, name, http_base_url(getattr(self, name), name))
+        progress_url = self.executor_progress_url or self.executor_url
+        object.__setattr__(
+            self, "executor_progress_url", http_base_url(progress_url, "executor_progress_url")
+        )
+        if not isinstance(self.event_bounds, EventBounds):
+            raise ValueError("event_bounds must be an EventBounds")
+        limit = self.event_store_limit
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < MIN_EVENT_STORE_LIMIT:
+            raise ValueError(
+                f"{EVENT_STORE_VARIABLE} must be an integer of at least {MIN_EVENT_STORE_LIMIT} "
+                f"bytes (10 MiB), not {limit!r}"
+            )
         defaults = {
             "executor_key_file": "executor.key",
             "launcher_key_file": "launcher.key",
@@ -151,6 +179,9 @@ class HostConfig:
             relay_key_file=env_path(source, "ORBITAL_RELAY_KEY_FILE", None),
             clock_error_bound_ns=None if bound is None else round(bound * 1_000_000_000),
             ssh_keygen=str(Path(ssh_keygen).resolve()),
+            executor_progress_url=env_text(source, "ORBITAL_EXECUTOR_PROGRESS_URL", ""),
+            event_bounds=EventBounds.from_env(source),
+            event_store_limit=env_int(source, EVENT_STORE_VARIABLE, DEFAULT_EVENT_STORE_LIMIT),
         )
         config.check_placement()
         return config
