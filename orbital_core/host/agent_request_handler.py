@@ -5,14 +5,21 @@ scheme. ``/v1/`` documents keep R1's exact shape: an error carries an R1 code (t
 :attr:`~orbital_core.bridges.models.error_code.ErrorCode.v1_equivalent`) and nothing else, and a
 record is R1's. ``/v2/`` errors add ``reason`` where a state refines the code. Codex proposes,
 reads and withdraws its requests here; no route here decides one. R2 adds the registration and
-the listing of Codex-side skill installations (R2 section 7.1).
+the listing of Codex-side skill installations, and the read of a task's events, which may wait up
+to 25 s with no lock held; a task as read carries its events summary (R2 section 7.1).
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.event_page import (
+    DEFAULT_PAGE_EVENTS,
+    MAX_PAGE_EVENTS,
+    MAX_WAIT_SECONDS,
+    TASK_EVENTS,
+)
 from orbital_core.bridges.models.skill_installation import SkillSubmission
 from orbital_core.bridges.models.task_record import TaskRecord
 from orbital_core.bridges.models.task_request import TaskRequest
@@ -106,11 +113,11 @@ class AgentRequestHandler(JsonRequestHandler):
                     400, ErrorCode.INVALID_REQUEST, f"Invalid task request: {exc}."
                 ) from None
             record, created = authority.submit_task(submission, request.key)
-            return Reply(202 if created else 200, record.to_dict())
+            return Reply(202 if created else 200, authority.with_events(record).to_dict())
         if path == SKILL_INSTALLATIONS_PATH:
             return self._skill_installations(request)
         task = path_segments(path, V2_TASKS_PATH + "/")
-        if task is not None and len(task) == 1:
+        if task is not None and (len(task) == 1 or task[1:] == (TASK_EVENTS,)):
             self.require_method(request, "GET")
             if not is_task_id(task[0]):
                 raise RequestError(
@@ -118,8 +125,22 @@ class AgentRequestHandler(JsonRequestHandler):
                     ErrorCode.INVALID_REQUEST,
                     "The task id in the path is not a canonical, lowercase UUID version 4.",
                 )
-            return Reply(200, authority.task(task[0]).to_dict())
+            if len(task) == 2:
+                return Reply(200, self._events(request, task[0]))
+            return Reply(200, authority.task_read(task[0]).to_dict())
         return self._route_requests(request)
+
+    def _events(self, request: Request, task_id: str) -> dict[str, Any]:
+        """R2 section 7.1: a page of the task's events after ``after``, waiting up to ``wait``
+        seconds for an actionable event, a full page or the settled task's reports."""
+        return self.authority.events_document(
+            task_id,
+            after=request.query_int("after", 0, minimum=0, maximum=2**53),
+            limit=request.query_int(
+                "limit", DEFAULT_PAGE_EVENTS, minimum=1, maximum=MAX_PAGE_EVENTS
+            ),
+            wait=request.query_int("wait", 0, minimum=0, maximum=MAX_WAIT_SECONDS),
+        )
 
     def _skill_installations(self, request: Request) -> Reply:
         """R2 section 7.1: register a Codex installation for the engagement (201 new, 200
