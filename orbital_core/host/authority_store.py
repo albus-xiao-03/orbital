@@ -10,11 +10,19 @@ every write happens inside one. A store that cannot be read or written raises
 Times are ordered and compared by value, ``julianday(column)``, never as text: :func:`format_time`
 omits a zero fraction, so ``10:30:28Z`` would sort after ``10:30:28.002Z``. ``julianday`` keeps
 whole milliseconds, the precision of records (:func:`utc_now`).
+
+R2 adds each task's events and their streams (R2 sections 6.1 and 6.2), whose rules are
+``host/event_log.py``'s. Two hooks serve it: :meth:`AuthorityStore.put_task` calls one optional
+task observer in the same transaction, with the task's previous record and the new one, so every
+path that stores a task stores the lifecycle events it implies with it; and
+:meth:`AuthorityStore.after_commit` runs a callback once the transaction has committed, since a
+reader woken earlier could not yet see what it waits for.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -38,6 +46,12 @@ from orbital_core.host.store_schema import migrate
 LINKS = ("launcher", "executor", "relay")
 # Section 8.6, disk pressure: how often a store's ``probe`` writes at most.
 PROBE_SECONDS = 5.0
+
+LOG = logging.getLogger(__name__)
+
+TaskObserver = Callable[[TaskRecord | None, TaskRecord], None]
+"""Called inside :meth:`AuthorityStore.put_task` with the task's previous record (``None`` for a
+new task) and the one being stored."""
 
 
 class StorageUnavailableError(Exception):
@@ -187,6 +201,63 @@ class TimelineEntry:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class EventRow:
+    """A task's event as stored (R2 section 6.1): *document* is its envelope, and the columns key
+    and bound it. *part* is the control reserve's part the event is charged to (``None`` for
+    progress and for a late event), *logical_bytes* the envelope's size, and *content_sha256*
+    the digest of what its origin sent, which an identical retry matches."""
+
+    task_id: str
+    seq: int
+    event_id: str
+    kind: str
+    event_class: str
+    part: str | None
+    executor_seq: int | None
+    ingested_at: datetime
+    late: bool
+    compacted: bool
+    content_sha256: str
+    logical_bytes: int
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class EventStreamRow:
+    """A task's event stream (R2 section 6.2): its sequence range and its ``reports_state``;
+    *document* keeps what the event log counts beside them."""
+
+    task_id: str
+    engagement_id: str | None
+    latest_seq: int
+    earliest_retained_seq: int
+    reports_state: str
+    updated_at: datetime
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class StreamCursor:
+    """How far the host has ingested one of the executor's streams (``control`` or ``progress``):
+    the last ``executor_seq`` read, and the executor's instance and epoch that sequence is of."""
+
+    stream: str
+    instance_id: str | None
+    epoch: str | None
+    last_executor_seq: int
+    updated_at: datetime
+
+
+_EVENT_COLUMNS = (
+    "task_id, seq, event_id, kind, class, part, executor_seq, ingested_at, late, compacted, "
+    "content_sha256, logical_bytes, document"
+)
+_STREAM_COLUMNS = (
+    "task_id, engagement_id, latest_seq, earliest_retained_seq, reports_state, updated_at, document"
+)
+
+
 def _dump(document: Mapping[str, Any]) -> str:
     return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -229,6 +300,36 @@ def _extension_row(row: Any) -> ExtensionRow:
     )
 
 
+def _event_row(row: Any) -> EventRow:
+    return EventRow(
+        task_id=row[0],
+        seq=int(row[1]),
+        event_id=row[2],
+        kind=row[3],
+        event_class=row[4],
+        part=row[5],
+        executor_seq=None if row[6] is None else int(row[6]),
+        ingested_at=_required_time(row[7]),
+        late=bool(row[8]),
+        compacted=bool(row[9]),
+        content_sha256=row[10],
+        logical_bytes=int(row[11]),
+        document=_load(row[12]),
+    )
+
+
+def _stream_row(row: Any) -> EventStreamRow:
+    return EventStreamRow(
+        task_id=row[0],
+        engagement_id=row[1],
+        latest_seq=int(row[2]),
+        earliest_retained_seq=int(row[3]),
+        reports_state=row[4],
+        updated_at=_required_time(row[5]),
+        document=_load(row[6]),
+    )
+
+
 class AuthorityStore:
     """Typed access to ``authority.sqlite3``; open it with :meth:`open`."""
 
@@ -240,6 +341,9 @@ class AuthorityStore:
         # Section 8.6, disk pressure: the last failed write (when, why) until one commits.
         self._unwritable: tuple[datetime, str] | None = None
         self._probed: float | None = None
+        # R2: the observer put_task calls, and what runs once the transaction commits.
+        self._task_observer: TaskObserver | None = None
+        self._committed: list[Callable[[], None]] = []
 
     @classmethod
     def open(cls, path: Path, *, release: str) -> AuthorityStore:
@@ -286,7 +390,9 @@ class AuthorityStore:
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """One ``BEGIN IMMEDIATE`` ... ``COMMIT``; nested calls join the outer transaction."""
+        """One ``BEGIN IMMEDIATE`` ... ``COMMIT``; nested calls join the outer transaction.
+        The callbacks :meth:`after_commit` registered run once the outermost one commits."""
+        committed: list[Callable[[], None]] = []
         with self._lock:
             if self._depth:
                 self._depth += 1
@@ -316,12 +422,38 @@ class AuthorityStore:
                 raise
             else:
                 self._unwritable = None
+                committed = self._committed
             finally:
                 self._depth = 0
+                self._committed = []
+        for callback in committed:
+            try:
+                callback()
+            except Exception:  # the write has committed; a failed callback cannot undo it
+                LOG.exception("a callback after a store commit failed")
 
     def _rollback(self) -> None:
         with suppress(sqlite3.Error):
             self._connection.execute("ROLLBACK")
+
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        """Run *callback* once the current transaction has committed, outside the store's lock,
+        and never if it rolls back; a callback already registered in it is not added again. A
+        callback that raises is logged: the write before it has committed (R2 section 6.1's
+        readers are woken this way)."""
+        with self._lock:
+            if not self._depth:
+                raise RuntimeError("after_commit outside a transaction")
+            if callback not in self._committed:
+                self._committed.append(callback)
+
+    @contextmanager
+    def reading(self) -> Iterator[None]:
+        """Several reads that see one state: every write goes through this connection under the
+        lock held here, so none lands between them. Held for the reads only, never across a wait
+        (R2 D20)."""
+        with self._lock:
+            yield
 
     # --- disk pressure (section 8.6) ------------------------------------------------
 
@@ -775,9 +907,18 @@ class AuthorityStore:
 
     # --- tasks and attestations ----------------------------------------------------------
 
+    def set_task_observer(self, observer: TaskObserver | None) -> None:
+        """Install the one observer :meth:`put_task` calls (``None`` removes it)."""
+        with self._lock:
+            self._task_observer = observer
+
     def put_task(self, task: TaskRecord, *, prompt: str | None = None) -> None:
         """Insert or update a task. *prompt* is stored with a new task only: the host keeps
-        the text until the dispatch has it (:meth:`clear_task_prompt`), never in a log."""
+        the text until the dispatch has it (:meth:`clear_task_prompt`), never in a log. The task
+        observer, when one is installed, is then called in the same transaction with the task's
+        previous record (``None`` for a new task) and this one."""
+        observer = self._task_observer
+        previous = None if observer is None else self.task(task.task_id)
         self._execute(
             "INSERT INTO tasks (task_id, engagement_id, origin, payload_sha256, status, "
             "dispatch_state, accepted_at, settled_at, response_pruned, prompt, document) "
@@ -799,6 +940,8 @@ class AuthorityStore:
                 _dump(task.to_dict()),
             ),
         )
+        if observer is not None:
+            observer(previous, task)
 
     def task(self, task_id: str) -> TaskRecord | None:
         row = self._one("SELECT document FROM tasks WHERE task_id = ?", (task_id,))
@@ -1113,6 +1256,124 @@ class AuthorityStore:
             parameters,
         )
         return None if row is None else SkillInstallation.from_dict(_load(row[0]))
+
+    # --- task events and their streams (R2 sections 6.1 and 6.2) -------------------------
+
+    def insert_event(self, event: EventRow) -> None:
+        """Store one event; its event id, and its task's ``seq``, are each unique."""
+        self._execute(
+            f"INSERT INTO events ({_EVENT_COLUMNS}) "  # noqa: S608 - the columns are a constant of this module
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                event.task_id,
+                event.seq,
+                event.event_id,
+                event.kind,
+                event.event_class,
+                event.part,
+                event.executor_seq,
+                format_time(event.ingested_at),
+                int(event.late),
+                int(event.compacted),
+                event.content_sha256,
+                event.logical_bytes,
+                _dump(event.document),
+            ),
+        )
+
+    def event(self, event_id: str) -> EventRow | None:
+        """The event stored under *event_id*, of whichever task."""
+        rows = self._events("WHERE event_id = ?", (event_id,))
+        return rows[0] if rows else None
+
+    def events_after(self, task_id: str, after: int, limit: int) -> list[EventRow]:
+        """*task_id*'s events with ``seq`` above *after*, in order, at most *limit*."""
+        return self._events(
+            "WHERE task_id = ? AND seq > ? ORDER BY seq LIMIT ?", (task_id, after, limit)
+        )
+
+    def has_event(self, task_id: str, kind: str) -> bool:
+        """Whether *task_id* has an event of *kind*."""
+        row = self._one(
+            "SELECT 1 FROM events WHERE task_id = ? AND kind = ? LIMIT 1", (task_id, kind)
+        )
+        return row is not None
+
+    def _events(self, clause: str, parameters: tuple[Any, ...]) -> list[EventRow]:
+        rows = self._all(
+            f"SELECT {_EVENT_COLUMNS} FROM events {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_event_row(row) for row in rows]
+
+    def event_stream(self, task_id: str) -> EventStreamRow | None:
+        rows = self._event_streams("WHERE task_id = ?", (task_id,))
+        return rows[0] if rows else None
+
+    def put_event_stream(self, stream: EventStreamRow) -> None:
+        """Insert or update a task's stream."""
+        self._execute(
+            f"INSERT INTO event_streams ({_STREAM_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?) "  # noqa: S608 - the columns are a constant of this module
+            "ON CONFLICT (task_id) DO UPDATE SET engagement_id = excluded.engagement_id, "
+            "latest_seq = excluded.latest_seq, "
+            "earliest_retained_seq = excluded.earliest_retained_seq, "
+            "reports_state = excluded.reports_state, updated_at = excluded.updated_at, "
+            "document = excluded.document",
+            (
+                stream.task_id,
+                stream.engagement_id,
+                stream.latest_seq,
+                stream.earliest_retained_seq,
+                stream.reports_state,
+                format_time(stream.updated_at),
+                _dump(stream.document),
+            ),
+        )
+
+    def pending_event_streams(self) -> list[EventStreamRow]:
+        """The streams whose ``reports_state`` is still ``pending``, in the order they began."""
+        return self._event_streams("WHERE reports_state = 'pending' ORDER BY rowid", ())
+
+    def finished_event_streams(self, limit: int) -> list[EventStreamRow]:
+        """The streams whose ``reports_state`` is final, most recently changed first."""
+        return self._event_streams(
+            "WHERE reports_state != 'pending' "
+            "ORDER BY julianday(updated_at) DESC, rowid DESC LIMIT ?",
+            (limit,),
+        )
+
+    def _event_streams(self, clause: str, parameters: tuple[Any, ...]) -> list[EventStreamRow]:
+        rows = self._all(
+            f"SELECT {_STREAM_COLUMNS} FROM event_streams {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_stream_row(row) for row in rows]
+
+    def stream_cursor(self, stream: str) -> StreamCursor | None:
+        """How far the host has read the executor's *stream* (``control`` or ``progress``)."""
+        row = self._one(
+            "SELECT stream, instance_id, epoch, last_executor_seq, updated_at "
+            "FROM stream_cursors WHERE stream = ?",
+            (stream,),
+        )
+        if row is None:
+            return None
+        return StreamCursor(row[0], row[1], row[2], int(row[3]), _required_time(row[4]))
+
+    def put_stream_cursor(self, cursor: StreamCursor) -> None:
+        self._execute(
+            "INSERT INTO stream_cursors (stream, instance_id, epoch, last_executor_seq, "
+            "updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (stream) DO UPDATE SET "
+            "instance_id = excluded.instance_id, epoch = excluded.epoch, "
+            "last_executor_seq = excluded.last_executor_seq, updated_at = excluded.updated_at",
+            (
+                cursor.stream,
+                cursor.instance_id,
+                cursor.epoch,
+                cursor.last_executor_seq,
+                format_time(cursor.updated_at),
+            ),
+        )
 
     # --- links and commands --------------------------------------------------------------
 
