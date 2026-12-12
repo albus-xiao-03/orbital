@@ -4,7 +4,9 @@
 ``selection`` reads the selection, its transitions and the sessions; ``propose``, ``request``,
 ``follow`` and ``withdraw`` make, read and withdraw a request for a new session or a switch.
 ``skill_installations`` and ``register_skill`` read and make the engagement's skill
-registrations (plan R2 section 7.1).
+registrations; ``events`` reads a page of a task's events and ``follow_events`` reads on from
+its own cursor until an actionable event, the task's settlement or the end of its time (plan
+R2 section 7.1).
 Every call is signed with the coordinator credential under R1's scheme, and only a reply whose
 signature verifies is believed. Before the first submission the client asks for the bridge's
 capabilities: an R1 server answers ``/v2/`` with a verified 404, which the client reports as
@@ -13,7 +15,8 @@ capabilities: an R1 server answers ``/v2/`` with a verified 404, which the clien
 The methods never raise for task, request or communication outcomes; they raise ``ValueError``
 only for invalid arguments. A transient failure is retried with R1's backoff; a submission is
 resent unchanged, which is safe: the host answers an identical resubmission with the record it
-holds (``200``), whatever happened to the first copy.
+holds (``200``), whatever happened to the first copy. ``events`` alone is one exchange, so that
+its caller paces its reads: ``follow_events`` retries a transient failure each second.
 
 With a retry store (plan R2 section 6.7), a read that shows a task settled deletes the task's
 retry record ("settled and read"); ``delegate``'s own wait reads through :meth:`task` too.
@@ -25,6 +28,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from orbital_core.bridges.client.client_config import ClientConfig
@@ -48,7 +52,15 @@ from orbital_core.bridges.client.utils.session_client import (
 )
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
+from orbital_core.bridges.models.event_page import (
+    DEFAULT_PAGE_EVENTS,
+    MAX_PAGE_EVENTS,
+    MAX_WAIT_SECONDS,
+    TASK_EVENTS,
+    EventPage,
+)
 from orbital_core.bridges.models.request_state import RequestState
+from orbital_core.bridges.models.task_record import ReportsState
 from orbital_core.bridges.models.utils import is_task_id
 from orbital_core.bridges.utils import (
     CAPABILITIES_PATH,
@@ -66,7 +78,34 @@ from orbital_core.bridges.utils import (
 
 MAX_TRANSITIONS_PAGE = 500
 
+EVENTS_TIMEOUT_MARGIN_SECONDS = 5.0
+"""How much sooner than the request timeout the host's wait for events ends: ``events`` asks
+for at most the timeout less this, so the host answers before the exchange times out."""
+
+FOLLOW_PAUSE_SECONDS = 1.0
+"""``follow_events`` reads at most once a second while nothing arrives or a read fails."""
+
 _LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class EventFollow:
+    """What :meth:`SessionClient.follow_events` read.
+
+    * ``page``: the last page read, ``None`` when no read succeeded;
+    * ``next_after``: the cursor to read on from;
+    * ``actionable``, ``gaps``: the actionable event ids and the gaps of every page read;
+    * ``error``: the failure that ended it, a refusal or the transient failure of its last read
+      when its time ran out; ``None`` when it ended on its condition, on its stream's end or
+      on its time after a read.
+    """
+
+    task_id: str
+    page: EventPage | None
+    next_after: int
+    actionable: tuple[str, ...]
+    gaps: tuple[tuple[int, int], ...]
+    error: ErrorDetail | None
 
 
 class SessionClient:
@@ -183,6 +222,127 @@ class SessionClient:
                     f"{last_running}. Read it again with: orbital-bridge task {task_id}",
                 )
             self._sleep(min(self._config.poll_interval_seconds, remaining))
+
+    def events(
+        self,
+        task_id: str,
+        *,
+        after: int = 0,
+        limit: int = DEFAULT_PAGE_EVENTS,
+        wait: float = 0.0,
+    ) -> EventPage | ErrorDetail:
+        """``GET /v2/tasks/<id>/events`` (plan R2 section 7.1): the task's events after sequence
+        *after*, at most *limit*, the host waiting up to *wait* seconds until one of them is
+        actionable, the page is full or the settled task has nothing more to report.
+
+        The wait goes in whole seconds, at most 25 (D7) and at most the request timeout less
+        :data:`EVENTS_TIMEOUT_MARGIN_SECONDS`. One exchange: a transient failure is returned,
+        not retried, since the caller paces its reads."""
+        if not is_task_id(task_id):
+            raise ValueError("task_id must be a canonical, lowercase UUID version 4")
+        _check_cursor(after)
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 0 < limit <= MAX_PAGE_EVENTS
+        ):
+            raise ValueError(f"limit must be an integer from 1 to {MAX_PAGE_EVENTS}")
+        ceiling = self._config.request_timeout_seconds - EVENTS_TIMEOUT_MARGIN_SECONDS
+        seconds = min(_seconds(wait, "wait"), MAX_WAIT_SECONDS, ceiling)
+        # Rounded to hundredths before it is rounded down: a wait taken just after its deadline
+        # was set (24.99998 s of 25) keeps its last whole second.
+        whole = max(0, math.floor(round(seconds, 2)))
+        path = join_path(V2_TASKS_PATH, task_id, TASK_EVENTS)
+        query = f"?after={after}&limit={limit}&wait={whole}"
+        # A deadline already reached: _exchange returns a transient failure as it is.
+        reply = self._exchange("GET", path + query, deadline=self._clock())
+        if isinstance(reply, ErrorDetail):
+            return reply
+        status, body = reply
+        if status == 404:
+            problem = self.capabilities()
+            if problem is not None:
+                return problem
+        document = read_document(status, body)
+        if isinstance(document, ErrorDetail):
+            return document
+        try:
+            page = EventPage.from_dict(document)
+        except ValueError as exc:
+            return ErrorDetail(ErrorCode.INVALID_RESPONSE, f"Invalid event page ({exc}).")
+        if (
+            page.task_id != task_id
+            or page.next_after < after
+            or (page.events and page.events[0].seq <= after)
+        ):
+            return ErrorDetail(
+                ErrorCode.INVALID_RESPONSE,
+                f"The event page does not answer the read of task {task_id} after {after}.",
+            )
+        return page
+
+    def follow_events(
+        self,
+        task_id: str,
+        report: Callable[[EventPage], None],
+        *,
+        after: int = 0,
+        until_settled: bool = False,
+        max_wait_seconds: float = MAX_WAIT_SECONDS,
+    ) -> EventFollow:
+        """Read *task_id*'s events from *after* on, calling *report* with every page that has
+        events, until an actionable event is read (with *until_settled*: until the task is read
+        settled), until its stream ends (the task settled, its reports final and every event
+        read) or until *max_wait_seconds* have passed (plan R2 section 7.1, D7).
+
+        Each read waits for what is left of the time, at most 25 s. A read that brings nothing,
+        or fails, is not repeated within :data:`FOLLOW_PAUSE_SECONDS`. A transient failure (one
+        R1 retries) is retried within the time; any other ends it at once. Stopping never
+        changes the task."""
+        if not is_task_id(task_id):
+            raise ValueError("task_id must be a canonical, lowercase UUID version 4")
+        _check_cursor(after)
+        deadline = self._clock() + _seconds(max_wait_seconds, "max_wait_seconds")
+        cursor = after
+        last: EventPage | None = None
+        actionable: list[str] = []
+        gaps: list[tuple[int, int]] = []
+        error: ErrorDetail | None = None
+        while True:
+            began = self._clock()
+            found = self.events(
+                task_id, after=cursor, wait=min(max(deadline - began, 0.0), MAX_WAIT_SECONDS)
+            )
+            brought = False
+            if isinstance(found, ErrorDetail):
+                error = found
+                if found.code not in RETRYABLE_CODES:
+                    break
+            else:
+                error = None
+                last = found
+                cursor = found.next_after
+                actionable.extend(found.actionable)
+                gaps.extend(found.gaps)
+                brought = bool(found.events)
+                if brought:
+                    report(found)
+                if _follow_ends(found, until_settled=until_settled):
+                    break
+            now = self._clock()
+            pause = 0.0 if brought else max(0.0, began + FOLLOW_PAUSE_SECONDS - now)
+            if now + pause >= deadline:
+                break
+            if pause > 0:
+                self._sleep(pause)
+        return EventFollow(
+            task_id=task_id,
+            page=last,
+            next_after=cursor,
+            actionable=tuple(actionable),
+            gaps=_merged(gaps),
+            error=error,
+        )
 
     def selection(self) -> dict[str, Any] | ErrorDetail:
         """``GET /v2/selection``: the engagement, the selection, the working state."""
@@ -376,3 +536,42 @@ def _request_id(value: object) -> str:
     if not isinstance(value, str) or not is_task_id(value):
         raise ValueError("request_id must be a canonical, lowercase UUID version 4")
     return value
+
+
+def _check_cursor(after: int) -> None:
+    if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+        raise ValueError("after must be an integer of at least 0")
+
+
+def _seconds(value: float, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(f"{name} must be a non-negative number")
+    return float(value)
+
+
+def _follow_ends(page: EventPage, *, until_settled: bool) -> bool:
+    """Whether ``follow_events`` stops after *page*: its condition is met, or the task's stream
+    has ended (settled, its reports final, every event read), when the host's wait ends at once."""
+    met = page.settled if until_settled else bool(page.actionable)
+    ended = (
+        page.settled
+        and page.reports_state is not ReportsState.PENDING
+        and page.next_after >= page.latest_seq
+    )
+    return met or ended
+
+
+def _merged(ranges: list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    """*ranges* in order, overlapping ones joined: the gaps of several pages, each once."""
+    merged: list[tuple[int, int]] = []
+    for first, last in sorted(ranges):
+        if merged and first <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return tuple(merged)
