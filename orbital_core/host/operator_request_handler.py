@@ -2,8 +2,9 @@
 
 Nothing here is signed with a shared key: the socket's mode and the peer's user id are the
 access, and your decisions carry your own SSH signatures, which the authority verifies. R2 adds
-the skill installations' read and the enrolment of an external worker installation (R2 section
-7.1).
+the skill installations' read and the enrolment of an external worker installation, a task's
+events (the gateway's read, for you) and, with the executor link, each task's reporting stream
+(R2 section 7.1).
 """
 
 from __future__ import annotations
@@ -13,6 +14,12 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.event_page import (
+    DEFAULT_PAGE_EVENTS,
+    MAX_PAGE_EVENTS,
+    MAX_WAIT_SECONDS,
+    TASK_EVENTS,
+)
 from orbital_core.bridges.models.operator_decision import DecisionOperation
 from orbital_core.bridges.models.utils import is_task_id, is_uuid, parse_time
 from orbital_core.bridges.server.json_request_handler import (
@@ -91,7 +98,7 @@ class OperatorRequestHandler(JsonRequestHandler):
             SELECTION_PATH: lambda: authority.snapshot().to_dict(),
             SESSIONS_PATH: authority.sessions_document,
             HOLDS_PATH: authority.holds_document,
-            OPERATOR_EXECUTOR_PATH: lambda: authority.link_document("executor"),
+            OPERATOR_EXECUTOR_PATH: lambda: authority.executor_document(),
             SKILL_INSTALLATIONS_PATH: authority.operator_skills_document,
         }
         if path in reads:
@@ -149,13 +156,28 @@ class OperatorRequestHandler(JsonRequestHandler):
             )
         return self._route_by_id(request)
 
+    def _events(self, request: Request, task_id: str) -> dict[str, Any]:
+        """R2 section 7.1: a page of the task's events after ``after``, waiting up to ``wait``
+        seconds for an actionable event, a full page or the settled task's reports."""
+        return self.authority.events_document(
+            task_id,
+            after=request.query_int("after", 0, minimum=0, maximum=2**53),
+            limit=request.query_int(
+                "limit", DEFAULT_PAGE_EVENTS, minimum=1, maximum=MAX_PAGE_EVENTS
+            ),
+            wait=request.query_int("wait", 0, minimum=0, maximum=MAX_WAIT_SECONDS),
+        )
+
     def _route_by_id(self, request: Request) -> Reply:
         path = request.path
         authority = self.authority
         task = path_segments(path, V2_TASKS_PATH + "/")
         if task is not None and len(task) == 1:
             self.require_method(request, "GET")
-            return Reply(200, authority.task(_id(task[0], "task")).to_dict())
+            return Reply(200, authority.task_read(_id(task[0], "task")).to_dict())
+        if task is not None and len(task) == 2 and task[1] == TASK_EVENTS:
+            self.require_method(request, "GET")
+            return Reply(200, self._events(request, _id(task[0], "task")))
         if task is not None and len(task) == 2 and task[1] == TASK_DEADLINE:
             self.require_method(request, "GET")
             return Reply(200, authority.deadline_document(_id(task[0], "task")))
