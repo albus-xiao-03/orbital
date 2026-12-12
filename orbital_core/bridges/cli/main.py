@@ -7,6 +7,7 @@ import sys
 from collections.abc import Callable, Sequence
 
 from orbital_core.bridges.cli.delegate_command import DelegateCommand
+from orbital_core.bridges.cli.events_command import EventsCommand
 from orbital_core.bridges.cli.ping_command import PingCommand
 from orbital_core.bridges.cli.propose_command import ProposeCommand
 from orbital_core.bridges.cli.retries_command import RetriesCommand
@@ -25,9 +26,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="orbital-bridge",
         description=(
             "Network bridge that delegates tasks to Claude Code: R1's submit and wait, and "
-            "the Codex-side delegate, task, selection, propose, skills and retries. Results "
-            "are printed as JSON on stdout (delegate and propose print NDJSON, the task or "
-            "request id first; skills and retries print NDJSON); logs go to stderr."
+            "the Codex-side delegate, task, events, selection, propose, skills and retries. "
+            "Results are printed as JSON on stdout (delegate and propose print NDJSON, the "
+            "task or request id first; events, skills and retries print NDJSON); logs go to "
+            "stderr."
         ),
         epilog=EXIT_CODES_HELP,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -39,6 +41,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     PingCommand().configure(commands)
     DelegateCommand().configure(commands)
     TaskCommand().configure(commands)
+    EventsCommand().configure(commands)
     SelectionCommand().configure(commands)
     ProposeCommand().configure(commands)
     SkillsCommand().configure(commands)
