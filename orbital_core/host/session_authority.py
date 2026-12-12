@@ -32,6 +32,13 @@ engagement is created, when the launcher link connects, and before any document 
 it is not yet; every document creating or selecting a session lists it in ``context.skills``.
 Codex installations are registered through the agent gateway, and an external worker installation
 you enrol through the operator socket.
+
+R2's task events (R2 sections 6.1 and 6.2; :class:`EventLog`, owned here as the registry is):
+every task the store writes passes the log's observer, which appends its lifecycle events in the
+same transaction; the dispatch follower appends ``session_verified`` when the launcher's ``init``
+shows the granted session; the executor's streams are ingested under the authority's lock, which
+every task writer takes first; and a task as read carries its events summary, computed then and
+never stored.
 """
 
 from __future__ import annotations
@@ -69,6 +76,8 @@ from orbital_core.bridges.models.dispatch_state import DispatchState
 from orbital_core.bridges.models.engagement import Engagement, EngagementMode
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
+from orbital_core.bridges.models.event_class import EventClass
+from orbital_core.bridges.models.event_kind import EventKind
 from orbital_core.bridges.models.executor_command import ExecutorCommandKind
 from orbital_core.bridges.models.hold_kind import HoldKind
 from orbital_core.bridges.models.launcher_command import (
@@ -161,6 +170,7 @@ from orbital_core.host.decision_verifier import (
     VerifiedDecision,
     peek_decision_id,
 )
+from orbital_core.host.event_log import EventCursorError, EventLog
 from orbital_core.host.executor_link import ExecutorLink
 from orbital_core.host.launcher_link import (
     LauncherLink,
@@ -618,6 +628,10 @@ class SessionAuthority(TransitionCoordinator):
         # skill by one caller at a time, without the authority's lock.
         self._skills = SkillRegistry(store)
         self._skill_lock = threading.Lock()
+        # R2 (sections 6.1 and 6.2): the task events. The log observes every task the store
+        # writes from here on and appends its lifecycle events in the same transaction.
+        self._events = EventLog(store, host_instance_id=epoch.host_instance_id, clock=now)
+        self._events.install()
         self._reload_key()
 
     @property
@@ -632,6 +646,11 @@ class SessionAuthority(TransitionCoordinator):
     @property
     def store(self) -> AuthorityStore:
         return self._store
+
+    @property
+    def events(self) -> EventLog:
+        """The task events (R2 section 6.1), which the host service's upkeep judges."""
+        return self._events
 
     # --- the coordinator credential ------------------------------------------------------
 
@@ -759,6 +778,49 @@ class SessionAuthority(TransitionCoordinator):
                 ErrorCode.UNKNOWN_TASK, f"No task with id {task_id} is known.", task_id=task_id
             )
         return record
+
+    def task_read(self, task_id: str) -> TaskRecord:
+        """A task as a v2 read shows it (R2 sections 6.2 and 6.5): its stamped record with its
+        events summary and the executor's refusal count, read together, computed then and never
+        stored; or ``unknown_task``."""
+        with self._store.reading():
+            return self._events.with_events(self.task(task_id))
+
+    def with_events(self, task: TaskRecord) -> TaskRecord:
+        """*task* as :meth:`task_read` shows it, for a record just written (an intake's)."""
+        return self._events.with_events(task)
+
+    def events_document(
+        self, task_id: str, *, after: int, limit: int, wait: float
+    ) -> dict[str, Any]:
+        """A page of a task's events (R2 section 7.1), waiting up to *wait* seconds for an
+        actionable event, a full page or the settled task's reports, with no lock held while it
+        waits (D20); ``unknown_task``, or ``invalid_request`` for a cursor past the task's
+        latest event."""
+        try:
+            page = self._events.read(task_id, after=after, limit=limit, wait=wait)
+        except EventCursorError as exc:
+            raise AuthorityError(ErrorCode.INVALID_REQUEST, str(exc), task_id=task_id) from None
+        if page is None:
+            raise AuthorityError(
+                ErrorCode.UNKNOWN_TASK, f"No task with id {task_id} is known.", task_id=task_id
+            )
+        return page.to_dict()
+
+    def executor_document(self) -> dict[str, Any]:
+        """The operator's view of the executor link (:meth:`link_document`) with one entry per
+        task's reporting stream, the unfinished ones first, then the most recently finished
+        (R2 section 7.1)."""
+        return {**self.link_document("executor"), "tasks": self._events.executor_tasks()}
+
+    def ingest_events(
+        self, stream: EventClass, page: Mapping[str, Any], *, sent_ns: int, received_ns: int
+    ) -> int:
+        """One page of the executor's *stream* (R2 section 6.2), ingested under the authority's
+        lock, which every task writer takes first, so a worker statement it records loses no
+        concurrent write; returns the stream's cursor."""
+        with self._lock:
+            return self._events.ingest(stream, page, sent_ns=sent_ns, received_ns=received_ns)
 
     def holds_document(self) -> dict[str, Any]:
         return {"holds": [hold.to_dict() for hold in self._store.open_holds()]}
@@ -3812,13 +3874,15 @@ class SessionAuthority(TransitionCoordinator):
 
     def close(self, timeout: float = 10.0) -> None:
         """Stop dispatching: every dispatcher ends at its next step, and a dispatch it carried
-        stays as recorded, for the next start to reconcile (section 8.6)."""
+        stays as recorded, for the next start to reconcile (section 8.6). A read waiting on a
+        task's events returns what it has (R2 section 7.1)."""
         self._closing.set()
         with self._dispatch_lock:
             threads = list(self._dispatchers.values())
         for thread in threads:
             if thread is not threading.current_thread():
                 thread.join(timeout)
+        self._events.close()
 
     def _begin_dispatch(self, task_id: str) -> None:
         """Carry a task taken in from its capacity step to its slot's release, on a thread of
@@ -4026,15 +4090,29 @@ class SessionAuthority(TransitionCoordinator):
 
     def _announce(self, run: DispatchRun) -> bool:
         """``open_tools``: the executor learns the dispatch's token digests and deadline
-        before the launcher hears of the dispatch (trace 5.5 step 3)."""
-        payload = {
+        before the launcher hears of the dispatch (trace 5.5 step 3).
+
+        A grant with the worker skill fields adds R2's four keys (R2 section 7.2), all four or
+        none: whether the task's commands may report, the task's worker skill mode, the
+        engagement's registered install id, and the selection revision ``whoami`` answers with
+        (section 7.3). The executor issues the dispatch a capability only when
+        ``worker_reports`` is true. A grant without them is R1a's, and so is its command."""
+        grant = run.grant
+        payload: dict[str, Any] = {
             "dispatch_id": run.dispatch_id,
             "task_id": run.task_id,
-            "session_id": run.grant.session_id,
+            "session_id": grant.session_id,
             "exec_token_sha256": run.exec_digest,
             "control_token_sha256": run.control_digest,
-            "deadline_at": format_time(run.grant.deadline_at),
+            "deadline_at": format_time(grant.deadline_at),
         }
+        if grant.worker_skill is not None:
+            payload |= {
+                "worker_reports": grant.worker_reports is True,
+                "worker_skill": grant.worker_skill.value,
+                "engagement_skill_install_id": grant.engagement_skill_install_id,
+                "selection_revision": grant.selection_revision,
+            }
         executor = self._executor
         run.tools_maybe_open = True
         receipt = self._deliver(
@@ -4189,6 +4267,8 @@ class SessionAuthority(TransitionCoordinator):
                         f"Claude Code's configuration changed during task {run.task_id}; the "
                         "launcher froze it",
                     )
+                elif kind == "init" and detail.get("matched") is True:
+                    self._session_verified(run)
                 elif kind in NOTED_RECORDS:
                     self._note(run, kind, dict(detail))
                 elif kind in ENDED_RECORDS:
@@ -4211,6 +4291,17 @@ class SessionAuthority(TransitionCoordinator):
                 if proven is not None:
                     return proven
             self._sleep(DISPATCH_POLL_SECONDS)
+
+    def _session_verified(self, run: DispatchRun) -> None:
+        """R2 section 6.1: the launcher's ``init`` showed the session the dispatch was granted;
+        ``session_verified`` is appended once per task, a follower reading the record again
+        after a restart adding nothing."""
+        with self._lock:
+            task = self._store.task(run.task_id)
+            if task is not None:
+                self._events.append_once(
+                    task, EventKind.SESSION_VERIFIED, {"claude_session_id": run.grant.session_id}
+                )
 
     def _retire_session_change(self, run: DispatchRun, detail: Mapping[str, Any]) -> None:
         """Section 5.7's start gate: the launcher froze an unauthorized session change. An
