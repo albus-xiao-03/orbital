@@ -70,8 +70,10 @@ def send(
     event_id: str,
     env: Mapping[str, str],
     stream: TextIO | None = None,
+    first: Mapping[str, Any] | None = None,
 ) -> int:
-    """Check *payload*, print the event id, and send the report; the exit code."""
+    """Check *payload*, print the event id (or *first*, a line of the command's own that
+    carries it), and send the report; the exit code."""
     try:
         document = validate_payload(kind, payload)
     except PayloadTooLargeError as exc:
@@ -79,7 +81,7 @@ def send(
         return EXIT_REFUSED
     except ValueError as exc:
         raise UsageError(str(exc)) from None
-    emit({"event_id": event_id}, stream)
+    emit({"event_id": event_id} if first is None else first, stream)
     config = WorkerConfig.from_env(env)
     if config is None:
         return _unconfirmed(
