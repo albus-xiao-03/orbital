@@ -2,7 +2,10 @@
 
 R2 (section 6.2): the executor's control events are read by :class:`StateStream`, a thread with a
 link client of its own long-polling ``GET /x1/state`` from the host's cursor; ``progress_relay.py``
-reads the progress stream the same way (:class:`ExecutorStream`).
+reads the progress stream the same way (:class:`ExecutorStream`). A reply's ``deliver_reply``
+(section 7.2) is recorded in the transaction that accepts the reply (:meth:`ExecutorLink.record`)
+and sent once it has committed (:meth:`ExecutorLink.resend`); the executor's own receipt for a
+reply is read with :meth:`ExecutorLink.reply_receipt`.
 """
 
 from __future__ import annotations
@@ -11,13 +14,19 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any, Protocol
 from urllib.parse import urlencode
 
 from orbital_core.bridges.models.event_class import EventClass
 from orbital_core.bridges.models.event_page import MAX_PAGE_EVENTS, MAX_WAIT_SECONDS
-from orbital_core.bridges.models.executor_command import ExecutorCommand, ExecutorCommandKind
+from orbital_core.bridges.models.executor_command import (
+    DeliverReply,
+    ExecutorCommand,
+    ExecutorCommandKind,
+)
 from orbital_core.bridges.models.launcher_command import CommandReceipt, HostClockStamp
+from orbital_core.bridges.models.reply_receipt import EXECUTOR_REPLIES_PATH, ExecutorReplyReceipt
 from orbital_core.bridges.models.utils import new_id, utc_now
 from orbital_core.bridges.utils import (
     EXECUTOR_COMMANDS_PATH,
@@ -27,7 +36,7 @@ from orbital_core.bridges.utils import (
 )
 from orbital_core.host.authority_store import AuthorityStore
 from orbital_core.host.launcher_link import CheckedLink
-from orbital_core.host.utils import HostClock, LinkClient, LinkError
+from orbital_core.host.utils import HostClock, LinkClient, LinkError, LinkFacts
 
 LOG = logging.getLogger(__name__)
 
@@ -62,8 +71,28 @@ class ExecutorLink(CheckedLink):
         self, kind: ExecutorCommandKind, payload: dict[str, Any]
     ) -> tuple[ExecutorCommand, CommandReceipt | None]:
         """Record and send one command; the receipt is ``None`` when the answer was lost."""
+        self.prepare()
+        with self._store.transaction():
+            command = self.record(kind, payload)
+        return command, self.resend(command)
+
+    def prepare(self) -> LinkFacts:
+        """What :meth:`record` needs, asked for before any transaction is begun: a link that has
+        not failed, and the executor's facts (a hello when none was answered yet)."""
         self._refuse_if_failed()
-        facts = self.facts if self.facts is not None else self.hello()
+        return self.facts if self.facts is not None else self.hello()
+
+    def record(self, kind: ExecutorCommandKind, payload: dict[str, Any]) -> ExecutorCommand:
+        """Record one command, in the caller's transaction when there is one, with the link's
+        next sequence number and the executor's epoch, before it is sent (intent before
+        effect, section 8.6); send it with :meth:`resend` once the transaction has committed.
+        The record keeps a reply's digest and size, never its body
+        (:meth:`ExecutorCommand.recorded`). Raises :class:`LinkError` when no hello was
+        answered (:meth:`prepare` first)."""
+        self._refuse_if_failed()
+        facts = self.facts
+        if facts is None:
+            raise LinkError("the executor has answered no hello yet")
         command_id = new_id()
         stamp = HostClockStamp.from_dict(self.clock_stamp())
         built: list[ExecutorCommand] = []
@@ -71,35 +100,54 @@ class ExecutorLink(CheckedLink):
         def document_for(sequence: int) -> dict[str, Any]:
             command = ExecutorCommand(command_id, sequence, facts.epoch, kind, payload, stamp)
             built.append(command)
-            return command.to_dict()
+            return command.recorded()
 
         with self._store.transaction():
             self._store.insert_command(
                 command_id, "executor", facts.epoch, kind.value, document_for, utc_now()
             )
-        command = built[0]
-        return command, self.resend(command)
+        return built[0]
 
-    def resend(self, command: ExecutorCommand) -> CommandReceipt | None:
+    def resend(self, command: ExecutorCommand, *, record: bool = True) -> CommandReceipt | None:
         """Send a recorded command (again: same id, same sequence); ``None`` when the answer
-        was lost."""
+        was lost. *record* false leaves the receipt to the caller, which records it with what
+        it implies in one transaction (a reply's forward). Raises :class:`LinkError` for an
+        answer that is not a receipt for the command."""
         try:
             reply = self.exchange("POST", EXECUTOR_COMMANDS_PATH, command.to_dict())
         except LinkError:
             return None
         if reply.status != 200:
             return None
-        return self._receipt(command.command_id, reply.document)
+        return self._receipt(command.command_id, reply.document, record=record)
 
-    def command_status(self, command_id: str) -> CommandReceipt | None:
+    def command_status(self, command_id: str, *, record: bool = True) -> CommandReceipt | None:
         """``GET /x1/commands/<id>``: the executor's receipt for a command, if it has one
-        (``None``: never received). Raises :class:`LinkError` when it cannot be asked."""
+        (``None``: never received); *record* as for :meth:`resend`. Raises :class:`LinkError`
+        when it cannot be asked."""
         reply = self.exchange("GET", join_path(EXECUTOR_COMMANDS_PATH, command_id))
         if reply.status == 404:
             return None
         if reply.status != 200:
             raise LinkError(f"the executor did not answer for command {command_id}")
-        return self._receipt(command_id, reply.document)
+        return self._receipt(command_id, reply.document, record=record)
+
+    def reply_receipt(self, reply_id: str) -> ExecutorReplyReceipt | None:
+        """``GET /x1/replies/<reply_id>`` (R2 section 7.2): the executor's receipt for a reply,
+        or ``None`` when it stores none. Raises :class:`LinkError` when it cannot be asked or
+        its answer is not a receipt for that reply."""
+        reply = self.exchange("GET", join_path(EXECUTOR_REPLIES_PATH, reply_id))
+        if reply.status == 404:
+            return None
+        if reply.status != 200:
+            raise LinkError(f"the executor did not answer for reply {reply_id} ({reply.status})")
+        try:
+            receipt = ExecutorReplyReceipt.from_dict(reply.document.get("receipt"))
+        except ValueError as exc:
+            raise LinkError(f"the executor's receipt for a reply is invalid: {exc}") from None
+        if receipt.reply_id != reply_id:
+            raise LinkError("the executor answered for another reply")
+        return receipt
 
     def state(
         self,
@@ -127,16 +175,33 @@ class ExecutorLink(CheckedLink):
         found = self.state(dispatch_id=dispatch_id, limit=0)["dispatches"]
         return found[0] if found and isinstance(found[0], dict) else None
 
-    def _receipt(self, command_id: str, document: dict[str, Any]) -> CommandReceipt:
+    def _receipt(
+        self, command_id: str, document: dict[str, Any], *, record: bool = True
+    ) -> CommandReceipt:
         try:
             receipt = CommandReceipt.from_dict(document.get("receipt"))
         except ValueError as exc:
             raise LinkError(f"the executor's receipt is invalid: {exc}") from None
         if receipt.command_id != command_id:
             raise LinkError("the executor answered for another command")
-        with self._store.transaction():
-            self._store.record_receipt(command_id, receipt.to_dict(), utc_now())
+        if record:
+            with self._store.transaction():
+                self._store.record_receipt(command_id, receipt.to_dict(), utc_now())
         return receipt
+
+
+def command_to_send(document: Mapping[str, Any], body: str | None = None) -> ExecutorCommand:
+    """A recorded command as it is sent again (same id, same sequence): a ``deliver_reply``'s
+    body put back from the reply's row, which must be the body its record names (its digest
+    and size). Raises ``ValueError`` for a record that is not a command, or a reply's command
+    without its body."""
+    command = ExecutorCommand.from_dict(document)
+    if command.kind is ExecutorCommandKind.DELIVER_REPLY:
+        if body is None:
+            raise ValueError("a reply's command is sent with the reply's body")
+        payload = DeliverReply.from_recorded(command.payload, body).to_dict()
+        command = replace(command, payload=payload)
+    return command
 
 
 class StreamIngest(Protocol):
