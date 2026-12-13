@@ -9,9 +9,12 @@ its own cursor until an actionable event, the task's settlement or the end of it
 R2 section 7.1); ``reply`` answers a worker's question, and ``receipt`` and ``wait_receipt``
 read the reply's receipt (plan R2 sections 6.3, 7.1).
 Every call is signed with the coordinator credential under R1's scheme, and only a reply whose
-signature verifies is believed. Before the first submission the client asks for the bridge's
-capabilities: an R1 server answers ``/v2/`` with a verified 404, which the client reports as
-``capability_missing``, sending nothing.
+signature verifies is believed. The client asks once for the bridge's capabilities and checks
+what each call needs (plan R2 section 7.1): R1a's for every call, and R2's for the calls that
+use them (``delegate`` all four, ``reply`` and ``receipt`` ``replies.v1``, ``events``
+``events.v1``, the skill registrations ``skills.v1``). A submission is checked before it is
+sent; a read, once its answer is a 404, since an R1 server answers every ``/v2/`` path so. A
+missing capability is ``capability_missing``, and nothing is submitted.
 
 The methods never raise for task, request, reply or communication outcomes; they raise
 ``ValueError`` only for invalid arguments. A transient failure is retried with R1's backoff; a
@@ -48,13 +51,20 @@ from orbital_core.bridges.client.utils.session_client import (
     ReplyOutcome,
     RequestOutcome,
     TaskOutcome,
-    capability_problem,
     credential_rejection,
+    missing_capability,
+    offered_capabilities,
     read_document,
     receipt_read,
     record_outcome,
     reply_outcome,
     request_outcome,
+)
+from orbital_core.bridges.models.capabilities import (
+    EVENTS_V1,
+    R2_CAPABILITIES,
+    REPLIES_V1,
+    SKILLS_V1,
 )
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
@@ -152,7 +162,7 @@ class SessionClient:
         self._clock = clock
         self._sleep = sleep
         self._retries = retries
-        self._capable = False
+        self._offered: tuple[str, ...] | None = None
 
     @property
     def config(self) -> ClientConfig:
@@ -163,23 +173,25 @@ class SessionClient:
         """The retry store ``delegate`` writes its records in (plan R2 section 6.7)."""
         return self._retries
 
-    def capabilities(self) -> ErrorDetail | None:
-        """``None`` once the bridge has shown it offers what this client needs (asked once)."""
-        if self._capable:
-            return None
-        reply = self._exchange("GET", CAPABILITIES_PATH, deadline=None)
-        if isinstance(reply, ErrorDetail):
-            return reply
-        problem = capability_problem(*reply, self._config.url)
-        self._capable = problem is None
-        return problem
+    def capabilities(self, *needed: str) -> ErrorDetail | None:
+        """``None`` once the bridge has shown it offers R1a's continuity-aware API and each of
+        *needed* (R2's names a call uses); the list is asked once per client."""
+        if self._offered is None:
+            reply = self._exchange("GET", CAPABILITIES_PATH, deadline=None)
+            if isinstance(reply, ErrorDetail):
+                return reply
+            offered = offered_capabilities(*reply, self._config.url)
+            if isinstance(offered, ErrorDetail):
+                return offered
+            self._offered = offered
+        return missing_capability(self._offered, needed, self._config.url)
 
     def delegate(self, submission: Mapping[str, Any]) -> TaskOutcome:
         """``POST /v2/tasks`` with *submission* (the request body, ``task_id`` included)."""
         task_id = submission.get("task_id")
         if not isinstance(task_id, str) or not is_task_id(task_id):
             raise ValueError("task_id must be a canonical, lowercase UUID version 4")
-        problem = self.capabilities()
+        problem = self.capabilities(*R2_CAPABILITIES)
         if problem is not None:
             return TaskOutcome(task_id, error=problem)
         body = encode_json(dict(submission))
@@ -283,7 +295,7 @@ class SessionClient:
             return reply
         status, body = reply
         if status == 404:
-            problem = self.capabilities()
+            problem = self.capabilities(EVENTS_V1)
             if problem is not None:
                 return problem
         document = read_document(status, body)
@@ -375,7 +387,7 @@ class SessionClient:
         if not is_task_id(task_id):
             raise ValueError("task_id must be a canonical, lowercase UUID version 4")
         reply_id = request.reply_id
-        problem = self.capabilities()
+        problem = self.capabilities(REPLIES_V1)
         if problem is not None:
             return ReplyOutcome(reply_id, error=problem)
         body = encode_json(request.to_dict())
@@ -417,7 +429,7 @@ class SessionClient:
             return reply
         status, body = reply
         if status == 404:
-            problem = self.capabilities()
+            problem = self.capabilities(REPLIES_V1)
             if problem is not None:
                 return problem
         return receipt_read(task_id, reply_id, status, body)
@@ -496,7 +508,9 @@ class SessionClient:
             return reply
         status, body = reply
         if status == 404:
-            return self.capabilities() or _no_skill_installations(self._config.url)
+            problem = self.capabilities(SKILLS_V1)
+            if problem is not None:
+                return problem
         return read_document(status, body)
 
     def register_skill(
@@ -506,7 +520,7 @@ class SessionClient:
         answer and whether the registration is new (``201``) or an identical one (``200``).
         A transient failure is retried: the same installation registered again changes
         nothing."""
-        problem = self.capabilities()
+        problem = self.capabilities(SKILLS_V1)
         if problem is not None:
             return problem
         body = encode_json(dict(submission))
@@ -525,8 +539,6 @@ class SessionClient:
                 return decode_json_object(raw), status == 201
             except ValueError as exc:
                 return ErrorDetail(ErrorCode.INVALID_RESPONSE, f"Invalid reply ({exc}).")
-        if status == 404:
-            return _no_skill_installations(self._config.url)
         found = read_document(status, raw)
         if isinstance(found, ErrorDetail):
             return found
@@ -660,15 +672,6 @@ class SessionClient:
             ):
                 return reply
             self._sleep(delay)
-
-
-def _no_skill_installations(url: str) -> ErrorDetail:
-    """An R1a host service answers the skill routes 404: it keeps no skill registrations."""
-    return ErrorDetail(
-        ErrorCode.CAPABILITY_MISSING,
-        f"The host service at {url} keeps no skill registrations (/v2/skills/installations); "
-        "it runs a release before R2. Nothing was registered.",
-    )
 
 
 def _request_id(value: object) -> str:
