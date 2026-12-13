@@ -7,7 +7,9 @@ executor's receipt) and this client's UTC clock when the page arrived. It ends w
 ``{"type": "summary", "task_id", "next_after", "task_status", "settled", "reports_state",
 "actionable", "host_instance_id", "gaps"}``; read on with ``--after`` set to its ``next_after``.
 A failure prints ``{"type": "error", "status", "error"}`` first, and the summary only if a read
-succeeded.
+succeeded. Exit codes: 0 read; 4 a communication error; 5 refused, ``capability_missing``
+included when the host service offers no events (``events.v1``, asked once a read is answered
+``404``).
 
 Without ``--follow`` it reads once, the host waiting up to ``--max-wait`` seconds (default 0,
 at most 25) for an actionable event: a question, a blocker or the settlement. ``--follow`` reads
