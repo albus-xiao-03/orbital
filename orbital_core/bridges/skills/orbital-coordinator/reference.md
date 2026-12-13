@@ -6,7 +6,7 @@ This file belongs to the `orbital-coordinator` skill. Its digest and size are re
 
 The table below is machine-readable.
 
-- `outcomes` says what to do after a command. Take the entries with the command you ran (`delegate --print-delimiter` and `propose --print-delimiter` for those forms; `delegate` for a resend too; `propose` for `propose create` and `propose switch`) and its exit status (`exit`). An entry that names a `code` applies when the last line printed with an `error` carries that `code`; for `skills check`, an entry that names a `result` applies when its last line prints that `result`. An entry that also names `after` applies only right after that outcome for the same task or request, and is chosen over the same entry without `after`; in `after`, `delegate --resend` is a resend, `delegate` a submission without `--resend`, and `propose` a request for a change of session. When no such entry applies, the entry that names neither applies.
+- `outcomes` says what to do after a command. Take the entries with the command you ran (`delegate --print-delimiter`, `propose --print-delimiter` and `reply --print-delimiter` for those forms; `delegate` for a resend too; `propose` for `propose create` and `propose switch`) and its exit status (`exit`). An entry that names a `code` applies when the last line printed with an `error` carries that `code`; for `skills check`, an entry that names a `result` applies when its last line prints that `result`. An entry that also names `after` applies only right after that outcome for the same task, request or reply, and is chosen over the same entry without `after`; in `after`, `delegate --resend` is a resend, `delegate` a submission without `--resend`, `propose` a request for a change of session, and `reply` a reply. When no such entry applies, the entry that names neither applies.
 - `states` says what a task record or a request means, wherever you read one: a task by its `status` and its `error`'s `code`, a request by its `state` (`superseded`: a request in `pending` whose `superseded_decision_ids` is not empty). The same rule picks the entry. When the last line a command printed holds a request (`request`), the request's entry here applies, whatever the exit status: `outcomes` names `propose` and its forms only for what they print without a request.
 
 `next` is your next action:
@@ -21,10 +21,13 @@ The table below is machine-readable.
 - `wait_for_request`: tell the user what `say` says, then run `orbital-bridge propose status REQUEST_ID --wait`, with the request's `request_id`; it prints the request, then again each time its state changes, and ends once the request is closed: look its last line up here; if your tool stops it before it ends, run it again;
 - `follow_first_task`: tell the user what `say` says, then follow the request's first task as `follow_task` says, with the request's `first_task_id` as its id: `orbital-bridge events FIRST_TASK_ID --after NEXT_AFTER --follow --max-wait 25` until its events have ended, then `orbital-bridge task FIRST_TASK_ID`, and look its outcome up here: that task is the request's brief, which ORBITAL started in the new session;
 - `report_delivery`: run `orbital-bridge selection`, then `orbital-bridge task FIRST_TASK_ID`, with the request's `first_task_id`; report the request's `state` and `closed_reason`, the selection, and whether the brief may have reached the new session, from that task's `delivery` (`not_released`: it was not released to Claude; `provider_error`: it reached the provider and failed; `unknown`: it may have reached Claude; `admitted`: Claude took it in), or, when the host service does not know the task (`unknown_task`), that the first task was never created and the brief reached nothing; then do nothing more for this request until the user answers;
+- `check_receipt`: run `orbital-bridge receipt TASK_ID REPLY_ID --wait-for acknowledged`, with the reply's task id and the reply id its first line printed, and look its outcome up here;
+- `resend_reply`: send this reply again: the same command, unchanged, with the same reply id and the same reply on standard input, once; look its outcome up here;
+- `offer_follow_up`: tell the user what `say` says, and offer a linked follow-up: a new task that carries the work on with the answer, written as the Brief section of `SKILL.md` says and submitted as its Submit once section says, with `--follow-up-of` and the ended task's id added; submit it only if the user asks for it, and do nothing more for this reply;
 - `stop_and_ask`: stop, and do what the Selection changed section of `SKILL.md` says: read the selection, tell the user what changed, ask what to do with the brief, and do nothing with it until the user answers;
 - `stop_and_report`: report the outcome, with everything the command printed about it, and do nothing more for this request until the user answers.
 
-`say` tells you what the outcome means and what to tell the user. Nothing here makes you submit a brief or ask for a change of session by yourself: `resend` sends the same brief again under the same task id, checked against its retry record, once, and only after the host service said that it never received it.
+`say` tells you what the outcome means and what to tell the user. Nothing here makes you submit a brief or ask for a change of session by yourself: `resend` sends the same brief again under the same task id, checked against its retry record, once, and only after the host service said that it never received it; `resend_reply` sends the same reply again under the same reply id, once, and ORBITAL never delivers a reply twice; `offer_follow_up` only offers a new task, which you submit only if the user asks for it.
 
 ```json
 {
@@ -201,6 +204,13 @@ The table below is machine-readable.
       "code": "task_id_conflict",
       "next": "stop_and_report",
       "say": "This task id was already used with another brief or other options: nothing new runs. Report it; never submit the brief under another task id by yourself."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
+      "code": "follow_up_not_settled",
+      "next": "stop_and_report",
+      "say": "The task that `--follow-up-of` names is not a settled task of this engagement (it is unknown, still running, of another engagement, or this task itself): nothing was taken in. Report it; never submit the brief again by yourself."
     },
     {
       "command": "delegate",
@@ -422,6 +432,166 @@ The table below is machine-readable.
       "exit": 5,
       "next": "stop_and_report",
       "say": "The host service refused the read: report the code and message printed."
+    },
+    {
+      "command": "reply --print-delimiter",
+      "exit": 0,
+      "next": "continue",
+      "say": "Use the delimiter and the reply id it printed in the reply, exactly as printed."
+    },
+    {
+      "command": "reply --print-delimiter",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage error: report the error printed. Nothing was read or sent."
+    },
+    {
+      "command": "reply",
+      "exit": 0,
+      "next": "check_receipt",
+      "say": "The host service holds the reply: taken in now, or already held under this reply id with the same reply. Tell the user it was sent, then check that Claude's side received it."
+    },
+    {
+      "command": "reply",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error: report the error printed. Nothing was sent."
+    },
+    {
+      "command": "reply",
+      "exit": 4,
+      "next": "resend_reply",
+      "say": "The outcome is unknown: the reply may or may not have reached the host service. Never write a new reply and never take a new reply id."
+    },
+    {
+      "command": "reply",
+      "exit": 4,
+      "after": {
+        "command": "reply",
+        "exit": 4
+      },
+      "next": "stop_and_report",
+      "say": "The outcome of the reply sent again is unknown too: it may have reached Claude. Report that, and send nothing more for the question by yourself."
+    },
+    {
+      "command": "reply",
+      "exit": 4,
+      "code": "reply_outcome_unknown",
+      "next": "stop_and_report",
+      "say": "The host service cannot tell whether this reply reached Claude, because a restore lost its records: it may have. Report that, and send nothing more for the question by yourself."
+    },
+    {
+      "command": "reply",
+      "exit": 4,
+      "code": "unknown_task",
+      "next": "stop_and_report",
+      "say": "The host service has no task with this id, so the reply was not taken in: report it."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused the reply: report the code and message printed. Nothing was delivered; never send the reply again by yourself."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "task_settled",
+      "next": "offer_follow_up",
+      "say": "The task has ended, so the reply reaches nothing, and nothing was delivered."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "question_answered",
+      "next": "stop_and_report",
+      "say": "The question already has a reply, sent under another reply id, so this one was not taken in: a question takes one reply. Report it."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "question_not_found",
+      "next": "stop_and_report",
+      "say": "The task asked no question with this event id: nothing was sent. Report it, with the question's `event_id` as the task's events show it."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "reply_id_conflict",
+      "next": "stop_and_report",
+      "say": "This reply id was already used with another reply, question or task: nothing new was sent. Never change the reply to make it match, and never send it under another reply id by yourself."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "attestation_missing",
+      "next": "stop_and_report",
+      "say": "The host service found no attestation of this command: it was not run in the form the Questions section of `SKILL.md` shows, or not from this conversation. Report it; nothing was sent."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "payload_too_large",
+      "next": "stop_and_report",
+      "say": "The reply is larger than ORBITAL takes: nothing was sent. Report it; shortening it is the user's call."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "server_busy",
+      "next": "stop_and_report",
+      "say": "A change of session is being activated, so the reply was not taken in. Report it; send the same reply again, with the same reply id, only when the user says so."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "selection_held",
+      "next": "stop_and_report",
+      "say": "The activation of a change of session has an uncertain outcome, which stops replies on this session: the reply was not taken in. Report it, with the message printed; send the same reply again, with the same reply id, only when the user says so."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "executor_unreachable",
+      "next": "stop_and_report",
+      "say": "Claude's executor could not be reached, so the reply was not taken in. Report it; send the same reply again, with the same reply id, only when the user says so."
+    },
+    {
+      "command": "receipt",
+      "exit": 0,
+      "next": "continue",
+      "say": "The receipt was read, and, with `--wait-for acknowledged`, it shows that Claude's side received the reply. Tell the user, then go on following the task."
+    },
+    {
+      "command": "receipt",
+      "exit": 6,
+      "next": "continue",
+      "say": "The level was not reached within the wait: Claude has not taken the reply yet, or, when the receipt shows `not_delivered`, never will, for the reason it gives. Tell the user what the receipt shows, then go on following the task, read the receipt again after its next events, and report its last level with the result."
+    },
+    {
+      "command": "receipt",
+      "exit": 2,
+      "next": "stop_and_report",
+      "say": "A usage or configuration error: report the error printed. Nothing was read."
+    },
+    {
+      "command": "receipt",
+      "exit": 4,
+      "next": "stop_and_report",
+      "say": "ORBITAL's host service could not be reached, or its answer was not valid: the receipt is unknown, not lost. Keep the task id and the reply id, and read the receipt again when the user asks."
+    },
+    {
+      "command": "receipt",
+      "exit": 5,
+      "next": "stop_and_report",
+      "say": "The host service refused to read the receipt: report the code and message printed."
+    },
+    {
+      "command": "receipt",
+      "exit": 5,
+      "code": "reply_not_found",
+      "next": "stop_and_report",
+      "say": "The host service holds no reply with this id for this task: report it. Never send the reply again by yourself."
     },
     {
       "command": "propose --print-delimiter",
