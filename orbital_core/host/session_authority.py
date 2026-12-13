@@ -39,6 +39,18 @@ same transaction; the dispatch follower appends ``session_verified`` when the la
 shows the granted session; the executor's streams are ingested under the authority's lock, which
 every task writer takes first; and a task as read carries its events summary, computed then and
 never stored.
+
+R2's replies (R2 section 6.3; :meth:`SessionAuthority.submit_reply`): a reply is looked up first
+by its id, a duplicate returning the original's receipt with the executor's stronger facts; an id
+the host never recorded, for a task no longer running or one whose replies a restore may have
+lost, is looked up at the executor, whose receipt is imported as evidence. Only an id neither
+holds meets the closure rules (the task running and not activating, its question known and
+unanswered, thread C's attestation on a thread-bound engagement); it is accepted in one
+transaction with its event, its question answered and its ``deliver_reply`` recorded, and the
+command is sent once before the answer. The forwarder (:meth:`SessionAuthority.forward_replies`)
+learns a lost answer by the command's id and sends the same command again only to the executor
+epoch it was recorded under; otherwise the reply's outcome is unknown. A task may name the
+settled task it follows up (``follow_up_of``).
 """
 
 from __future__ import annotations
@@ -78,7 +90,12 @@ from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
 from orbital_core.bridges.models.event_class import EventClass
 from orbital_core.bridges.models.event_kind import EventKind
-from orbital_core.bridges.models.executor_command import ExecutorCommandKind
+from orbital_core.bridges.models.executor_command import (
+    DeliverReply,
+    DeliveryRefusal,
+    ExecutorCommand,
+    ExecutorCommandKind,
+)
 from orbital_core.bridges.models.hold_kind import HoldKind
 from orbital_core.bridges.models.launcher_command import (
     CommandReceipt,
@@ -98,6 +115,12 @@ from orbital_core.bridges.models.operator_decision import (
 )
 from orbital_core.bridges.models.outcome_class import OutcomeClass
 from orbital_core.bridges.models.recovery_hold import RecoveryHold
+from orbital_core.bridges.models.reply_receipt import (
+    ExecutorReplyReceipt,
+    ForwardingState,
+    ReplyReceipt,
+    ReplyRequest,
+)
 from orbital_core.bridges.models.request_kind import RequestKind
 from orbital_core.bridges.models.request_state import RequestState
 from orbital_core.bridges.models.selection_snapshot import (
@@ -116,6 +139,7 @@ from orbital_core.bridges.models.skill_installation import (
     WorkerSkillAnswer,
     check_absolute_path,
 )
+from orbital_core.bridges.models.task_event import PayloadTooLargeError
 from orbital_core.bridges.models.task_record import (
     CodexSkill,
     DeadlineExtension,
@@ -151,11 +175,13 @@ from orbital_core.bridges.utils import encode_base64
 from orbital_core.host.authority_store import (
     AttestationUse,
     AuthorityStore,
+    CommandRow,
     CredentialRow,
     DecisionRow,
     DrainRow,
     ExtensionRow,
     IssuedDocument,
+    ReplyRow,
     SelectionRow,
     StorageUnavailableError,
 )
@@ -170,8 +196,8 @@ from orbital_core.host.decision_verifier import (
     VerifiedDecision,
     peek_decision_id,
 )
-from orbital_core.host.event_log import EventCursorError, EventLog
-from orbital_core.host.executor_link import ExecutorLink
+from orbital_core.host.event_log import EventCursorError, EventLog, ReplyConflictError
+from orbital_core.host.executor_link import ExecutorLink, command_to_send
 from orbital_core.host.launcher_link import (
     LauncherLink,
     executor_report,
@@ -211,6 +237,8 @@ MAX_LIST = 500
 # The launcher's problems an enrolment refusal shows (the first ones).
 MAX_SHOWN_PROBLEMS = 5
 DELEGATE = "delegate"
+# R2's reply (section 6.3): the attested operation, and the kind its attestation is bound to.
+REPLY = "reply"
 # Codex's requests (section 7.5): the attested command of each kind, and the operation of the
 # decision answering it.
 PROPOSE_OPERATIONS = {
@@ -297,10 +325,11 @@ class TaskSubmission:
     from its own argv and input (section 7.5); the host computes its digest and compares it with
     the relay's attestation.
 
-    R2 adds three optional fields (R2 section 7.1): ``codex_skill``, the coordinator skill the
+    R2 adds four optional fields (R2 section 7.1): ``codex_skill``, the coordinator skill the
     delegation names (``{"revision", "install_id"}``, checked by the host and never refusing);
-    ``worker_reports`` (default ``true``); and ``worker_skill``, ``loaded`` (the default) or
-    ``quoted``.
+    ``worker_reports`` (default ``true``); ``worker_skill``, ``loaded`` (the default) or
+    ``quoted``; and ``follow_up_of``, the settled task of the same engagement this one follows
+    up (R2 section 6.3).
     """
 
     task_id: str
@@ -315,6 +344,7 @@ class TaskSubmission:
     codex_skill: CodexSkill | None = None
     worker_reports: bool = True
     worker_skill: WorkerSkillMode = WorkerSkillMode.LOADED
+    follow_up_of: str | None = None
 
     REQUIRED: ClassVar[tuple[str, ...]] = ("task_id", "prompt", "execution_timeout_seconds")
 
@@ -350,6 +380,8 @@ class TaskSubmission:
             raise ValueError("worker_reports must be a boolean")
         if self.worker_skill not in (WorkerSkillMode.LOADED, WorkerSkillMode.QUOTED):
             raise ValueError('worker_skill is "loaded" or "quoted"')
+        if self.follow_up_of is not None and not is_task_id(self.follow_up_of):
+            raise ValueError("follow_up_of must be a task id or null")
 
     @classmethod
     def from_dict(cls, value: object) -> Self:
@@ -381,6 +413,7 @@ class TaskSubmission:
             expected_session_id=_optional_text(value, "expected_session_id"),
             expected_selection_revision=_optional_integer(value, "expected_selection_revision"),
             attested=None if attested is None else AttestedContent.from_dict(attested),
+            follow_up_of=_optional_text(value, "follow_up_of"),
         )
 
     @property
@@ -410,6 +443,8 @@ class TaskSubmission:
             document["worker_reports"] = False
         if self.worker_skill is not WorkerSkillMode.LOADED:
             document["worker_skill"] = self.worker_skill.value
+        if self.follow_up_of is not None:
+            document["follow_up_of"] = self.follow_up_of
         return sha256_hex(canonical_json(document))
 
 
@@ -582,6 +617,32 @@ class _Applied:
     key_changed: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _ReplyPrior:
+    """What judging a reply needs from the executor and the relay, asked for before the lock,
+    and the state it was asked for: whether the task was found and the host held the reply id;
+    whether the executor was asked for its receipt, could be, and what it holds; and, for an
+    id the host did not hold on a running task, the relay's attestation of the command."""
+
+    found_task: bool = False
+    known: bool = False
+    asked: bool = False
+    reachable: bool = False
+    receipt: ExecutorReplyReceipt | None = None
+    fetched: _Fetched | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ReplyOutcome:
+    """A reply's answer, its status and document; the ``deliver_reply`` to send once the
+    acceptance has committed; and whether an attestation was consumed."""
+
+    status: int
+    document: dict[str, Any]
+    command: ExecutorCommand | None = None
+    attested: bool = False
+
+
 class SessionAuthority(TransitionCoordinator):
     """The host's authority: one lock over the store's engagements, selections and tasks."""
 
@@ -632,6 +693,11 @@ class SessionAuthority(TransitionCoordinator):
         # writes from here on and appends its lifecycle events in the same transaction.
         self._events = EventLog(store, host_instance_id=epoch.host_instance_id, clock=now)
         self._events.install()
+        # R2 (section 6.3): the submissions in flight, counted by reply id (two of one reply may
+        # overlap); while one is, the reply's first send may be too, and the forwarder leaves
+        # the reply alone.
+        self._sending: dict[str, int] = {}
+        self._sending_lock = threading.Lock()
         self._reload_key()
 
     @property
@@ -791,12 +857,13 @@ class SessionAuthority(TransitionCoordinator):
         return self._events.with_events(task)
 
     def events_document(
-        self, task_id: str, *, after: int, limit: int, wait: float
+        self, task_id: str, *, after: int, limit: int, wait: float, coordinator: bool = False
     ) -> dict[str, Any]:
         """A page of a task's events (R2 section 7.1), waiting up to *wait* seconds for an
         actionable event, a full page or the settled task's reports, with no lock held while it
         waits (D20); ``unknown_task``, or ``invalid_request`` for a cursor past the task's
-        latest event."""
+        latest event. A read for the *coordinator* (the agent gateway's) records when each
+        question on its page was first served to it (R2 section 6.3)."""
         try:
             page = self._events.read(task_id, after=after, limit=limit, wait=wait)
         except EventCursorError as exc:
@@ -805,6 +872,8 @@ class SessionAuthority(TransitionCoordinator):
             raise AuthorityError(
                 ErrorCode.UNKNOWN_TASK, f"No task with id {task_id} is known.", task_id=task_id
             )
+        if coordinator:
+            self._events.note_served(page)
         return page.to_dict()
 
     def executor_document(self) -> dict[str, Any]:
@@ -1312,6 +1381,8 @@ class SessionAuthority(TransitionCoordinator):
                 f"({', '.join(RESERVED_PREFIXES)}); reword it.",
                 task_id=task_id,
             )
+        if submission.follow_up_of is not None:
+            self._require_follow_up(submission.follow_up_of, eid, task_id)
         # 4. Thread C's attestation, on a bound engagement.
         attestation = None
         if bound and submission.api == 2:
@@ -1384,6 +1455,7 @@ class SessionAuthority(TransitionCoordinator):
             if codex_skill is None
             else replace(codex_skill, check=self._codex_skill_check(eid, codex_skill)),
             worker_reports_enabled=submission.worker_reports,
+            follow_up_of=submission.follow_up_of,
         )
         if attestation is not None:
             self._consume(attestation, "task", task_id, current, now)
@@ -1405,9 +1477,28 @@ class SessionAuthority(TransitionCoordinator):
                 "codex_skill_check": None
                 if record.codex_skill is None or record.codex_skill.check is None
                 else record.codex_skill.check.value,
+                "follow_up_of": record.follow_up_of,
             },
         )
         return record, True
+
+    def _require_follow_up(self, follow_up_of: str, engagement_id: str, task_id: str) -> None:
+        """R2 section 6.3: a follow-up names a settled task of the same engagement, never itself
+        (``follow_up_not_settled``)."""
+        earlier = None if follow_up_of == task_id else self._store.task(follow_up_of)
+        if earlier is not None and earlier.engagement_id == engagement_id and earlier.is_settled:
+            return
+        if follow_up_of == task_id:
+            why = "a task cannot follow itself up"
+        elif earlier is None or earlier.engagement_id != engagement_id:
+            why = f"no task {follow_up_of} is known on this engagement"
+        else:
+            why = f"task {follow_up_of} has not settled"
+        raise AuthorityError(
+            ErrorCode.FOLLOW_UP_NOT_SETTLED,
+            f"A follow-up names a settled task of this engagement; {why}.",
+            task_id=task_id,
+        )
 
     def _codex_skill_check(self, engagement_id: str, skill: CodexSkill) -> SkillCheck:
         """R2 section 6.5's ``codex_skill.check``: ``match`` when an active Codex
@@ -1605,6 +1696,492 @@ class SessionAuthority(TransitionCoordinator):
                 self._store.mark_attestation_reported(use.attestation_id, self._now())
             remaining.remove(use)
         return len(remaining)
+
+    # --- replies (R2 sections 6.3 and 7.1) -------------------------------------------------
+
+    def submit_reply(
+        self, task_id: str, request: ReplyRequest, key: MessageAuthenticator | None
+    ) -> tuple[int, dict[str, Any]]:
+        """``POST /v2/tasks/<id>/replies`` (R2 section 6.3): Codex's reply to a worker's
+        question, looked up first by its id (D19) and, for an id neither the host nor the
+        executor holds, judged by the closure rules and accepted with its ``deliver_reply`` in
+        one transaction. The command is sent once before the answer, so a reply the executor
+        stored at once shows ``forwarded``. Returns the status (``202`` accepted now, ``200``
+        the original's receipt) and the answer, ``{"event", "receipt"}`` or ``{"receipt"}``."""
+        if not isinstance(key, CoordinatorKey):
+            raise AuthorityError(
+                ErrorCode.UNAUTHORIZED,
+                "The request was not signed with a coordinator credential.",
+                task_id=task_id,
+            )
+        reply_id = request.reply_id
+        self._count_sending(reply_id, 1)
+        try:
+            while True:
+                prior = self._reply_prior(task_id, request)
+                with self._lock:
+                    now = self._now()
+                    with self._store.transaction():
+                        outcome = self._take_reply(task_id, request, key, prior, now)
+                if outcome is not None:
+                    break
+            if outcome.command is not None:
+                outcome = self._forward_once(reply_id, outcome.command, outcome)
+        finally:
+            self._count_sending(reply_id, -1)
+        if outcome.attested:
+            self.report_attestations()
+        return outcome.status, outcome.document
+
+    def _count_sending(self, reply_id: str, change: int) -> None:
+        with self._sending_lock:
+            count = self._sending.get(reply_id, 0) + change
+            if count > 0:
+                self._sending[reply_id] = count
+            else:
+                self._sending.pop(reply_id, None)
+
+    def _reply_may_be_lost(self, task: TaskRecord) -> bool:
+        """Whether a reply to *task* may have been recorded and then lost by a restore of the
+        host's store (R2 section 6.3; R1a section 8.6 row 6): never here; the reconciling
+        authority says so once it detected a restore."""
+        return False
+
+    def _reply_prior(self, task_id: str, request: ReplyRequest) -> _ReplyPrior:
+        """What judging a reply needs from other components, asked for with no lock held: the
+        executor's receipt for the reply id when the host holds the reply (its stronger facts),
+        when the task is no longer running, or when a restore may have lost the reply's
+        record; and, for an id the host does not hold on a running task, the relay's
+        attestation."""
+        task = self._store.task(task_id)
+        if task is None:
+            return _ReplyPrior()
+        known = self._store.reply(request.reply_id) is not None
+        prior = _ReplyPrior(found_task=True, known=known)
+        if known or task.is_settled or self._reply_may_be_lost(task):
+            try:
+                receipt = self._executor.reply_receipt(request.reply_id)
+            except LinkError as exc:
+                LOG.info("the executor could not be asked for reply %s: %s", request.reply_id, exc)
+                prior = replace(prior, asked=True)
+            else:
+                prior = replace(prior, asked=True, reachable=True, receipt=receipt)
+        if not known and not task.is_settled:
+            fetched = self._fetch_attested(request.attested, f"reply {request.reply_id}")
+            prior = replace(prior, fetched=fetched)
+        return prior
+
+    def _take_reply(
+        self,
+        task_id: str,
+        request: ReplyRequest,
+        key: CoordinatorKey,
+        prior: _ReplyPrior,
+        now: datetime,
+    ) -> _ReplyOutcome | None:
+        """Judge and record a reply, under the lock in the caller's transaction (R2 section
+        6.3); ``None`` when *prior* was asked for in another state and must be asked for
+        again."""
+        engagement = self._authorized_engagement(key, request.engagement_id, task_id=task_id)
+        task = self._store.task(task_id)
+        if task is None or task.engagement_id != engagement.engagement_id:
+            raise AuthorityError(
+                ErrorCode.UNKNOWN_TASK,
+                f"No task with id {task_id} is known on this engagement.",
+                task_id=task_id,
+            )
+        known = self._store.reply(request.reply_id)
+        asking = known is not None or task.is_settled or self._reply_may_be_lost(task)
+        stale = (
+            not prior.found_task
+            or prior.known != (known is not None)
+            or (asking and not prior.asked)
+        )
+        if stale:
+            return None
+        if known is not None:
+            return self._duplicate_reply(known, engagement, task, request, prior)
+        if asking:
+            found = self._reply_at_executor(engagement, task, request, prior, now)
+            if found is not None:
+                return found
+        return self._accept_reply(engagement, task, request, prior, now)
+
+    def _duplicate_reply(
+        self,
+        known: ReplyRow,
+        engagement: Engagement,
+        task: TaskRecord,
+        request: ReplyRequest,
+        prior: _ReplyPrior,
+    ) -> _ReplyOutcome:
+        """A reply id the host holds (D19): with the same engagement, task, question and body it
+        is the original, whose receipt is returned in any task state with the stronger facts
+        the executor's receipt states, needing no attestation; with any other, a conflict."""
+        held = (
+            known.engagement_id,
+            known.task_id,
+            known.question_event_id,
+            known.body_sha256,
+            known.body_bytes,
+        )
+        sent = (
+            engagement.engagement_id,
+            task.task_id,
+            request.question_event_id,
+            request.body_sha256,
+            request.body_bytes,
+        )
+        if held != sent:
+            raise AuthorityError(
+                ErrorCode.REPLY_ID_CONFLICT,
+                f"Reply id {request.reply_id} was already used for another task, question or body.",
+                task_id=task.task_id,
+            )
+        receipt = ReplyReceipt.from_dict(known.document)
+        if prior.receipt is not None:
+            receipt = self._events.merge_receipt(known.reply_id, prior.receipt) or receipt
+        return _ReplyOutcome(200, {"receipt": receipt.to_dict()})
+
+    def _reply_at_executor(
+        self,
+        engagement: Engagement,
+        task: TaskRecord,
+        request: ReplyRequest,
+        prior: _ReplyPrior,
+        now: datetime,
+    ) -> _ReplyOutcome | None:
+        """A reply id the host never recorded, for a task no longer running or one whose
+        replies a restore may have lost, looked up at the executor (R2 sections 6.3, 7.2): its
+        receipt for the same fields is imported as evidence and returned; one for other fields
+        is a conflict, never a match. ``None``: the executor holds no such reply and the
+        closure rules judge it, unless a restore may have lost it, when its outcome is
+        unknown."""
+        task_id = task.task_id
+        if not prior.reachable:
+            raise AuthorityError(
+                ErrorCode.EXECUTOR_UNREACHABLE,
+                f"The executor could not be asked whether it holds reply {request.reply_id}, "
+                "and a reply's outcome is never guessed; send the same reply again.",
+                task_id=task_id,
+            )
+        executor = prior.receipt
+        if executor is None:
+            if self._reply_may_be_lost(task):
+                raise AuthorityError(
+                    ErrorCode.REPLY_OUTCOME_UNKNOWN,
+                    f"A restore of the host's records may have lost reply {request.reply_id}, "
+                    "and the executor holds no receipt for it: its later effect is unknown. "
+                    "Nothing was delivered.",
+                    task_id=task_id,
+                )
+            return None
+        bound = (
+            engagement.engagement_id,
+            task_id,
+            request.question_event_id,
+            request.reply_id,
+            request.body_sha256,
+            request.body_bytes,
+        )
+        if executor.bound != bound:
+            raise AuthorityError(
+                ErrorCode.REPLY_ID_CONFLICT,
+                f"The executor holds reply {request.reply_id} for another engagement, task, "
+                "question or body.",
+                task_id=task_id,
+            )
+        other = self._store.reply_to(request.question_event_id)
+        if other is not None:
+            raise AuthorityError(
+                ErrorCode.QUESTION_ANSWERED,
+                f"The executor holds reply {request.reply_id}, but the host holds reply "
+                f"{other.reply_id} to question {request.question_event_id}; a question has "
+                "one reply.",
+                task_id=task_id,
+            )
+        try:
+            receipt = self._events.import_reply(task, request, engagement.engagement_id, executor)
+        except ReplyConflictError as exc:
+            raise AuthorityError(ErrorCode.REPLY_ID_CONFLICT, str(exc), task_id=task_id) from None
+        self._store.record(
+            "reply_imported",
+            now,
+            epoch=self._epoch.value,
+            subject=request.reply_id,
+            detail={
+                "task_id": task_id,
+                "question_event_id": request.question_event_id,
+                "body_bytes": request.body_bytes,
+                "executor_instance_id": executor.instance_id,
+                "executor_epoch": executor.epoch,
+                "level": receipt.level.value,
+            },
+        )
+        return _ReplyOutcome(200, {"receipt": receipt.to_dict()})
+
+    def _accept_reply(
+        self,
+        engagement: Engagement,
+        task: TaskRecord,
+        request: ReplyRequest,
+        prior: _ReplyPrior,
+        now: datetime,
+    ) -> _ReplyOutcome:
+        """The closure rules for a reply id neither side holds, then its acceptance (R2 section
+        6.3): the task running and not activating, its question known and unanswered, and on a
+        thread-bound engagement thread C's attestation of the exact command; then, in the
+        caller's transaction, its ``deliver_reply`` recorded, its event and row, its question
+        answered and the attestation consumed. A refused reply records nothing and never
+        starts anything: only an explicit follow-up does."""
+        task_id = task.task_id
+        if task.is_settled:
+            raise AuthorityError(
+                ErrorCode.TASK_SETTLED,
+                f"Task {task_id} has settled; a reply no longer reaches it, and nothing was "
+                "delivered. To carry its work on, delegate a follow-up: orbital-bridge "
+                f"delegate --follow-up-of {task_id}",
+                task_id=task_id,
+            )
+        self._refuse_while_activating(engagement, task_id)
+        question_id = request.question_event_id
+        question = self._store.question(question_id)
+        if question is None or question.task_id != task_id:
+            raise AuthorityError(
+                ErrorCode.QUESTION_NOT_FOUND,
+                f"Task {task_id} has asked no question {question_id} that the host knows.",
+                task_id=task_id,
+            )
+        answered = self._store.reply_to(question_id)
+        if answered is not None:
+            raise AuthorityError(
+                ErrorCode.QUESTION_ANSWERED,
+                f"Question {question_id} already has reply {answered.reply_id}; a question has "
+                "one reply.",
+                task_id=task_id,
+            )
+        attestation = None
+        if engagement.mode is EngagementMode.BOUND:
+            self._require_thread_hint(engagement, request.thread_hint, task_id=task_id)
+            attestation = self._attested(
+                request.attested,
+                lambda attested: reply_attested_problems(attested, task_id, request),
+                REPLY,
+                "reply",
+                engagement,
+                prior.fetched,
+                now,
+                task_id=task_id,
+            )
+        if not self._executor.up:
+            raise AuthorityError(
+                ErrorCode.EXECUTOR_UNREACHABLE,
+                "The executor is unreachable; the reply was not accepted.",
+                task_id=task_id,
+            )
+        delivery = DeliverReply(
+            task_id=task_id,
+            reply_id=request.reply_id,
+            question_event_id=question_id,
+            body=request.body,
+            engagement_id=engagement.engagement_id,
+        )
+        try:
+            command = self._executor.record(ExecutorCommandKind.DELIVER_REPLY, delivery.to_dict())
+        except LinkError as exc:
+            raise AuthorityError(
+                ErrorCode.EXECUTOR_UNREACHABLE,
+                f"The reply's forward could not be recorded: {exc}.",
+                task_id=task_id,
+            ) from None
+        try:
+            event, receipt = self._events.accept_reply(
+                task, request, engagement.engagement_id, command.command_id
+            )
+        except PayloadTooLargeError as exc:
+            raise AuthorityError(
+                ErrorCode.PAYLOAD_TOO_LARGE, f"The reply is too large: {exc}.", task_id=task_id
+            ) from None
+        except ReplyConflictError as exc:
+            raise AuthorityError(ErrorCode.REPLY_ID_CONFLICT, str(exc), task_id=task_id) from None
+        if attestation is not None:
+            target = (task.claude_session_id, task.selection_revision)
+            self._consume(attestation, REPLY, request.reply_id, target, now)
+        self._store.record(
+            "reply_accepted",
+            now,
+            epoch=self._epoch.value,
+            subject=request.reply_id,
+            detail={
+                "task_id": task_id,
+                "question_event_id": question_id,
+                "body_bytes": request.body_bytes,
+                "command_id": command.command_id,
+                "attestation_id": None if attestation is None else attestation.attestation_id,
+            },
+        )
+        return _ReplyOutcome(
+            202,
+            {"event": event.to_dict(), "receipt": receipt.to_dict()},
+            command=command,
+            attested=attestation is not None,
+        )
+
+    def _refuse_while_activating(self, engagement: Engagement, task_id: str) -> None:
+        """R1a section 8.4: during ``activating`` and while an ``activation_uncertain`` hold is
+        open, worker replies are refused, with the code and reason a task gets then."""
+        eid = engagement.engagement_id
+        transition = self._store.open_transition(eid)
+        if transition is not None and not is_waiting(transition):
+            raise AuthorityError(
+                ErrorCode.SERVER_BUSY,
+                f"Session transition {transition.transition_id} is activating; a reply is "
+                "accepted once it has closed.",
+                task_id=task_id,
+                reason=WorkingState.ACTIVATING.value,
+            )
+        for hold in self._open_holds(eid):
+            if hold.kind is HoldKind.ACTIVATION_UNCERTAIN:
+                raise AuthorityError(
+                    ErrorCode.SELECTION_HELD,
+                    "A session activation's outcome is uncertain; a reply is accepted once you "
+                    "have resolved its hold.",
+                    task_id=task_id,
+                    reason=hold.kind.value,
+                )
+
+    def _forward_once(
+        self, reply_id: str, command: ExecutorCommand, outcome: _ReplyOutcome
+    ) -> _ReplyOutcome:
+        """An accepted reply's ``deliver_reply``, sent once its acceptance has committed, and
+        the executor's answer recorded: *outcome* with the receipt as it then stands. An
+        answer lost, or one the store could not record, leaves the forward unconfirmed for the
+        forwarder."""
+        try:
+            answer = self._executor.resend(command, record=False)
+        except LinkError as exc:
+            LOG.warning("the executor's answer for reply %s is not a receipt: %s", reply_id, exc)
+            return outcome
+        if answer is None:
+            return outcome
+        try:
+            receipt = self._apply_forward(reply_id, answer, first=True)
+        except StorageUnavailableError as exc:
+            LOG.warning("the forward of reply %s was not recorded: %s", reply_id, exc)
+            return outcome
+        if receipt is None:
+            return outcome
+        return replace(outcome, document={**outcome.document, "receipt": receipt.to_dict()})
+
+    def _apply_forward(
+        self, reply_id: str, answer: CommandReceipt, *, first: bool
+    ) -> ReplyReceipt | None:
+        """The executor's answer to a reply's ``deliver_reply``, recorded in one transaction with
+        what it implies (R2 sections 6.2, 6.3): the command's receipt, and the reply's forward,
+        its event and its level. An executor of another epoch answers ``epoch_superseded``
+        and applies nothing: after the *first* send, the only one, nothing was applied
+        anywhere; to the forwarder, whose earlier send's answer was lost, it shows only that
+        the epoch the command was recorded under has ended, so the reply's outcome is
+        unknown."""
+        with self._lock, self._store.transaction():
+            if answer.state is not ReceiptState.APPLYING:
+                self._store.record_receipt(answer.command_id, answer.to_dict(), self._now())
+            if not first and answer.reason == ErrorCode.EPOCH_SUPERSEDED.value:
+                return self._events.forward_unknown(
+                    reply_id, answer.command_id, DeliveryRefusal.HISTORY_UNKNOWN.value
+                )
+            return self._events.forward_answered(reply_id, answer)
+
+    def forward_replies(self) -> None:
+        """The forwarder (R2 sections 6.2, 6.3), run by the host service's replies thread: the
+        ``deliver_reply`` of every reply whose forward is unconfirmed, and whose submission is
+        not in flight, is asked for by its id (``GET /x1/commands/<id>``), never replaced by a
+        new command. The same command is sent again only when the executor has no record of
+        it under the epoch it was recorded with, where no record means never received;
+        otherwise the reply's outcome is unknown. A pass ends at the first failure to reach
+        the executor."""
+        executor = self._executor
+        if not executor.up:
+            return
+        for row in self._store.unanswered_commands("executor"):
+            if row.kind != ExecutorCommandKind.DELIVER_REPLY.value:
+                continue
+            reply = self._unconfirmed_reply(row)
+            if reply is None:
+                continue
+            try:
+                answer = executor.command_status(row.command_id, record=False)
+                if answer is None:
+                    answer = self._resend_reply(row, reply)
+            except LinkError as exc:
+                LOG.info("the forward of reply %s stays unconfirmed: %s", reply.reply_id, exc)
+                return
+            if answer is not None:
+                self._apply_forward(reply.reply_id, answer, first=False)
+
+    def _unconfirmed_reply(self, row: CommandRow) -> ReplyRow | None:
+        """The reply *row*'s ``deliver_reply`` carries, when this command's forward of it is
+        still unconfirmed and no submission of it is in flight."""
+        payload = row.document.get("payload")
+        reply_id = payload.get("reply_id") if isinstance(payload, Mapping) else None
+        if not isinstance(reply_id, str):
+            return None
+        with self._sending_lock:
+            if reply_id in self._sending:
+                return None
+        reply = self._store.reply(reply_id)
+        if reply is None:
+            return None
+        try:
+            forwarding = ReplyReceipt.from_dict(reply.document).forwarding
+        except ValueError as exc:
+            LOG.warning("the receipt of reply %s cannot be read: %s", reply_id, exc)
+            return None
+        if (
+            forwarding.state is not ForwardingState.UNCONFIRMED
+            or forwarding.command_id != row.command_id
+        ):
+            return None
+        return reply
+
+    def _resend_reply(self, row: CommandRow, reply: ReplyRow) -> CommandReceipt | None:
+        """The executor has no record of *row*'s ``deliver_reply``. Under the epoch the command
+        was recorded with, it never received it: the same command (same id, same sequence) is
+        sent again, its body put back from the reply's row. Under another, the absence proves
+        nothing (R2 section 7.2): the reply's outcome is recorded unknown. Returns the
+        executor's answer, or ``None`` when there is none to record."""
+        facts = self._executor.facts
+        if facts is None or facts.epoch != row.receiver_epoch:
+            self._forward_unknown(reply, row, DeliveryRefusal.HISTORY_UNKNOWN.value)
+            return None
+        if reply.body is None:
+            self._forward_unknown(reply, row, "body_unavailable")
+            return None
+        try:
+            command = command_to_send(row.document, reply.body)
+        except ValueError as exc:
+            LOG.warning("the command of reply %s cannot be sent again: %s", reply.reply_id, exc)
+            self._forward_unknown(reply, row, "command_unreadable")
+            return None
+        return self._executor.resend(command, record=False)
+
+    def _forward_unknown(self, reply: ReplyRow, row: CommandRow, reason: str) -> None:
+        with self._lock:
+            self._events.forward_unknown(reply.reply_id, row.command_id, reason)
+
+    def reply_document(self, task_id: str, reply_id: str, *, wait: float) -> dict[str, Any]:
+        """A reply's receipt (R2 section 7.1), waiting up to *wait* seconds for it to change,
+        with no lock held while it waits; ``unknown_task``, or ``reply_not_found`` for a reply
+        the host does not hold for that task."""
+        self.task(task_id)
+        receipt = self._events.read_receipt(task_id, reply_id, wait=wait)
+        if receipt is None:
+            raise AuthorityError(
+                ErrorCode.REPLY_NOT_FOUND,
+                f"The host holds no reply {reply_id} for task {task_id}.",
+                task_id=task_id,
+            )
+        return {"task_id": task_id, "receipt": receipt.to_dict()}
 
     # --- requests (sections 6.3, 8.1 and 8.3) ----------------------------------------------
 
@@ -5025,6 +5602,7 @@ def attested_problems(attested: AttestedContent, submission: TaskSubmission) -> 
             if submission.worker_skill is WorkerSkillMode.LOADED
             else submission.worker_skill.value,
         ),
+        ("--follow-up-of", submission.follow_up_of),
     )
     for name, expected in options:
         if attested.option(name) != expected:
@@ -5072,6 +5650,27 @@ def withdrawal_problems(attested: AttestedContent, request_id: str) -> list[str]
         problems.append("arguments")
     if attested.body_sha256 is not None:
         problems.append("body")
+    return problems
+
+
+def reply_attested_problems(
+    attested: AttestedContent, task_id: str, request: ReplyRequest
+) -> list[str]:
+    """What in the attested ``reply`` command differs from this reply (R2 section 6.3: the
+    host's digest covers the task id, ``--question``, ``--reply-id`` and the body): the
+    operation, the here-document form with the task id before it, the body and both
+    options."""
+    problems = []
+    if attested.operation != REPLY:
+        problems.append("operation")
+    if attested.arguments != (task_id, *ATTESTED_ARGUMENTS):
+        problems.append("arguments")
+    if attested.body_sha256 != request.body_sha256:
+        problems.append("body")
+    bound = (("--question", request.question_event_id), ("--reply-id", request.reply_id))
+    for name, value in bound:
+        if attested.option(name) != value:
+            problems.append(name)
     return problems
 
 
