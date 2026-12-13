@@ -4,7 +4,8 @@ Nothing here is signed with a shared key: the socket's mode and the peer's user 
 access, and your decisions carry your own SSH signatures, which the authority verifies. R2 adds
 the skill installations' read and the enrolment of an external worker installation, a task's
 events (the gateway's read, for you) and, with the executor link, each task's reporting stream
-(R2 section 7.1).
+(R2 section 7.1), and a reply's receipt, the gateway's read, which may wait up to 25 s (R2
+sections 6.3 and 7.1).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from orbital_core.bridges.models.event_page import (
     TASK_EVENTS,
 )
 from orbital_core.bridges.models.operator_decision import DecisionOperation
+from orbital_core.bridges.models.reply_receipt import TASK_REPLIES
 from orbital_core.bridges.models.utils import is_task_id, is_uuid, parse_time
 from orbital_core.bridges.server.json_request_handler import (
     JsonRequestHandler,
@@ -184,6 +186,13 @@ class OperatorRequestHandler(JsonRequestHandler):
         if task is not None and len(task) == 2 and task[1] == TASK_INSTRUMENT_EVIDENCE:
             self.require_method(request, "POST")
             return Reply(200, authority.instrument_evidence(_id(task[0], "task"), request.json()))
+        if task is not None and len(task) == 3 and task[1] == TASK_REPLIES:
+            self.require_method(request, "GET")
+            wait = request.query_int("wait", 0, minimum=0, maximum=MAX_WAIT_SECONDS)
+            return Reply(
+                200,
+                authority.reply_document(_id(task[0], "task"), _id(task[2], "reply"), wait=wait),
+            )
         found = path_segments(path, OPERATOR_REQUESTS_PATH + "/")
         if found is not None and len(found) == 1:
             self.require_method(request, "GET")
