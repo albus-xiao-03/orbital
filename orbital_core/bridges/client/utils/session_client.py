@@ -1,6 +1,7 @@
-"""Helpers of SessionClient: the outcomes of tasks and requests, the mapping of verified ``/v2/``
-replies, the capability check, the here-document delimiter and the brief's bytes with their
-newline mode (plan R1a sections 7.2, 7.5; plan R2 section 6.7)."""
+"""Helpers of SessionClient: the outcomes of tasks, requests and replies to a worker's
+questions, the mapping of verified ``/v2/`` answers, the capability check, the here-document
+delimiter and the brief's bytes with their newline mode (plan R1a sections 7.2, 7.5; plan R2
+sections 6.3, 6.7, 7.1)."""
 
 from __future__ import annotations
 
@@ -13,7 +14,10 @@ from orbital_core.bridges.client.retry_record import NewlineMode
 from orbital_core.bridges.models.attestation import apply_heredoc_rule
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
+from orbital_core.bridges.models.event_kind import EventKind
+from orbital_core.bridges.models.reply_receipt import ReplyReceipt
 from orbital_core.bridges.models.request_state import RequestState
+from orbital_core.bridges.models.task_event import TaskEvent
 from orbital_core.bridges.models.task_record import TaskRecord
 from orbital_core.bridges.models.task_status import TaskStatus
 from orbital_core.bridges.utils import SERVICE_NAME, decode_json_object
@@ -133,6 +137,52 @@ class RequestOutcome:
         return cls(request_id, error=ErrorDetail(code, message), reason=reason)
 
 
+@dataclass(frozen=True, slots=True)
+class ReplyOutcome:
+    """What one ``reply`` call established (plan R2 sections 6.3, 7.1): the host's receipt for
+    the reply, with its ``reply`` event when this call had the reply accepted (``202``); or an
+    error that never came from a receipt (a refusal, a transport failure, an answer that did
+    not verify); *reason* refines a refusal where the host gave one."""
+
+    reply_id: str
+    receipt: ReplyReceipt | None = None
+    event: TaskEvent | None = None
+    error: ErrorDetail | None = None
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.receipt is None) == (self.error is None):
+            raise ValueError("an outcome has a receipt or an error")
+        if self.event is not None and self.receipt is None:
+            raise ValueError("only an accepted reply's outcome carries its event")
+
+    def to_dict(self) -> dict[str, Any]:
+        """One NDJSON line: ``{"receipt", "event"}`` for a reply this call had accepted,
+        ``{"receipt"}`` for one the host already held (the same reply sent again), or
+        ``reply_id``, ``status`` and ``error`` (and ``reason``)."""
+        if self.receipt is not None:
+            accepted: dict[str, Any] = {"receipt": self.receipt.to_dict()}
+            if self.event is not None:
+                accepted["event"] = self.event.to_dict()
+            return accepted
+        if self.error is None:
+            raise RuntimeError("an outcome without a receipt carries an error")
+        document: dict[str, Any] = {
+            "reply_id": self.reply_id,
+            "status": self.error.code.category.value,
+            "error": self.error.to_dict(),
+        }
+        if self.reason is not None:
+            document["reason"] = self.reason
+        return document
+
+    @classmethod
+    def failure(
+        cls, reply_id: str, code: ErrorCode, message: str, reason: str | None = None
+    ) -> ReplyOutcome:
+        return cls(reply_id, error=ErrorDetail(code, message), reason=reason)
+
+
 def credential_rejection(detail: ErrorDetail, key_source: str) -> ErrorDetail:
     """R1's ``unverified_auth_rejection``, its key named as this client's: the coordinator
     credential, which may have been rotated or its engagement closed. The quoted reply stays
@@ -233,6 +283,79 @@ def request_outcome(
         return RequestOutcome.failure(request_id, ErrorCode.INVALID_RESPONSE, found)
     detail, reason = found
     return RequestOutcome(request_id, error=detail, reason=reason)
+
+
+def reply_outcome(reply_id: str, task_id: str, status: int, body: bytes) -> ReplyOutcome:
+    """Map a **verified** answer to ``POST /v2/tasks/<id>/replies`` (plan R2 section 7.1) to the
+    outcome for *reply_id*: ``202 {"event", "receipt"}`` when the host accepted the reply,
+    ``200 {"receipt"}`` when it already held it. The receipt must be this reply's, of this
+    task, and the event its ``reply`` event."""
+    if status in POST_RECORD_STATUSES:
+        try:
+            document = decode_json_object(body)
+            receipt = ReplyReceipt.from_dict(document.get("receipt"))
+            event = TaskEvent.from_dict(document.get("event")) if status == 202 else None
+        except ValueError as exc:
+            return ReplyOutcome.failure(
+                reply_id,
+                ErrorCode.INVALID_RESPONSE,
+                f"The bridge's HTTP {status} answer is not a valid receipt ({exc}).",
+            )
+        if (receipt.reply_id, receipt.task_id) != (reply_id, task_id):
+            return ReplyOutcome.failure(
+                reply_id,
+                ErrorCode.INVALID_RESPONSE,
+                f"The bridge's receipt is for reply {receipt.reply_id} of task "
+                f"{receipt.task_id}, not reply {reply_id} of task {task_id}.",
+            )
+        if event is not None and (event.event_id, event.task_id, event.kind) != (
+            reply_id,
+            task_id,
+            EventKind.REPLY,
+        ):
+            return ReplyOutcome.failure(
+                reply_id,
+                ErrorCode.INVALID_RESPONSE,
+                f"The bridge's event {event.event_id} is not reply {reply_id}'s reply event.",
+            )
+        return ReplyOutcome(reply_id, receipt=receipt, event=event)
+    found = v2_error(status, body, task_id)
+    if isinstance(found, str):
+        return ReplyOutcome.failure(reply_id, ErrorCode.INVALID_RESPONSE, found)
+    detail, reason = found
+    return ReplyOutcome(reply_id, error=detail, reason=reason)
+
+
+def receipt_read(
+    task_id: str, reply_id: str, status: int, body: bytes
+) -> ReplyReceipt | ErrorDetail:
+    """Map a **verified** answer to ``GET /v2/tasks/<id>/replies/<reply_id>`` (plan R2 section
+    7.1): ``200 {"task_id", "receipt"}``, the receipt this reply's, of this task; else the
+    error (``404 reply_not_found`` when the host holds no such reply of this task)."""
+    if status == 200:
+        try:
+            document = decode_json_object(body)
+            receipt = ReplyReceipt.from_dict(document.get("receipt"))
+        except ValueError as exc:
+            return ErrorDetail(
+                ErrorCode.INVALID_RESPONSE,
+                f"The bridge's HTTP 200 answer is not a valid receipt ({exc}).",
+            )
+        if (document.get("task_id"), receipt.task_id, receipt.reply_id) != (
+            task_id,
+            task_id,
+            reply_id,
+        ):
+            return ErrorDetail(
+                ErrorCode.INVALID_RESPONSE,
+                f"The bridge's receipt is for reply {receipt.reply_id} of task "
+                f"{receipt.task_id}, not reply {reply_id} of task {task_id}.",
+            )
+        return receipt
+    found = v2_error(status, body, task_id)
+    if isinstance(found, str):
+        return ErrorDetail(ErrorCode.INVALID_RESPONSE, found)
+    return found[0]
 
 
 def read_document(status: int, body: bytes) -> dict[str, Any] | ErrorDetail:
