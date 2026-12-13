@@ -18,10 +18,13 @@ The CLI rebuilds the attested content from its own argument vector and the brief
 sends it with the task; the host compares its digest with the relay's attestation. Options are
 never abbreviated, so what the CLI acts on is exactly what was attested.
 
-R2's options: ``--skill-revision REV --skill-install-id ID`` name the coordinator skill that
-wrote the brief (the host records whether an active registration matches);
-``--no-worker-reports`` asks for no worker reports; ``--worker-skill quoted`` says the brief
-quotes the worker instructions itself (degraded, and recorded on the task).
+R2's options: ``--follow-up-of TASK`` names the settled task of the same engagement whose work
+this one carries on (the host refuses it, ``follow_up_not_settled``, unless that task has
+settled; a reply to a settled task is refused, and this is how its work goes on);
+``--skill-revision REV --skill-install-id ID`` name the coordinator skill that wrote the brief
+(the host records whether an active registration matches); ``--no-worker-reports`` asks for no
+worker reports; ``--worker-skill quoted`` says the brief quotes the worker instructions itself
+(degraded, and recorded on the task).
 
 Before sending, the CLI writes the task's retry record (plan R2 section 6.7): the brief's size,
 digest and newline mode, never its text. ``--resend`` (with ``--task-id``) sends a task whose
@@ -125,6 +128,11 @@ class DelegateCommand:
             help="remove the one newline a here-document adds (with -)",
         )
         parser.add_argument(
+            "--follow-up-of",
+            metavar="TASK",
+            help="the settled task of this engagement whose work this one carries on",
+        )
+        parser.add_argument(
             "--skill-revision",
             metavar="REV",
             help=f"the {COORDINATOR_SKILL} revision that wrote the brief (with --skill-install-id)",
@@ -188,6 +196,7 @@ class DelegateCommand:
         try:
             options = RetryOptions(
                 execution_timeout_seconds=timeout,
+                follow_up_of=args.follow_up_of,
                 worker_reports=not args.no_worker_reports,
                 worker_skill=WorkerSkillMode.QUOTED
                 if args.worker_skill
@@ -219,6 +228,7 @@ class DelegateCommand:
             "thread_hint": client.config.thread_hint,
             "expected_session_id": args.session,
             "expected_selection_revision": args.revision,
+            "follow_up_of": args.follow_up_of,
             "attested": None,
             "codex_skill": None
             if args.skill_revision is None
@@ -252,6 +262,7 @@ class DelegateCommand:
                 "session",
                 "revision",
                 "execution_timeout",
+                "follow_up_of",
                 "skill_revision",
                 "skill_install_id",
                 "worker_skill",
@@ -299,6 +310,10 @@ def _argument_problem(args: argparse.Namespace) -> str | None:
         return "--execution-timeout must be at least 1"
     if args.max_wait is not None and (not math.isfinite(args.max_wait) or args.max_wait < 0):
         return "--max-wait must be a non-negative number"
+    if args.follow_up_of is not None and not is_task_id(args.follow_up_of):
+        return "--follow-up-of must be a task id, a canonical, lowercase UUID version 4"
+    if args.follow_up_of is not None and args.follow_up_of == args.task_id:
+        return "--follow-up-of names another task: a task cannot follow itself up"
     if (args.skill_revision is None) != (args.skill_install_id is None):
         return "--skill-revision and --skill-install-id go together"
     if args.skill_revision is not None and revision_skill(args.skill_revision) != (
