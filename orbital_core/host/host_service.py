@@ -11,7 +11,9 @@ the agent gateway, the operator socket and the upkeep of the launcher, executor 
 R2 (section 6.2): the executor's two event streams are read by threads of their own
 (:class:`StateStream`, :class:`ProgressRelay`), and each task's reports are judged every second
 from the executor's statement of its dispatch, on a thread of its own so that no executor read
-delays a lease.
+delays a lease. A reply whose forward the executor has not confirmed is followed by the
+forwarder, every second on a thread of its own as well (R2 section 6.3,
+:meth:`SessionAuthority.forward_replies`).
 """
 
 from __future__ import annotations
@@ -207,6 +209,7 @@ class HostService:
             ("orbital-host-operator", self._operator.serve_forever),
             ("orbital-host-upkeep", self._upkeep_loop),
             ("orbital-host-reports", self._reports_loop),
+            ("orbital-host-replies", self._replies_loop),
         ):
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
@@ -341,6 +344,16 @@ class HostService:
                 self._judge_reports()
             except Exception:  # the judgement keeps running; each failure is logged
                 self.log.exception("the judgement of task reports failed")
+
+    def _replies_loop(self) -> None:
+        while not self._stopping.wait(UPKEEP_INTERVAL_SECONDS):
+            authority = self._authority
+            if authority is None:
+                continue
+            try:
+                authority.forward_replies()
+            except Exception:  # the forwarder keeps running; each failure is logged
+                self.log.exception("the forwarding of replies failed")
 
     def _judge_reports(self) -> None:
         """R2 section 6.2: each stream the event log names, judged from the executor's
