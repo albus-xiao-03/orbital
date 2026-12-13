@@ -1,4 +1,5 @@
-"""Discovery of the continuity-aware API (R1a section 7.1, R1a-08)."""
+"""Discovery of the continuity-aware API (R1a section 7.1, R1a-08) and of what R2 adds to it
+(R2 section 7.1, R2-05)."""
 
 from __future__ import annotations
 
@@ -22,15 +23,33 @@ from orbital_core.bridges.models.utils import (
 TASKS_V1 = "tasks.v1"
 SESSIONS_V1 = "sessions.v1"
 ATTESTATION_V1 = "attestation.v1"
+EVENTS_V1 = "events.v1"
+"""A task's events: ``GET /v2/tasks/<id>/events`` and the events summary of a task read."""
+REPLIES_V1 = "replies.v1"
+"""Replies to a worker's questions and their receipts (``/v2/tasks/<id>/replies``), and a
+submission's ``follow_up_of``."""
+WORKER_REPORTS_V1 = "worker_reports.v1"
+"""A submission's ``worker_reports`` and ``worker_skill``, the capsule's report fields, and the
+worker's reports among the task's events."""
+SKILLS_V1 = "skills.v1"
+"""The engagement's skill installations (``/v2/skills/installations``) and a submission's
+``codex_skill``."""
+
+R1A_CAPABILITIES = (TASKS_V1, SESSIONS_V1, ATTESTATION_V1)
+"""R1a's continuity-aware API: tasks, the selection and its sessions, requests, attestation."""
+R2_CAPABILITIES = (EVENTS_V1, REPLIES_V1, WORKER_REPORTS_V1, SKILLS_V1)
+"""What R2 adds to it."""
 
 
 @dataclass(frozen=True, slots=True)
 class Capabilities:
-    """The body of ``GET /v2/capabilities``.
+    """The body of ``GET /v2/capabilities``: the service, its API version and the names of
+    what it offers.
 
-    A continuity-aware client reads it before submitting and stops (``capability_missing``)
-    when ``sessions.v1`` is absent; an R1 server answers ``/v2/`` with a verified ``404``.
-    Decoding follows D14: required keys are strict, unknown keys are ignored.
+    A client stops (``capability_missing``) when a name its call needs is absent: R1a's for
+    every call, and R2's for the calls that use what they name; an R1 server answers ``/v2/``
+    with a verified ``404``. Decoding follows D14: required keys are strict, unknown keys are
+    ignored.
     """
 
     service: str
@@ -63,11 +82,11 @@ class Capabilities:
 
     @classmethod
     def current(cls, host_instance_id: str, started_at: datetime) -> Self:
-        """What this release's host service offers."""
+        """What this release's host service offers: R1a's names, then R2's."""
         return cls(
             cls.SERVICE,
             cls.API,
-            (TASKS_V1, SESSIONS_V1, ATTESTATION_V1),
+            (*R1A_CAPABILITIES, *R2_CAPABILITIES),
             host_instance_id,
             started_at,
         )
