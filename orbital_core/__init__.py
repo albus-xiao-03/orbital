@@ -7,5 +7,9 @@ which its tasks continue; a fresh conversation, or a return to a retained one, h
 the operator's signed decision. Its components are the host service (:mod:`orbital_core.host`),
 the launcher that runs Claude Code (:mod:`orbital_core.launcher`), the Codex relay
 (:mod:`orbital_core.codex`), the worker side's executor (``orbital-bridge serve``) and the
-operator's command line (:mod:`orbital_core.control`).
+operator's command line (:mod:`orbital_core.control`). R2 lets the two agents work through that
+delegation: Claude Code reports its progress, asks questions and hands off its evidence through
+a helper (``orbital-report``), and Codex follows the task's events and answers
+(``orbital-bridge events``, ``reply`` and ``receipt``), each guided by its skill
+(``orbital-coordinator``, ``orbital-worker``).
 """
