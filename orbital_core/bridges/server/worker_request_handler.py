@@ -1,14 +1,18 @@
 """The worker socket's routes (R2 sections 6.4, 7.3).
 
-Phase 4 serves two routes:
+Its routes:
 
 - ``GET /v2/worker/whoami``: the capability's task and time left (task id, Claude session,
   selection revision, effective deadline, seconds left, the window's state);
 - ``POST /v2/worker/events``: one report, ``{"task_id", "event_id", "kind", "payload"}``
   (exact keys), answered ``202 {"event_id", "received": true, "executor_seq"}``, or ``200``
-  with the stored receipt for an identical retry.
-
-The reply routes are Phase 5's; until then they answer as any unknown path does.
+  with the stored receipt for an identical retry;
+- ``GET /v2/worker/replies?task_id=&question_event_id=&wait=``: the reply to one of the
+  task's questions, ``200 {"reply": {...}}``, or ``{"reply": null,
+  "remaining_execution_seconds"}`` when none came within ``wait`` seconds (at most 25);
+- ``POST /v2/worker/replies/<reply_id>/ack``: ``{"task_id", "sha256"}`` (exact keys), the
+  digest of the body the helper wrote, answered ``202 {"reply_id", "acknowledged": true,
+  "executor_seq"}``, or ``200`` with the same for an acknowledgement already stored.
 
 Nothing is signed or verified at the HTTP layer (:attr:`JsonRequestHandler.authenticated` is
 false). Who may speak is decided in three steps: the server closes connections of any other
@@ -25,7 +29,15 @@ from typing import Any, Protocol, cast
 
 from orbital_core.bridges.auth.utils import header_value
 from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.event_page import MAX_WAIT_SECONDS
+from orbital_core.bridges.models.reply_receipt import (
+    WORKER_ACK,
+    WORKER_REPLIES_PATH,
+    ReplyAck,
+    ReplyFetch,
+)
 from orbital_core.bridges.models.task_event import WORKER_EVENTS_PATH, WORKER_WHOAMI_PATH
+from orbital_core.bridges.models.utils import is_task_id
 from orbital_core.bridges.reports.capability_registry import Admission, ReportRequest
 from orbital_core.bridges.reports.peer_attribution import Ancestry, PeerCredentials
 from orbital_core.bridges.reports.utils import read_bearer
@@ -35,6 +47,7 @@ from orbital_core.bridges.server.json_request_handler import (
     Request,
     RequestError,
 )
+from orbital_core.bridges.utils import path_segments
 
 BEARER_CHALLENGE = ("WWW-Authenticate", "Bearer")
 """Sent with every ``401``: the worker socket's credential is a bearer capability."""
@@ -59,6 +72,17 @@ class WorkerApi(Protocol):
 
     def report(self, token: str | None, speaker: Speaker, request: ReportRequest) -> Admission:
         """One report judged and, when admitted, stored (the capability registry's admission)."""
+        ...
+
+    def fetch(self, token: str | None, speaker: Speaker, request: ReplyFetch) -> Admission:
+        """A fetch of the reply to a question, judged as a report is, then served or waited
+        for."""
+        ...
+
+    def acknowledge(
+        self, token: str | None, speaker: Speaker, reply_id: str, request: ReplyAck
+    ) -> Admission:
+        """An acknowledgement of a reply, judged as a report is, then stored."""
         ...
 
 
@@ -105,7 +129,43 @@ class WorkerRequestHandler(JsonRequestHandler):
                 ) from None
             token = read_bearer(header_value(request.headers, "Authorization"))
             return answer(self.api.report(token, self.speaker, report), report.task_id)
+        if request.path == WORKER_REPLIES_PATH:
+            self.require_method(request, "GET")
+            fetch = _fetch(request)
+            token = read_bearer(header_value(request.headers, "Authorization"))
+            return answer(self.api.fetch(token, self.speaker, fetch), fetch.task_id)
+        segments = path_segments(request.path, WORKER_REPLIES_PATH + "/")
+        if segments is not None and len(segments) == 2 and segments[1] == WORKER_ACK:
+            self.require_method(request, "POST")
+            reply_id = segments[0]
+            if not is_task_id(reply_id):
+                raise RequestError(400, ErrorCode.INVALID_REQUEST, "The path needs a reply id.")
+            try:
+                ack = ReplyAck.from_dict(request.json())
+            except ValueError as exc:
+                raise RequestError(
+                    400, ErrorCode.INVALID_REQUEST, f"The acknowledgement is invalid: {exc}."
+                ) from None
+            token = read_bearer(header_value(request.headers, "Authorization"))
+            return answer(self.api.acknowledge(token, self.speaker, reply_id, ack), ack.task_id)
         raise self.unknown_route(request)
+
+
+def _fetch(request: Request) -> ReplyFetch:
+    """A fetch's query: ``task_id`` and ``question_event_id`` required, ``wait`` 0 to 25."""
+    task_id = request.query_value("task_id")
+    question = request.query_value("question_event_id")
+    wait = request.query_int("wait", 0, minimum=0, maximum=MAX_WAIT_SECONDS)
+    if task_id is None or question is None:
+        raise RequestError(
+            400, ErrorCode.INVALID_REQUEST, "A fetch names task_id and question_event_id."
+        )
+    try:
+        return ReplyFetch(task_id, question, wait)
+    except ValueError as exc:
+        raise RequestError(
+            400, ErrorCode.INVALID_REQUEST, f"The fetch is invalid: {exc}."
+        ) from None
 
 
 def answer(admission: Admission, task_id: str) -> Reply:
