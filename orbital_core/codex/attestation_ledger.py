@@ -32,16 +32,18 @@ ITEM_STARTED = "item/started"
 ITEM_COMPLETED = "item/completed"
 COMMAND_EXECUTION = "commandExecution"
 AGENT_SOURCE = "agent"
-# The operations this release attests, and the form each must take (section 7.5): a task and a
-# request carry their text in a here-document, a withdrawal is one line. What an attestation can
-# be consumed by: a task, a request, or the withdrawal of a request.
+# The operations this release attests, and the form each must take (section 7.5): a task, a
+# request and R2's reply to a worker's question (R2 section 6.3) carry their text in a
+# here-document, a withdrawal is one line. What an attestation can be consumed by: a task, a
+# request, the withdrawal of a request, or a reply.
 ATTESTED_FORMS: Mapping[str, str] = {
     "delegate": HEREDOC_FORM,
     "propose create": HEREDOC_FORM,
     "propose switch": HEREDOC_FORM,
     "propose withdraw": LINE_FORM,
+    "reply": HEREDOC_FORM,
 }
-BOUND_KINDS = frozenset({"task", "request", "withdrawal"})
+BOUND_KINDS = frozenset({"task", "request", "withdrawal", "reply"})
 MAX_WAIT_SECONDS = 10.0
 
 
@@ -169,7 +171,7 @@ class AttestationLedger:
         a report after the validity ended still records the consumption."""
         if bound_kind not in BOUND_KINDS or not is_uuid(bound_id):
             raise LedgerError(
-                400, "bound_kind must be task, request or withdrawal, bound_id a UUID"
+                400, "bound_kind must be task, request, withdrawal or reply, bound_id a UUID"
             )
         with self._store.transaction():
             entry = self._store.entry(attestation_id)
