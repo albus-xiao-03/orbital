@@ -1,5 +1,5 @@
-"""Helpers of the CLI commands: exit codes, JSON output, logging, client construction and the
-attested form's input.
+"""Helpers of the CLI commands: exit codes, JSON output, logging, client construction, and the
+attested form's input and operands.
 
 R1's commands build a :class:`BridgeClient` from ``ORBITAL_BRIDGE_KEY``; the Codex-side commands
 (``delegate``, ``task``, ``selection``, ``propose``) build a :class:`SessionClient` from the
@@ -140,6 +140,28 @@ def attested_content(
         return AttestedContent.from_argv(list(argv), body if from_stdin else None)
     except ValueError:
         return None
+
+
+class OperandParser(argparse.ArgumentParser):
+    """A command's parser, which matches its operands as Python 3.12 and later do.
+
+    On Python 3.11 an optional operand that follows another one matches nothing, together with
+    it, when an option comes next, so an attested form with operands on both sides of its
+    options (``reply TASK_ID --question EVENT_ID ... - --heredoc``, ``propose switch SESSION_ID
+    --purpose P ... - --heredoc``) would end with its ``-`` unrecognized. From 3.12 an operand
+    that would match nothing just before an option is left for the operands after it; this does
+    the same on 3.11 and changes nothing later.
+    """
+
+    def _match_arguments_partial(
+        self, actions: Sequence[argparse.Action], arg_strings_pattern: str
+    ) -> list[int]:
+        counts = super()._match_arguments_partial(actions, arg_strings_pattern)
+        end = sum(counts)
+        if end < len(arg_strings_pattern) and arg_strings_pattern[end] == "O":
+            while counts and not counts[-1]:
+                counts.pop()
+        return counts
 
 
 def build_client(args: argparse.Namespace, env: Mapping[str, str]) -> BridgeClient:
