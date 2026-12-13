@@ -6,12 +6,13 @@ sections 6.3, 6.7, 7.1)."""
 from __future__ import annotations
 
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from orbital_core.bridges.client.retry_record import NewlineMode
 from orbital_core.bridges.models.attestation import apply_heredoc_rule
+from orbital_core.bridges.models.capabilities import R1A_CAPABILITIES
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
 from orbital_core.bridges.models.event_kind import EventKind
@@ -394,6 +395,46 @@ def capability_problem(status: int, body: bytes, url: str) -> ErrorDetail | None
             f"The bridge at {url} does not describe API {API_VERSION}. Nothing was sent.",
         )
     missing = [name for name in REQUIRED_CAPABILITIES if name not in capabilities]
+    if missing:
+        return ErrorDetail(
+            ErrorCode.CAPABILITY_MISSING,
+            f"The bridge at {url} lacks {', '.join(missing)}. Nothing was sent.",
+        )
+    return None
+
+
+def offered_capabilities(status: int, body: bytes, url: str) -> tuple[str, ...] | ErrorDetail:
+    """The names the bridge offers, from its answer to ``GET /v2/capabilities``; otherwise
+    ``capability_missing`` (an R1 server answers ``/v2/`` with a verified 404, and a bridge that
+    does not describe API 2 offers none of what this client needs) or the error."""
+    if status == 404:
+        return ErrorDetail(
+            ErrorCode.CAPABILITY_MISSING,
+            f"The bridge at {url} does not offer the continuity-aware API (/v2/); it is an R1 "
+            "server. Nothing was sent.",
+        )
+    document = read_document(status, body)
+    if isinstance(document, ErrorDetail):
+        return document
+    capabilities = document.get("capabilities")
+    if (
+        document.get("service") != SERVICE_NAME
+        or document.get("api") != API_VERSION
+        or not isinstance(capabilities, list)
+    ):
+        return ErrorDetail(
+            ErrorCode.CAPABILITY_MISSING,
+            f"The bridge at {url} does not describe API {API_VERSION}. Nothing was sent.",
+        )
+    return tuple(name for name in capabilities if isinstance(name, str))
+
+
+def missing_capability(
+    offered: Sequence[str], needed: Sequence[str], url: str
+) -> ErrorDetail | None:
+    """``None`` when *offered* holds R1a's names and each of *needed*; otherwise
+    ``capability_missing``, naming what is absent (plan R2 section 7.1, R2-05)."""
+    missing = [name for name in dict.fromkeys((*R1A_CAPABILITIES, *needed)) if name not in offered]
     if missing:
         return ErrorDetail(
             ErrorCode.CAPABILITY_MISSING,
