@@ -8,7 +8,7 @@ Each command prints one JSON object per line on standard output.
 
 ### Report commands
 
-`skill-loaded`, `milestone`, `blocker` and `handoff` each send one report. Besides its own options, each takes:
+`skill-loaded`, `milestone`, `blocker`, `reply-used` and `handoff` each send one report. Besides its own options, each takes:
 
 - `--task ID`: the task; by default `ORBITAL_TASK_ID`. With neither, the command is a usage error: the task is never guessed.
 - `--event-id ID`: the report's event id; by default a fresh one.
@@ -61,6 +61,40 @@ It is your statement: ORBITAL records it beside its own evidence, described belo
 - `--objective-unmet REASON`: it is not, and why.
 
 Give at most one of `--objective-met` and `--objective-unmet`; with neither, your statement is `not_stated`.
+
+### `reply-used`
+
+- `--reply REPLY_ID` (required): the reply you used, by its `reply_id`;
+- `--summary S` (required): how you used it.
+
+It is your statement: ORBITAL records it as the reply's `used` level. The reply must be one delivered to this task (refused otherwise, `reply_not_found`).
+
+## Questions with `orbital-report`
+
+### `question`
+
+`question` sends a question to the coordinator, as one event of the task. It takes `--task` and `--event-id` as the report commands do, and:
+
+- `--text Q` (required): the question;
+- `--option O` (any number): an answer you can work with;
+- `--context C`: why you ask;
+- `--wait S`: once the question is stored, wait up to S seconds, never past the task's deadline, for the reply, as `wait-reply` does.
+
+Its first line is the question, printed before anything is sent: `{"type":"question","event_id":"…","task_id":"…","sent_at":"…"}`. Without `--wait`, it then ends as a report command does. With `--wait`, once the question is stored, it waits for the reply and ends as `wait-reply` does; exit 6 then means that the question was stored and no reply came within the wait.
+
+### `wait-reply`
+
+`orbital-report wait-reply --question EVENT_ID [--wait S]` waits for the reply to the question with that event id, up to S seconds (by default 100; 0 asks once) and never past the task's deadline. It creates no event and prints no event id:
+
+| Exit | Meaning | Lines |
+|---|---|---|
+| 0 | The reply arrived, and your side acknowledged it | `{"type":"reply","reply_id":"…","question_event_id":"…","acknowledged":false,"body":"…","sha256":"…","bytes":5}`, then `{"type":"acknowledged","reply_id":"…","sha256":"…"}` |
+| 0 | The reply was received and acknowledged earlier: its body is in your conversation, and the executor no longer serves it | `{"type":"reply","reply_id":"…","acknowledged":true,"sha256":"…","bytes":5,"body_available":false}` |
+| 1 | Refused, with the code and the reason | `{"refused":"CODE","message":"…"}` |
+| 4 | Not confirmed: the command carries no capability, the socket could not be reached, or the answer was lost or malformed. Run it again: until your acknowledgement is stored, the same reply is served again | `{"unconfirmed":"REASON","message":"…","question_event_id":"…","advice":"…"}` |
+| 6 | No reply within the wait, or before the deadline | `{"type":"no_reply","question_event_id":"…","remaining_execution_seconds":95}` |
+
+`remaining_execution_seconds` is null while the executor has no time bound.
 
 ## Identity and verification
 
