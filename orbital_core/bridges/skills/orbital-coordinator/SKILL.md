@@ -7,7 +7,7 @@ description: Coordinate work delegated from Codex to Claude Code through ORBITAL
 
 ORBITAL skill identity: revision `{{ORBITAL_SKILL_REVISION}}`, install id `{{ORBITAL_SKILL_INSTALL_ID}}`.
 
-With this skill you hand a task to Claude Code through ORBITAL: you write a brief, submit it once to the session the user selected, follow Claude's progress, and report what came back. For independent work, or to go back to an earlier session, you ask the user to decide a change of session first. `reference.md`, beside this file, maps every outcome of the commands below to your next action. Follow it. No outcome there makes you submit a brief or ask for a change of session: only the user's request does, once.
+With this skill you hand a task to Claude Code through ORBITAL: you write a brief, submit it once to the session the user selected, follow Claude's progress, answer its questions, and report what came back. For independent work, or to go back to an earlier session, you ask the user to decide a change of session first. `reference.md`, beside this file, maps every outcome of the commands below to your next action. Follow it. No outcome there makes you submit a brief or ask for a change of session: only the user's request does, once.
 
 ## Activation
 
@@ -104,9 +104,55 @@ While Claude works on a task, follow its events: what Claude reports as it works
 
    NEXT_AFTER is 0 the first time. It prints a line of type `event` for each event it read, in order, then a last line of type `summary`: the task's `task_status`; whether it has `settled`; its `reports_state`, `pending` while the worker's reports may still arrive, then `complete` or `incomplete`; `next_after`; and `actionable`, the events that need you.
 
-2. Tell the user what the events say, as they come: each `milestone` briefly, by its `activity`, `summary`, the paths `changed`, the `checks` with their outcomes and the `next` step; each `blocker` at once, with what blocks Claude (`blocked_by`) and its next step. Keep the task's `handoff` event for the result. ORBITAL's own events (`task_accepted`, `session_verified`, `skill_evidence`, `task_settled`) and the worker's `skill_loaded` need no word of their own: the result covers them.
+2. Tell the user what the events say, as they come: each `milestone` briefly, by its `activity`, `summary`, the paths `changed`, the `checks` with their outcomes and the `next` step; each `blocker` at once, with what blocks Claude (`blocked_by`) and its next step; each `question` at once, with what Claude asks (`question`), the answers it offers (`options`) and why it asks (`context`), then answer it as the Questions section says before you read on. Keep the task's `handoff` event for the result. ORBITAL's own events (`task_accepted`, `session_verified`, `skill_evidence`, `task_settled`) and the worker's `skill_loaded` need no word of their own: the result covers them.
+
+   The events that follow a reply you sent need no word of their own either (`reply`, `reply_forwarded`, `reply_served`, `reply_acknowledged`, `reply_redelivery_refused`): its receipt covers them. Tell the user at once of a `reply_not_delivered`: that reply never reached Claude, for the `reason` it gives. A `reply_used` is Claude's own statement that it used a reply: tell it briefly, by its `summary`.
 
 3. Look the outcome up in `reference.md`: a read that ended normally (exit 0) continues here. Run the command again, with the summary's `next_after` as NEXT_AFTER, while the task has not settled, while its `reports_state` is `pending`, or when the run printed an event: a run returns at once when nothing more will come. Otherwise the task's events have ended: read the task with `orbital-bridge task TASK_ID`, and look its outcome up in `reference.md`.
+
+## Questions
+
+Claude may ask you a question while it works: a `question` event, which `events` returns at once. Tell the user at once, as the Follow section says, and answer it here.
+
+Answer only within the authority the user already gave you: what the brief and the user's instructions already decide. For anything else, ask the user first, and answer with what they say. A reply only answers the question: never use one to approve a change of session, which only the user decides, in ORBITAL (the Sessions section).
+
+1. Get a delimiter and a reply id for this reply:
+
+   ```
+   orbital-bridge reply --print-delimiter
+   ```
+
+   It prints one line with `delimiter` and `reply_id`.
+
+2. Send the reply once, as a single shell command: the first line below with the task id, the question's `event_id`, and the two values printed in place of TASK_ID, EVENT_ID, REPLY_ID and DELIMITER, then the reply, then the delimiter alone on the last line. Nothing goes before or after it, as for a submission: ORBITAL takes a reply only in this form.
+
+   ```
+   orbital-bridge reply TASK_ID --question EVENT_ID --reply-id REPLY_ID - --heredoc <<'DELIMITER'
+   REPLY
+   DELIMITER
+   ```
+
+   The first line it prints names the reply id. Keep the reply id and the reply in this conversation: a reply sent again needs the same bytes.
+
+3. Look the outcome up in `reference.md`, by the command, its exit status and the `code` it printed. Once the host service holds the reply, check that Claude's side received it:
+
+   ```
+   orbital-bridge receipt TASK_ID REPLY_ID --wait-for acknowledged
+   ```
+
+   It prints the reply's receipt: each level the reply reached, with its time (`accepted`, `forwarded`, `served`, `acknowledged`, `used`, or `not_delivered` with its reason), and the highest, `level`. `acknowledged` shows that Claude's side received the reply; `used` is Claude's own statement that it used it. If the level is not reached within the wait (exit 6), go on following the task, and read the receipt again after its next events.
+
+4. After an unknown outcome (exit 4), run the same command once more, unchanged: the same reply id and the same reply. ORBITAL keeps a reply once per reply id, so the same reply sent again is never delivered twice, and a changed one is refused (`reply_id_conflict`). Never send the reply under a new reply id. If the outcome is unknown again, or the host service cannot tell whether the reply reached Claude (`reply_outcome_unknown`), report that it may have reached Claude, and send nothing more for the question by yourself.
+
+When the task has ended before the reply reached it (`task_settled`), the reply reaches nothing. Tell the user, and offer a linked follow-up: a new task that carries the work on with the answer, written as the Brief section says and submitted as the Submit once section says, with `--follow-up-of` and the ended task's id in the submission:
+
+```
+orbital-bridge delegate --task-id TASK_ID --session SESSION_ID --revision REVISION --follow-up-of ENDED_TASK_ID --max-wait 0 --skill-revision {{ORBITAL_SKILL_REVISION}} --skill-install-id {{ORBITAL_SKILL_INSTALL_ID}} - --heredoc <<'DELIMITER'
+BRIEF
+DELIMITER
+```
+
+Submit it only if the user asks for it.
 
 ## Result
 
