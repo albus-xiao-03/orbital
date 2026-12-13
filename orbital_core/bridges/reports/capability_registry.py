@@ -52,6 +52,21 @@ A report's counters (received, bytes by part, the last sequences, ``refused_repo
 ``refused_late``) are in its capability's ``document``. Each is written in the same
 transaction as the report or refusal it counts, and a write that fails refuses its request
 whole (``503``).
+
+Questions and replies (sections 6.3, 6.6, 7.2, 7.3):
+
+* a ``question`` holds one of its task's question shares from its admission until its
+  reply is acknowledged; at most :func:`question_capacity` are held at once and
+  :data:`QUESTIONS_PER_TASK` are asked in all (``429 question_quota_exhausted``). A
+  ``reply_used`` must name a reply delivered to the task (``404 reply_not_found``);
+* the helper's reply fetch and acknowledgement are judged as a report is, steps 2, 3 and 5
+  to 7, with a drain ticket from their admission; a fetch waiting for its reply holds none;
+* the host's ``deliver_reply`` stores a reply only while its task's window is open, under a
+  drain ticket (:meth:`CapabilityRegistry.deliver`).
+
+The document also keeps the store identity (``instance_id``) and the executor's epoch at
+issue, which make the store's history since the task's ``open_tools`` continuous, the
+questions asked, and the questions and replies holding a share.
 """
 
 from __future__ import annotations
@@ -68,6 +83,9 @@ from typing import Any, Self
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.event_class import EventClass, ReservePart
 from orbital_core.bridges.models.event_kind import EventKind
+from orbital_core.bridges.models.executor_command import DeliverReply, DeliveryRefusal
+from orbital_core.bridges.models.launcher_command import ReceiptState
+from orbital_core.bridges.models.reply_receipt import REPLY_EVENT_LIMIT, ReplyAck, ReplyFetch
 from orbital_core.bridges.models.task_event import (
     PayloadTooLargeError,
     check_event_id,
@@ -84,15 +102,18 @@ from orbital_core.bridges.models.utils import (
 )
 from orbital_core.bridges.reports.rate_limiter import RateLimiter
 from orbital_core.bridges.reports.report_outbox import (
+    ReplyStore,
     ReportConflictError,
     ReportOutbox,
     ReportStoreError,
+    StoredReply,
     StoredReport,
 )
 from orbital_core.bridges.reports.utils import (
     DRAIN_SECONDS,
     OUTBOX_PROGRESS_SHARE,
     PROGRESS_EVENTS_PER_TASK,
+    EventBounds,
     ReportBounds,
     check_worker_payload,
     new_capability,
@@ -108,9 +129,19 @@ FINAL_RETRY_SECONDS = 1.0
 """How long the drain thread waits before writing a final notice again after a failure."""
 
 ADMITTED_KINDS = frozenset(
-    {EventKind.SKILL_LOADED, EventKind.MILESTONE, EventKind.BLOCKER, EventKind.HANDOFF}
+    {
+        EventKind.SKILL_LOADED,
+        EventKind.MILESTONE,
+        EventKind.BLOCKER,
+        EventKind.QUESTION,
+        EventKind.REPLY_USED,
+        EventKind.HANDOFF,
+    }
 )
-"""The worker kinds the socket stores. Questions and claims of use come with replies."""
+"""The worker kinds the socket stores: every worker kind."""
+
+QUESTIONS_PER_TASK = 100
+"""A task asks at most this many questions in all (section 6.6)."""
 
 _PART_CODES: Mapping[ReservePart, ErrorCode] = {
     ReservePart.QUESTIONS: ErrorCode.QUESTION_QUOTA_EXHAUSTED,
@@ -122,6 +153,17 @@ _PART_CODES: Mapping[ReservePart, ErrorCode] = {
 part is never refused (section 6.6)."""
 
 REQUEST_KEYS = frozenset({"task_id", "event_id", "kind", "payload"})
+
+
+def question_capacity(bounds: EventBounds) -> int:
+    """How many questions hold a share at once (section 6.6): one share of the questions part
+    each, the payload bound (16 KiB of 320 KiB), and no more than the replies part holds
+    replies at their bound (65 KiB of 1,300 KiB), so a reply always has room. 20 by
+    default."""
+    return min(
+        bounds.part_bytes(ReservePart.QUESTIONS) // bounds.max_payload,
+        bounds.part_bytes(ReservePart.REPLIES) // REPLY_EVENT_LIMIT,
+    )
 
 
 class CapabilityState(StrEnum):
@@ -204,8 +246,34 @@ class Admission:
     receipt: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class Delivery:
+    """The executor's answer to a new ``deliver_reply`` (section 7.2): ``applied`` with its
+    receipt, or ``refused`` with its :class:`DeliveryRefusal` and what it found."""
+
+    state: ReceiptState
+    reason: DeliveryRefusal | None = None
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def applied(cls, reply: StoredReply) -> Self:
+        return cls(ReceiptState.APPLIED, None, {"receipt": reply.receipt().to_dict()})
+
+    @classmethod
+    def refused(cls, reason: DeliveryRefusal, detail: Mapping[str, Any] | None = None) -> Self:
+        return cls(ReceiptState.REFUSED, reason, dict(detail or {}))
+
+
 def _receipt(event_id: str, executor_seq: int) -> dict[str, Any]:
     return {"event_id": event_id, "received": True, "executor_seq": executor_seq}
+
+
+def _acknowledgement(reply: StoredReply) -> dict[str, Any]:
+    return {
+        "reply_id": reply.reply_id,
+        "acknowledged": True,
+        "executor_seq": reply.acknowledged_seq,
+    }
 
 
 def _refusal(code: ErrorCode, message: str) -> Admission:
@@ -228,21 +296,35 @@ _CUT_OFF = _refusal(
 )
 
 
+_REQUEST_CUT_OFF = _refusal(
+    ErrorCode.STORAGE_UNAVAILABLE,
+    "the request was admitted before the reporting cutoff but not completed within the drain "
+    "(counted as cut_off)",
+)
+
+
 class _CutOffError(Exception):
-    """The drain expired the ticket before the report's transaction could commit."""
+    """The drain expired the ticket before the request's transaction could commit."""
 
 
-def _document(dispatch_id: str, task_id: str, opened_at: datetime) -> dict[str, Any]:
+def _document(
+    dispatch_id: str, task_id: str, opened_at: datetime, instance_id: str, epoch: str
+) -> dict[str, Any]:
     return {
         "dispatch_id": dispatch_id,
         "task_id": task_id,
         "opened_at": format_time(opened_at),
+        "instance_id": instance_id,
+        "epoch": epoch,
         "received": {"control": 0, "progress": 0},
         "progress_bytes": 0,
         "part_bytes": {part.value: 0 for part in ReservePart},
         "last_seq": {"control": 0, "progress": 0},
         "refused_reports": 0,
         "refused_late": 0,
+        "questions_asked": 0,
+        "question_shares": [],
+        "reply_shares": [],
         "final": None,
     }
 
@@ -259,20 +341,27 @@ def _same_content(stored: StoredReport, request: ReportRequest) -> bool:
 
 
 class CapabilityRegistry:
-    """Capabilities, windows and admission over a :class:`ReportOutbox`. Thread-safe; call
-    :meth:`startup` once before serving, then :meth:`start` the drain thread."""
+    """Capabilities, windows and admission over a :class:`ReportOutbox`, and the replies
+    beside it. *instance_id* and *epoch* are the executor's store identity and epoch, which
+    each capability records at issue. Thread-safe; call :meth:`startup` once before serving,
+    then :meth:`start` the drain thread."""
 
     def __init__(
         self,
         outbox: ReportOutbox,
         bounds: ReportBounds,
         *,
+        instance_id: str,
+        epoch: str,
         drain_seconds: float = DRAIN_SECONDS,
         cutoff: Callable[[str], CloseReason | None] | None = None,
         now: Callable[[], datetime] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._outbox = outbox
+        self._replies = ReplyStore(outbox, clock=monotonic)
+        self._instance_id = instance_id
+        self._epoch = epoch
         self._cutoff = cutoff
         self._store = outbox.store
         self._bounds = bounds
@@ -351,7 +440,11 @@ class CapabilityRegistry:
                         digest,
                         at,
                         at,
-                        self._text(_document(dispatch_id, task_id, opened_at)),
+                        self._text(
+                            _document(
+                                dispatch_id, task_id, opened_at, self._instance_id, self._epoch
+                            )
+                        ),
                     ),
                 )
             capability = Capability(dispatch_id, task_id, digest, CapabilityState.OPEN, token)
@@ -410,6 +503,8 @@ class CapabilityRegistry:
             capability.drain_until = self._monotonic() + self._drain_seconds
             self._closing[dispatch_id] = capability
             self._lock.notify_all()
+        # A fetch waiting for a reply ends with the window.
+        self._replies.wake()
 
     def wait_closed(self, dispatch_id: str, timeout: float) -> bool:
         """Wait until the dispatch's window is closed and its final notice written (or it
@@ -466,46 +561,65 @@ class CapabilityRegistry:
         task, the event id and the window have passed (steps 2 to 5), because attribution
         may wait for a pending start."""
         try:
-            capability = None if token is None else self.lookup(token)
-            if capability is None:
-                return _refusal(ErrorCode.CAPABILITY_INVALID, "no capability matches the token")
-            if request.task_id != capability.task_id:
-                return self._refuse(
-                    capability, ErrorCode.WRONG_TASK, "the capability is for another task"
-                )
+            capability = self._capability(token, request.task_id)
+            if isinstance(capability, Admission):
+                return capability
             stored = self._outbox.find(request.event_id)
             if stored is not None:
                 return self._retry(capability, stored, request)
-            self._judge_cutoff(capability)
-            if self.state(capability) is not CapabilityState.OPEN:
-                return self._refuse(
-                    capability,
-                    ErrorCode.CAPABILITY_EXPIRED,
-                    "the reporting window is closed",
-                    late=True,
-                )
-            if speaker() != capability.dispatch_id:
-                return self._refuse(
-                    capability,
-                    ErrorCode.WRONG_TURN,
-                    "the speaker is not a command of the capability's dispatch",
-                )
-            self._judge_cutoff(capability)
-            received_at = self._now()
-            ticket = self._admit(capability)
-            if ticket is None:
-                return self._refuse(
-                    capability,
-                    ErrorCode.CAPABILITY_EXPIRED,
-                    "the reporting window closed before the report was admitted",
-                    late=True,
-                )
+            admitted = self._admit_request(capability, speaker, "report")
         except ReportStoreError as exc:
             return _unavailable(str(exc))
+        if isinstance(admitted, Admission):
+            return admitted
+        ticket, received_at = admitted
         try:
             return self._judge(ticket, request, received_at)
         finally:
             self._settle(ticket)
+
+    def _capability(self, token: str | None, task_id: str) -> Capability | Admission:
+        """Steps 2 and 3: the capability the token names, for the task the request names."""
+        capability = None if token is None else self.lookup(token)
+        if capability is None:
+            return _refusal(ErrorCode.CAPABILITY_INVALID, "no capability matches the token")
+        if task_id != capability.task_id:
+            return self._refuse(
+                capability, ErrorCode.WRONG_TASK, "the capability is for another task"
+            )
+        return capability
+
+    def _admit_request(
+        self, capability: Capability, speaker: Callable[[], str | None], what: str
+    ) -> tuple[Ticket, datetime] | Admission:
+        """Steps 5 to 7: the window (the cutoff hook first), the speaker, then, at the
+        admission instant, the cutoff hook again and a drain ticket, which only an open
+        window gives. The ticket and the admission instant, or the refusal."""
+        self._judge_cutoff(capability)
+        if self.state(capability) is not CapabilityState.OPEN:
+            return self._refuse(
+                capability,
+                ErrorCode.CAPABILITY_EXPIRED,
+                "the reporting window is closed",
+                late=True,
+            )
+        if speaker() != capability.dispatch_id:
+            return self._refuse(
+                capability,
+                ErrorCode.WRONG_TURN,
+                "the speaker is not a command of the capability's dispatch",
+            )
+        self._judge_cutoff(capability)
+        admitted_at = self._now()
+        ticket = self._admit(capability)
+        if ticket is None:
+            return self._refuse(
+                capability,
+                ErrorCode.CAPABILITY_EXPIRED,
+                f"the reporting window closed before the {what} was admitted",
+                late=True,
+            )
+        return ticket, admitted_at
 
     def _judge_cutoff(self, capability: Capability) -> None:
         """Steps 5 and 7: the cutoff hook (the effective deadline reached, or the time
@@ -546,6 +660,17 @@ class CapabilityRegistry:
             return self._refuse_admitted(ticket, ErrorCode.PAYLOAD_TOO_LARGE, str(exc))
         except ValueError as exc:
             return self._refuse_admitted(ticket, ErrorCode.INVALID_REQUEST, str(exc))
+        if kind is EventKind.REPLY_USED:
+            try:
+                used = self._replies.find(str(payload["reply_id"]))
+            except ReportStoreError as exc:
+                return self._lost(ticket, str(exc))
+            if used is None or used.task_id != capability.task_id:
+                return self._refuse_admitted(
+                    ticket,
+                    ErrorCode.REPLY_NOT_FOUND,
+                    "no reply with that id was delivered to the task",
+                )
         if kind.event_class is EventClass.PROGRESS and not self._rate.take(capability.task_id):
             return self._refuse_admitted(
                 ticket, ErrorCode.RATE_LIMITED, "milestones are sent faster than the rate"
@@ -593,6 +718,10 @@ class CapabilityRegistry:
                     document["progress_bytes"] += size
                 else:
                     document["part_bytes"][part.value] += size
+                if kind is EventKind.QUESTION:
+                    # It holds its share until its reply is acknowledged.
+                    document["questions_asked"] = document.get("questions_asked", 0) + 1
+                    document["question_shares"] = [*document.get("question_shares", []), event_id]
             else:
                 document["refused_reports"] += 1
             self._put(capability.dispatch_id, document)
@@ -621,6 +750,8 @@ class CapabilityRegistry:
                     "the executor holds as much progress as it may until the host takes it",
                 )
             return None
+        if kind is EventKind.QUESTION:
+            return self._question_quota(document)
         part = kind.part
         code = None if part is None else _PART_CODES.get(part)
         if part is None or code is None:
@@ -628,6 +759,23 @@ class CapabilityRegistry:
         limit = bounds.part_bytes(part)
         if document["part_bytes"][part.value] + size > limit:
             return _refusal(code, f"a task's {part.value} take at most {limit} bytes")
+        return None
+
+    def _question_quota(self, document: Mapping[str, Any]) -> Admission | None:
+        """A question is counted in shares, not bytes (section 6.6): one is held from its
+        admission until its reply is acknowledged, and a task asks a bounded number."""
+        if document.get("questions_asked", 0) >= QUESTIONS_PER_TASK:
+            return _refusal(
+                ErrorCode.QUESTION_QUOTA_EXHAUSTED,
+                f"a task asks at most {QUESTIONS_PER_TASK} questions",
+            )
+        capacity = question_capacity(self._bounds)
+        if len(document.get("question_shares", ())) >= capacity:
+            return _refusal(
+                ErrorCode.QUESTION_QUOTA_EXHAUSTED,
+                f"at most {capacity} questions are open or awaiting the acknowledgement of "
+                "their replies at once",
+            )
         return None
 
     def _refuse(
@@ -646,11 +794,13 @@ class CapabilityRegistry:
             return _unavailable(str(exc))
         return _refusal(code, message)
 
-    def _refuse_admitted(self, ticket: Ticket, code: ErrorCode, message: str) -> Admission:
+    def _refuse_admitted(
+        self, ticket: Ticket, code: ErrorCode, message: str, *, cut_off: Admission = _CUT_OFF
+    ) -> Admission:
         """A refusal after admission. Once the drain has expired the ticket, the answer is
-        the cutoff's, already counted."""
+        the cutoff's (*cut_off*), already counted."""
         if not self._settle(ticket):
-            return _CUT_OFF
+            return cut_off
         return self._refuse(ticket.capability, code, message)
 
     def _settled_retry(self, ticket: Ticket, request: ReportRequest) -> Admission:
@@ -664,23 +814,324 @@ class CapabilityRegistry:
             return _unavailable("the stored report could not be read back")
         return self._retry(ticket.capability, stored, request)
 
-    def _lost(self, ticket: Ticket, detail: str) -> Admission:
-        """The report's storage failed. In the drain, an admitted report lost counts as
-        ``cut_off`` (section 6.2 step 3); while the window is open, the helper is told the
-        storage was not confirmed and may send it again."""
+    def _lost(self, ticket: Ticket, detail: str, *, cut_off: Admission = _CUT_OFF) -> Admission:
+        """The request's storage failed. In the drain, an admitted request lost counts as
+        ``cut_off`` (section 6.2 step 3; the answer *cut_off*); while the window is open,
+        the helper is told the storage was not confirmed and may send it again."""
         with self._lock:
             if ticket.state is _TicketState.EXPIRED:
-                return _CUT_OFF
+                return cut_off
             capability = ticket.capability
             capability.tickets.discard(ticket)
             if capability.state is CapabilityState.CLOSING:
                 ticket.state = _TicketState.EXPIRED
                 capability.cut_off += 1
                 self._lock.notify_all()
-                return _CUT_OFF
+                return cut_off
             ticket.state = _TicketState.SETTLED
             self._lock.notify_all()
         return _unavailable(detail)
+
+    # --- replies (sections 6.3, 6.6, 7.2, 7.3) ---------------------------------------
+
+    @property
+    def replies(self) -> ReplyStore:
+        """The executor's replies, for their receipts (``GET /x1/replies/<reply_id>``)."""
+        return self._replies
+
+    def deliver(self, command_id: str, reply: DeliverReply) -> Delivery:
+        """A new ``deliver_reply`` (sections 6.2, 7.2); a repeated command id is answered from
+        the executor's record before this is asked. In order:
+
+        1. the reply id stored: bound to other fields, ``reply_id_conflict``; stored by this
+           very command, whose record was then not written, ``applied`` again; otherwise a
+           later delivery, ``reply_redelivery_refused``, the event of that name written;
+        2. another reply to the question stored: ``question_answered`` (one per question, D9);
+        3. the task's newest capability not issued by this executor process: the store's
+           history since the task's ``open_tools`` is not continuous (another store identity
+           or epoch, or no capability), so its absence of a record proves nothing:
+           ``history_unknown``, and nothing is written;
+        4. the window open: the reply is stored under a drain ticket, holding one share of
+           the task's replies part until its acknowledgement: ``applied``, with the
+           executor's receipt;
+        5. otherwise admission has closed: ``admission_closed``, and ``reply_not_delivered``
+           written: the reply was never stored and never can be.
+
+        Raises :class:`ReportStoreError` when the record fails: then nothing was applied."""
+        sha256, size = reply.digest
+        bound = (
+            reply.engagement_id,
+            reply.task_id,
+            reply.question_event_id,
+            reply.reply_id,
+            sha256,
+            size,
+        )
+        known = self._known_delivery(command_id, reply, bound)
+        if known is not None:
+            return known
+        capability = self._continuous(reply.task_id)
+        if capability is None:
+            return Delivery.refused(DeliveryRefusal.HISTORY_UNKNOWN)
+        self._judge_cutoff(capability)
+        ticket = self._admit(capability)
+        if ticket is not None:
+            try:
+                return Delivery.applied(self._store_reply(ticket, command_id, reply, bound))
+            except _CutOffError:
+                pass  # the drain ended before it was stored: admission has closed
+            except ReportConflictError:
+                # Stored meanwhile; commands are applied one at a time, so never in practice.
+                known = self._known_delivery(command_id, reply, bound)
+                if known is None:
+                    raise
+                return known
+            finally:
+                self._settle(ticket)
+        with self._store.transaction():
+            event = self._replies.not_delivered(
+                capability.task_id, capability.dispatch_id, reply.reply_id, self._now()
+            )
+        return Delivery.refused(
+            DeliveryRefusal.ADMISSION_CLOSED,
+            {"event_id": event.event_id, "executor_seq": event.executor_seq},
+        )
+
+    def _known_delivery(
+        self, command_id: str, reply: DeliverReply, bound: tuple[str, str, str, str, str, int]
+    ) -> Delivery | None:
+        """Steps 1 and 2 of :meth:`deliver`: what the store holds of the reply id, or of the
+        question, decides whatever the window."""
+        stored = self._replies.find(reply.reply_id)
+        if stored is not None:
+            if stored.bound != bound:
+                return Delivery.refused(
+                    DeliveryRefusal.REPLY_ID_CONFLICT, {"receipt": stored.receipt().to_dict()}
+                )
+            if stored.command_id == command_id:
+                return Delivery.applied(stored)
+            with self._store.transaction():
+                refused = self._replies.refuse_redelivery(stored.reply_id, command_id, self._now())
+            return Delivery.refused(
+                DeliveryRefusal.REDELIVERY_REFUSED, {"receipt": refused.receipt().to_dict()}
+            )
+        answered = self._replies.for_question(reply.task_id, reply.question_event_id)
+        if answered is not None:
+            return Delivery.refused(
+                DeliveryRefusal.QUESTION_ANSWERED, {"reply_id": answered.reply_id}
+            )
+        return None
+
+    def _continuous(self, task_id: str) -> Capability | None:
+        """The task's newest capability when this executor process issued it: only then is
+        the store's history since the task's ``open_tools`` continuous (the same store
+        identity and epoch, section 7.2)."""
+        row = self._store.query_one(
+            "SELECT dispatch_id, document FROM capabilities WHERE task_id = ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (task_id,),
+        )
+        if row is None:
+            return None
+        document = decode_canonical_json(str(row[1]).encode("utf-8"), "a capability")
+        if (document.get("instance_id"), document.get("epoch")) != (
+            self._instance_id,
+            self._epoch,
+        ):
+            return None
+        with self._lock:
+            return self._by_dispatch.get(str(row[0]))
+
+    def _store_reply(
+        self,
+        ticket: Ticket,
+        command_id: str,
+        reply: DeliverReply,
+        bound: tuple[str, str, str, str, str, int],
+    ) -> StoredReply:
+        """Step 4 of :meth:`deliver`, committed only if the drain has not expired *ticket*."""
+        capability = ticket.capability
+        stored = StoredReply(
+            reply_id=reply.reply_id,
+            engagement_id=reply.engagement_id,
+            task_id=reply.task_id,
+            question_event_id=reply.question_event_id,
+            body_sha256=bound[4],
+            body_bytes=bound[5],
+            instance_id=self._instance_id,
+            epoch=self._epoch,
+            stored_at=self._now(),
+            dispatch_id=capability.dispatch_id,
+            command_id=command_id,
+            body=reply.body,
+        )
+        with self._store.transaction():
+            document = self._read(capability.dispatch_id)
+            self._replies.insert(stored)
+            document["reply_shares"] = [*document.get("reply_shares", []), stored.reply_id]
+            self._put(capability.dispatch_id, document)
+            if not self._claim(ticket):
+                raise _CutOffError
+        return stored
+
+    def fetch(
+        self,
+        token: str | None,
+        speaker: Callable[[], str | None],
+        request: ReplyFetch,
+        remaining: Callable[[str], int | None],
+    ) -> Admission:
+        """A helper's fetch of the reply to a question (section 7.3), judged as a report is
+        to its admission (steps 2, 3 and 5 to 7). Then the question must be one the task
+        asked here (``404 question_not_found``). A reply not yet acknowledged is served, its
+        bytes as delivered, and counted (the first serve writes ``reply_served``); an
+        acknowledged one returns its acknowledged form, uncounted. None is waited for up to
+        the request's ``wait``, or until the window closes, without holding the drain;
+        then the answer is ``{"reply": null, "remaining_execution_seconds"}``, from
+        *remaining*, the seconds a dispatch has left."""
+        try:
+            capability = self._capability(token, request.task_id)
+            if isinstance(capability, Admission):
+                return capability
+            admitted = self._admit_request(capability, speaker, "fetch")
+        except ReportStoreError as exc:
+            return _unavailable(str(exc))
+        if isinstance(admitted, Admission):
+            return admitted
+        holding: Ticket | None = admitted[0]
+        deadline = self._monotonic() + request.wait
+        task_id, question = capability.task_id, request.question_event_id
+        try:
+            if not self._replies.has_question(task_id, question):
+                ticket, holding = admitted[0], None
+                return self._refuse_admitted(
+                    ticket,
+                    ErrorCode.QUESTION_NOT_FOUND,
+                    "the task asked no question with that event id",
+                    cut_off=_REQUEST_CUT_OFF,
+                )
+            reply = self._replies.for_question(task_id, question)
+            while reply is None and holding is not None:
+                left = deadline - self._monotonic()
+                if left <= 0:
+                    break
+                # A waiting fetch never holds the drain open: its reply is served under a new
+                # ticket, which only an open window gives.
+                self._settle(holding)
+                holding = None
+                reply = self._replies.wait(task_id, question, left, lambda: self._open(capability))
+                holding = self._admit(capability)
+            if reply is None or holding is None:
+                return Admission(
+                    200,
+                    receipt={
+                        "reply": None,
+                        "remaining_execution_seconds": remaining(capability.dispatch_id),
+                    },
+                )
+            if not reply.acknowledged:
+                reply = self._serve(holding, reply.reply_id)
+            return Admission(200, receipt={"reply": reply.worker_reply().to_dict()})
+        except _CutOffError:
+            return _REQUEST_CUT_OFF
+        except ReportStoreError as exc:
+            if holding is None:
+                return _unavailable(str(exc))
+            return self._lost(holding, str(exc), cut_off=_REQUEST_CUT_OFF)
+        finally:
+            if holding is not None:
+                self._settle(holding)
+
+    def _open(self, capability: Capability) -> bool:
+        """Whether the window is still open, the cutoff hook asked first (outside the lock)."""
+        self._judge_cutoff(capability)
+        return self.state(capability) is CapabilityState.OPEN
+
+    def _serve(self, ticket: Ticket, reply_id: str) -> StoredReply:
+        with self._store.transaction():
+            served = self._replies.serve(reply_id, self._now())
+            if served is None:  # pragma: no cover - a stored reply is never removed
+                raise ReportStoreError(f"the reply {reply_id} could not be read back")
+            if not self._claim(ticket):
+                raise _CutOffError
+        return served
+
+    def acknowledge(
+        self,
+        token: str | None,
+        speaker: Callable[[], str | None],
+        reply_id: str,
+        request: ReplyAck,
+    ) -> Admission:
+        """A helper's acknowledgement of a reply (section 7.3), judged as a report is. An
+        acknowledgement already stored for the task's reply, with this digest, is answered
+        ``200`` as stored whatever the window and the speaker, since a retry creates
+        nothing. Then the window, the speaker and a drain ticket; the reply must be the
+        task's and served (``404 reply_not_found``), and the digest its own (``400``). The
+        first is stored in one transaction: ``reply_acknowledged`` written, the body reduced
+        to its digest, and the question's and the reply's shares released;
+        ``202 {"reply_id", "acknowledged": true, "executor_seq"}``."""
+        try:
+            capability = self._capability(token, request.task_id)
+            if isinstance(capability, Admission):
+                return capability
+            stored = self._replies.find(reply_id)
+            if (
+                stored is not None
+                and stored.task_id == capability.task_id
+                and stored.acknowledged
+                and stored.body_sha256 == request.sha256
+            ):
+                return Admission(200, receipt=_acknowledgement(stored))
+            admitted = self._admit_request(capability, speaker, "acknowledgement")
+        except ReportStoreError as exc:
+            return _unavailable(str(exc))
+        if isinstance(admitted, Admission):
+            return admitted
+        ticket, at = admitted
+        try:
+            return self._store_acknowledgement(ticket, reply_id, request.sha256, at)
+        except _CutOffError:
+            return _REQUEST_CUT_OFF
+        except ReportStoreError as exc:
+            return self._lost(ticket, str(exc), cut_off=_REQUEST_CUT_OFF)
+        finally:
+            self._settle(ticket)
+
+    def _store_acknowledgement(
+        self, ticket: Ticket, reply_id: str, sha256: str, at: datetime
+    ) -> Admission:
+        capability = ticket.capability
+        with self._store.transaction():
+            stored = self._replies.find(reply_id)
+            if stored is None or stored.task_id != capability.task_id or not stored.served_count:
+                refusal = (
+                    ErrorCode.REPLY_NOT_FOUND,
+                    "no reply with that id was served to the task",
+                )
+            elif sha256 != stored.body_sha256:
+                refusal = (
+                    ErrorCode.INVALID_REQUEST,
+                    "the digest is not the reply's: acknowledge the bytes the reply carried",
+                )
+            elif stored.acknowledged:
+                return Admission(200, receipt=_acknowledgement(stored))
+            else:
+                acknowledged = self._replies.acknowledge(reply_id, at)
+                document = self._read(capability.dispatch_id)
+                document["question_shares"] = [
+                    event_id
+                    for event_id in document.get("question_shares", [])
+                    if event_id != stored.question_event_id
+                ]
+                document["reply_shares"] = [
+                    held for held in document.get("reply_shares", []) if held != reply_id
+                ]
+                self._put(capability.dispatch_id, document)
+                if not self._claim(ticket):
+                    raise _CutOffError
+                return Admission(202, receipt=_acknowledgement(acknowledged))
+        return self._refuse_admitted(ticket, *refusal, cut_off=_REQUEST_CUT_OFF)
 
     # --- tickets ----------------------------------------------------------------------
 
