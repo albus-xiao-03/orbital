@@ -6,17 +6,20 @@
 ``skill_installations`` and ``register_skill`` read and make the engagement's skill
 registrations; ``events`` reads a page of a task's events and ``follow_events`` reads on from
 its own cursor until an actionable event, the task's settlement or the end of its time (plan
-R2 section 7.1).
+R2 section 7.1); ``reply`` answers a worker's question, and ``receipt`` and ``wait_receipt``
+read the reply's receipt (plan R2 sections 6.3, 7.1).
 Every call is signed with the coordinator credential under R1's scheme, and only a reply whose
 signature verifies is believed. Before the first submission the client asks for the bridge's
 capabilities: an R1 server answers ``/v2/`` with a verified 404, which the client reports as
 ``capability_missing``, sending nothing.
 
-The methods never raise for task, request or communication outcomes; they raise ``ValueError``
-only for invalid arguments. A transient failure is retried with R1's backoff; a submission is
-resent unchanged, which is safe: the host answers an identical resubmission with the record it
-holds (``200``), whatever happened to the first copy. ``events`` alone is one exchange, so that
-its caller paces its reads: ``follow_events`` retries a transient failure each second.
+The methods never raise for task, request, reply or communication outcomes; they raise
+``ValueError`` only for invalid arguments. A transient failure is retried with R1's backoff; a
+submission is resent unchanged, which is safe: the host answers an identical resubmission with
+the record it holds (``200``), and the same reply sent again with its receipt, whatever
+happened to the first copy. ``events`` and ``receipt`` are each one exchange, so that their
+callers pace their reads: ``follow_events`` and ``wait_receipt`` retry a transient failure each
+second.
 
 With a retry store (plan R2 section 6.7), a read that shows a task settled deletes the task's
 retry record ("settled and read"); ``delegate``'s own wait reads through :meth:`task` too.
@@ -42,12 +45,15 @@ from orbital_core.bridges.client.utils.bridge_client import (
 from orbital_core.bridges.client.utils.session_client import (
     GET_RECORD_STATUSES,
     POST_RECORD_STATUSES,
+    ReplyOutcome,
     RequestOutcome,
     TaskOutcome,
     capability_problem,
     credential_rejection,
     read_document,
+    receipt_read,
     record_outcome,
+    reply_outcome,
     request_outcome,
 )
 from orbital_core.bridges.models.error_code import ErrorCode
@@ -59,6 +65,8 @@ from orbital_core.bridges.models.event_page import (
     TASK_EVENTS,
     EventPage,
 )
+from orbital_core.bridges.models.receipt_level import ReceiptLevel
+from orbital_core.bridges.models.reply_receipt import TASK_REPLIES, ReplyReceipt, ReplyRequest
 from orbital_core.bridges.models.request_state import RequestState
 from orbital_core.bridges.models.task_record import ReportsState
 from orbital_core.bridges.models.utils import is_task_id
@@ -83,7 +91,8 @@ EVENTS_TIMEOUT_MARGIN_SECONDS = 5.0
 for at most the timeout less this, so the host answers before the exchange times out."""
 
 FOLLOW_PAUSE_SECONDS = 1.0
-"""``follow_events`` reads at most once a second while nothing arrives or a read fails."""
+"""``follow_events`` and ``wait_receipt`` read at most once a second while nothing arrives or
+changes, or a read fails."""
 
 _LOG = logging.getLogger(__name__)
 
@@ -105,6 +114,24 @@ class EventFollow:
     next_after: int
     actionable: tuple[str, ...]
     gaps: tuple[tuple[int, int], ...]
+    error: ErrorDetail | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptWait:
+    """What :meth:`SessionClient.wait_receipt` read.
+
+    * ``receipt``: the last receipt read, ``None`` when no read succeeded;
+    * ``reached``: whether that receipt shows the level waited for;
+    * ``error``: the failure that ended it, a refusal or the transient failure of its last read
+      when its time ran out; ``None`` when it ended on the level, on a receipt that can no
+      longer show it or on its time after a read.
+    """
+
+    task_id: str
+    reply_id: str
+    receipt: ReplyReceipt | None
+    reached: bool
     error: ErrorDetail | None
 
 
@@ -247,11 +274,7 @@ class SessionClient:
             or not 0 < limit <= MAX_PAGE_EVENTS
         ):
             raise ValueError(f"limit must be an integer from 1 to {MAX_PAGE_EVENTS}")
-        ceiling = self._config.request_timeout_seconds - EVENTS_TIMEOUT_MARGIN_SECONDS
-        seconds = min(_seconds(wait, "wait"), MAX_WAIT_SECONDS, ceiling)
-        # Rounded to hundredths before it is rounded down: a wait taken just after its deadline
-        # was set (24.99998 s of 25) keeps its last whole second.
-        whole = max(0, math.floor(round(seconds, 2)))
+        whole = self._whole_wait(wait)
         path = join_path(V2_TASKS_PATH, task_id, TASK_EVENTS)
         query = f"?after={after}&limit={limit}&wait={whole}"
         # A deadline already reached: _exchange returns a transient failure as it is.
@@ -341,6 +364,113 @@ class SessionClient:
             next_after=cursor,
             actionable=tuple(actionable),
             gaps=_merged(gaps),
+            error=error,
+        )
+
+    def reply(self, task_id: str, request: ReplyRequest) -> ReplyOutcome:
+        """``POST /v2/tasks/<id>/replies`` with *request* (plan R2 sections 6.3, 7.1): the reply
+        to one of the task's questions, its id chosen before any I/O. A transient failure is
+        retried, which is safe: the host looks a reply up by its id first and answers the same
+        reply sent again with its receipt (``200``), whatever happened to the first copy."""
+        if not is_task_id(task_id):
+            raise ValueError("task_id must be a canonical, lowercase UUID version 4")
+        reply_id = request.reply_id
+        problem = self.capabilities()
+        if problem is not None:
+            return ReplyOutcome(reply_id, error=problem)
+        body = encode_json(request.to_dict())
+        if len(body) > self._config.max_request_bytes:
+            return ReplyOutcome.failure(
+                reply_id,
+                ErrorCode.PAYLOAD_TOO_LARGE,
+                f"The request is {len(body)} bytes, over the {self._config.max_request_bytes}-"
+                "byte limit; it was not sent.",
+            )
+        path = join_path(V2_TASKS_PATH, task_id, TASK_REPLIES)
+        reply = self._exchange("POST", path, body, deadline=None)
+        if isinstance(reply, ErrorDetail):
+            return ReplyOutcome.failure(
+                reply_id,
+                reply.code,
+                f"{reply.message} The reply was not confirmed: the host may or may not hold it. "
+                f"Sending it again with --reply-id {reply_id} and the same body is safe: a "
+                "reply the host holds is answered with its receipt.",
+            )
+        return reply_outcome(reply_id, task_id, *reply)
+
+    def receipt(
+        self, task_id: str, reply_id: str, *, wait: float = 0.0
+    ) -> ReplyReceipt | ErrorDetail:
+        """``GET /v2/tasks/<id>/replies/<reply_id>`` (plan R2 section 7.1): the reply's
+        receipt, the host waiting up to *wait* seconds for it to change.
+
+        The wait goes in whole seconds, at most 25 (D7) and at most the request timeout less
+        :data:`EVENTS_TIMEOUT_MARGIN_SECONDS`, as :meth:`events`'s does. One exchange: a
+        transient failure is returned, not retried, since the caller paces its reads."""
+        if not is_task_id(task_id) or not is_task_id(reply_id):
+            raise ValueError("task_id and reply_id must be canonical, lowercase UUIDs version 4")
+        whole = self._whole_wait(wait)
+        path = join_path(V2_TASKS_PATH, task_id, TASK_REPLIES, reply_id)
+        # A deadline already reached: _exchange returns a transient failure as it is.
+        reply = self._exchange("GET", f"{path}?wait={whole}", deadline=self._clock())
+        if isinstance(reply, ErrorDetail):
+            return reply
+        status, body = reply
+        if status == 404:
+            problem = self.capabilities()
+            if problem is not None:
+                return problem
+        return receipt_read(task_id, reply_id, status, body)
+
+    def wait_receipt(
+        self,
+        task_id: str,
+        reply_id: str,
+        level: ReceiptLevel,
+        *,
+        max_wait_seconds: float = MAX_WAIT_SECONDS,
+    ) -> ReceiptWait:
+        """Read the reply's receipt until it shows *level* itself (never "a level at least
+        *level*"), until it can no longer show it (``not_delivered`` excludes every level
+        beyond ``accepted``) or until *max_wait_seconds* have passed (plan R2 sections 6.3,
+        7.4).
+
+        Each read waits on the host for what is left of the time, at most 25 s, and returns
+        once the receipt changes. A read that brings no change, or fails, is not repeated
+        within :data:`FOLLOW_PAUSE_SECONDS`. A transient failure is retried within the time;
+        any other ends it at once. Waiting never changes the reply."""
+        if not isinstance(level, ReceiptLevel):
+            raise ValueError("level must be a receipt level")
+        deadline = self._clock() + _seconds(max_wait_seconds, "max_wait_seconds")
+        last: ReplyReceipt | None = None
+        error: ErrorDetail | None = None
+        while True:
+            began = self._clock()
+            found = self.receipt(
+                task_id, reply_id, wait=min(max(deadline - began, 0.0), MAX_WAIT_SECONDS)
+            )
+            changed = False
+            if isinstance(found, ErrorDetail):
+                error = found
+                if found.code not in RETRYABLE_CODES:
+                    break
+            else:
+                error = None
+                changed = found != last
+                last = found
+                if found.has(level) or not found.admits(level):
+                    break
+            now = self._clock()
+            pause = 0.0 if changed else max(0.0, began + FOLLOW_PAUSE_SECONDS - now)
+            if now + pause >= deadline:
+                break
+            if pause > 0:
+                self._sleep(pause)
+        return ReceiptWait(
+            task_id=task_id,
+            reply_id=reply_id,
+            receipt=last,
+            reached=last is not None and last.has(level),
             error=error,
         )
 
@@ -491,6 +621,15 @@ class SessionClient:
             self._retries.forget(task_id)
         except RetryStoreError as exc:
             _LOG.warning("the retry record of task %s was kept: %s", task_id, exc)
+
+    def _whole_wait(self, wait: float) -> int:
+        """The host's wait for a read, as sent: whole seconds, at most 25 (D7) and at most the
+        request timeout less :data:`EVENTS_TIMEOUT_MARGIN_SECONDS`."""
+        ceiling = self._config.request_timeout_seconds - EVENTS_TIMEOUT_MARGIN_SECONDS
+        seconds = min(_seconds(wait, "wait"), MAX_WAIT_SECONDS, ceiling)
+        # Rounded to hundredths before it is rounded down: a wait taken just after its deadline
+        # was set (24.99998 s of 25) keeps its last whole second.
+        return max(0, math.floor(round(seconds, 2)))
 
     def _read(self, path: str) -> dict[str, Any] | ErrorDetail:
         reply = self._exchange("GET", path, deadline=None)
