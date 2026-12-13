@@ -22,6 +22,19 @@ transaction. The cursor is the executor instance's and epoch's: a changed one re
 its clock offset. A ``skill_loaded`` event that is not late becomes the task's worker
 statement, beside the launcher's labels and changing none of them (section 6.4).
 
+**Questions and replies** (section 6.3). A ``question`` stored for the first time becomes its
+row: ``open``, holding one of its task's question shares unless it is late. It is ``answered``
+once a reply to it is accepted, and holds no share once its reply's ``reply_acknowledged`` is
+ingested or its task settles. :meth:`EventLog.accept_reply` stores a reply with its ``reply``
+event (at most 65 KiB as stored) and its receipt at ``accepted``. The receipt events the
+executor relays (``reply_served``, ``reply_acknowledged``, ``reply_not_delivered``,
+``reply_redelivery_refused``) and the worker's ``reply_used`` raise the receipt's levels, or
+record a refusal beside them, in the transaction that appends them.
+:meth:`EventLog.forward_answered` records what the executor answered the reply's
+``deliver_reply``; :meth:`EventLog.import_reply` and :meth:`EventLog.merge_receipt` take what
+the executor's own receipt states (section 7.2). Levels only rise: each is recorded once, a
+level the executor established at the executor's time of it.
+
 **reports_state** (section 6.2 step 5). A stream is ``pending`` from its first event.
 :meth:`EventLog.judge` applies the step with what the executor states of the task's dispatch;
 a task with nothing to report is ``complete`` when it settles. ``complete`` and
@@ -31,7 +44,8 @@ a task with nothing to report is ``complete`` when it settles. ``complete`` and
 :meth:`EventLog.read` waits up to ``wait`` seconds (D7) on the log's condition, holding no read
 across the wait (D20). It returns at once when an actionable event is among the events, when
 the page is full, or when the task has settled and nothing more is pending. Readers are woken
-once an append commits, and re-check once a second besides.
+once an append commits, and re-check once a second besides. :meth:`EventLog.read_receipt`
+waits the same way for a reply's receipt to change.
 """
 
 from __future__ import annotations
@@ -53,8 +67,19 @@ from orbital_core.bridges.models.event_class import EventClass, ReservePart
 from orbital_core.bridges.models.event_kind import EventKind
 from orbital_core.bridges.models.event_origin import EventOrigin
 from orbital_core.bridges.models.event_page import EventPage
+from orbital_core.bridges.models.executor_command import DeliveryRefusal
+from orbital_core.bridges.models.launcher_command import CommandReceipt, ReceiptState
+from orbital_core.bridges.models.receipt_level import ReceiptLevel
+from orbital_core.bridges.models.reply_receipt import (
+    REPLY_EVENT_LIMIT,
+    ExecutorReplyReceipt,
+    Forwarding,
+    ForwardingState,
+    ReplyReceipt,
+    ReplyRequest,
+)
 from orbital_core.bridges.models.skill_installation import WORKER_SKILL
-from orbital_core.bridges.models.task_event import TaskEvent, content_sha256
+from orbital_core.bridges.models.task_event import PayloadTooLargeError, TaskEvent, content_sha256
 from orbital_core.bridges.models.task_record import (
     EventSummary,
     ReportsState,
@@ -70,6 +95,9 @@ from orbital_core.host.authority_store import (
     AuthorityStore,
     EventRow,
     EventStreamRow,
+    QuestionRow,
+    ReplyRow,
+    StorageUnavailableError,
     StreamCursor,
 )
 
@@ -92,6 +120,23 @@ COUNTS_FINAL = "counts_final"
 """The stream document's mark that the executor's counts were read after the task's termination
 was verified (:meth:`EventLog.judge`): they can no longer change, and no read follows."""
 
+QUESTION_OPEN = "open"
+QUESTION_ANSWERED = "answered"
+"""A question's row is ``open`` until a reply to it is accepted or imported, then ``answered``
+(section 6.3)."""
+
+RECEIPT_EVENT_KINDS = (
+    EventKind.REPLY_SERVED,
+    EventKind.REPLY_ACKNOWLEDGED,
+    EventKind.REPLY_NOT_DELIVERED,
+    EventKind.REPLY_REDELIVERY_REFUSED,
+    EventKind.REPLY_USED,
+)
+"""The events that change a reply's receipt once stored: the executor's receipts and the
+worker's statement of use (section 6.3)."""
+
+_CONFLICT = "the executor holds this reply id bound to other fields"
+
 # The causes the host's own messages name in parentheses (``not_started (host_restarted)``,
 # ``... (extension_not_propagated)``), which ``task_settled`` gives as its reason.
 _NAMED_CAUSES = frozenset(
@@ -111,6 +156,13 @@ class EventConflictError(Exception):
 
 class EventCursorError(ValueError):
     """A read's cursor is past the task's latest event (``400 invalid_request``)."""
+
+
+class ReplyConflictError(Exception):
+    """The reply id is bound to another engagement, task, question or body: by an event of that
+    id, or by the executor's receipt (``409 reply_id_conflict``, D19)."""
+
+    code = ErrorCode.REPLY_ID_CONFLICT
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,13 +410,16 @@ class EventLog:
         event_id: str | None = None,
         received_at: datetime | None = None,
         executor_seq: int | None = None,
+        max_bytes: int | None = None,
     ) -> Appended:
         """Store one event of *task*, in the caller's transaction or in one of its own.
 
         *event_id* is the origin's; a host event chooses its own here. *received_at* and
-        *executor_seq* are the executor's receipt of a worker or executor event. Raises
+        *executor_seq* are the executor's receipt of a worker or executor event. *max_bytes*
+        bounds the event as stored, envelope included (a reply's 65 KiB, section 6.6). Raises
         :class:`EventConflictError` when the id names another task's event or another
-        content, and ``ValueError`` when the event is not valid for its kind."""
+        content, :class:`PayloadTooLargeError` past *max_bytes*, and ``ValueError`` when the
+        event is not valid for its kind; nothing is stored then."""
         chosen = new_id() if event_id is None else event_id
         digest = content_sha256(kind, payload)
         store = self._store
@@ -395,6 +450,11 @@ class EventLog:
             )
             part = None if late else kind.part
             size = event.logical_bytes
+            if max_bytes is not None and size > max_bytes:
+                raise PayloadTooLargeError(
+                    f"a {kind.value} event is at most {max_bytes} bytes as stored, envelope "
+                    f"included; this one would be {size}"
+                )
             store.insert_event(
                 EventRow(
                     task_id=task.task_id,
@@ -441,6 +501,9 @@ class EventLog:
             self.append(task, EventKind.SKILL_EVIDENCE, evidence_payload(task))
         if task.is_settled and (previous is None or not previous.is_settled):
             self.append(task, EventKind.TASK_SETTLED, settled_payload(task))
+            for question in self._store.questions_holding(task.task_id):
+                # A question holds its share until its reply is acknowledged or its task ends.
+                self._store.update_question(replace(question, holds_share=False))
             if not reports_expected(task):
                 self._finish(task.task_id, ReportsState.COMPLETE, None, NOTHING_REPORTED)
 
@@ -541,6 +604,10 @@ class EventLog:
             return False
         if appended.created and event.kind is EventKind.SKILL_LOADED and not appended.event.late:
             self._record_statement(task, appended.event)
+        if appended.created and event.kind is EventKind.QUESTION:
+            self._store_question(appended.event)
+        if appended.created and event.kind in RECEIPT_EVENT_KINDS:
+            self._receipt_event(appended.event)
         return True
 
     def _record_statement(self, task: TaskRecord, event: TaskEvent) -> None:
@@ -568,6 +635,355 @@ class EventLog:
             self._store.put_event_stream(
                 replace(stream, document={**stream.document, "clock": dict(clock)})
             )
+
+    # --- questions and replies ------------------------------------------------------------
+
+    def _store_question(self, event: TaskEvent) -> None:
+        """A ``question`` stored for the first time becomes its row (section 6.3): ``open``,
+        holding one of its task's question shares unless it is late. A reply the host already
+        holds for it (imported after a restore, before the question was ingested again) makes
+        it ``answered``, holding no share once that reply was acknowledged."""
+        store = self._store
+        reply = store.reply_to(event.event_id)
+        acknowledged = reply is not None and ReplyReceipt.from_dict(reply.document).has(
+            ReceiptLevel.ACKNOWLEDGED
+        )
+        store.insert_question(
+            QuestionRow(
+                event_id=event.event_id,
+                task_id=event.task_id,
+                seq=event.seq,
+                state=QUESTION_OPEN if reply is None else QUESTION_ANSWERED,
+                holds_share=not event.late and not acknowledged,
+                document={},
+            )
+        )
+
+    def _receipt_event(self, event: TaskEvent) -> None:
+        """A receipt event just stored (:data:`RECEIPT_EVENT_KINDS`), applied to its reply's
+        receipt in the same transaction; once the receipt has ``acknowledged``, the question's
+        share is released (an acknowledgement of another digest is a refusal and releases
+        nothing). One naming a reply the host does not hold for its task stays an event only,
+        which an import of that reply applies (:meth:`import_reply`)."""
+        store = self._store
+        reply_id = event.payload["reply_id"]
+        row = store.reply(reply_id)
+        if row is None or row.task_id != event.task_id:
+            LOG.info(
+                "event %s names reply %s, which the host does not hold for task %s",
+                event.event_id,
+                reply_id,
+                event.task_id,
+            )
+            return
+        receipt = _with_event(ReplyReceipt.from_dict(row.document), event, self._clock())
+        self._put_receipt(row, receipt)
+        if receipt.has(ReceiptLevel.ACKNOWLEDGED):
+            self._release_share(row.question_event_id)
+
+    def _release_share(self, question_event_id: str) -> None:
+        question = self._store.question(question_event_id)
+        if question is not None and question.holds_share:
+            self._store.update_question(replace(question, holds_share=False))
+
+    def accept_reply(
+        self, task: TaskRecord, request: ReplyRequest, engagement_id: str, command_id: str
+    ) -> tuple[TaskEvent, ReplyReceipt]:
+        """Accept *request* for *task* (section 6.3), in the caller's transaction: its ``reply``
+        event, whose id is the reply id, at most :data:`REPLY_EVENT_LIMIT` bytes as stored; its
+        row with its body and its receipt at ``accepted``, the forward carried by *command_id*
+        not yet confirmed; its question ``answered``. The caller has applied the closure rules
+        and recorded the ``deliver_reply``. Raises :class:`PayloadTooLargeError` for an event
+        over its bound and :class:`ReplyConflictError` when the reply id names another event;
+        nothing is stored then."""
+        store = self._store
+        payload = {
+            "question_event_id": request.question_event_id,
+            "reply_id": request.reply_id,
+            "body": request.body,
+            "body_sha256": request.body_sha256,
+        }
+        with store.transaction():
+            try:
+                appended = self.append(
+                    task,
+                    EventKind.REPLY,
+                    payload,
+                    event_id=request.reply_id,
+                    max_bytes=REPLY_EVENT_LIMIT,
+                )
+            except EventConflictError:
+                raise ReplyConflictError(
+                    f"The reply id {request.reply_id} already names another event."
+                ) from None
+            event = appended.event
+            receipt = ReplyReceipt(
+                reply_id=request.reply_id,
+                task_id=task.task_id,
+                engagement_id=engagement_id,
+                question_event_id=request.question_event_id,
+                body_sha256=request.body_sha256,
+                body_bytes=request.body_bytes,
+                levels={ReceiptLevel.ACCEPTED: {"at": format_time(event.at)}},
+                forwarding=Forwarding(ForwardingState.UNCONFIRMED, command_id),
+            )
+            store.insert_reply(
+                ReplyRow(
+                    reply_id=request.reply_id,
+                    engagement_id=engagement_id,
+                    task_id=task.task_id,
+                    question_event_id=request.question_event_id,
+                    event_id=event.event_id,
+                    body_sha256=request.body_sha256,
+                    body_bytes=request.body_bytes,
+                    level=receipt.level.value,
+                    accepted_at=event.at,
+                    body=request.body,
+                    document=receipt.to_dict(),
+                )
+            )
+            question = store.question(request.question_event_id)
+            if question is not None:
+                store.update_question(replace(question, state=QUESTION_ANSWERED))
+            store.after_commit(self._wake)
+        return event, receipt
+
+    def forward_answered(self, reply_id: str, answer: CommandReceipt) -> ReplyReceipt | None:
+        """Record what the executor answered the reply's ``deliver_reply`` (sections 6.2, 6.3),
+        once, in one transaction with what it implies. ``applied``: the forward confirmed,
+        ``reply_forwarded`` appended and ``forwarded`` recorded at the executor's
+        ``stored_at``, with the served count its receipt states. ``history_unknown``: the
+        reply's outcome is unknown. Any other answer, or a receipt bound to other fields (a
+        conflict, never a match): the forward refused with its reason; a
+        ``reply_redelivery_refused`` imports the stronger facts of the executor's receipt, and
+        a ``reply_id_conflict`` is recorded beside the levels. An answer ``applying``, or one
+        to a forward already decided, changes nothing; ``None`` for a reply the host does not
+        hold."""
+        store = self._store
+        with store.transaction():
+            row = store.reply(reply_id)
+            if row is None:
+                return None
+            receipt = ReplyReceipt.from_dict(row.document)
+            if (
+                receipt.forwarding.state is not ForwardingState.UNCONFIRMED
+                or answer.state is ReceiptState.APPLYING
+            ):
+                return receipt
+            now = self._clock()
+            executor = _carried_receipt(answer.detail)
+            conflict = executor is not None and executor.bound != _bound(receipt)
+            if answer.state is ReceiptState.APPLIED and not conflict:
+                task = store.task(row.task_id)
+                if task is not None:
+                    self.append(task, EventKind.REPLY_FORWARDED, {"reply_id": reply_id})
+                stored_at = now if executor is None else executor.stored_at
+                confirmed = Forwarding(ForwardingState.CONFIRMED, answer.command_id, None, now)
+                receipt = replace(receipt, forwarding=confirmed).with_level(
+                    ReceiptLevel.FORWARDED, {"at": format_time(stored_at)}
+                )
+                if executor is not None:
+                    receipt = receipt.with_served_count(executor.served_count, now)
+            else:
+                reason = (
+                    DeliveryRefusal.REPLY_ID_CONFLICT.value
+                    if conflict
+                    else answer.reason or answer.state.value
+                )
+                state = (
+                    ForwardingState.UNKNOWN
+                    if reason == DeliveryRefusal.HISTORY_UNKNOWN.value
+                    else ForwardingState.REFUSED
+                )
+                forwarding = Forwarding(state, answer.command_id, reason, now)
+                receipt = replace(receipt, forwarding=forwarding)
+                if reason == DeliveryRefusal.REPLY_ID_CONFLICT.value:
+                    receipt = receipt.with_refusal("reply_id_conflict", _CONFLICT, now)
+                elif reason == DeliveryRefusal.REDELIVERY_REFUSED.value and executor is not None:
+                    receipt = _with_executor_receipt(receipt, executor, now)
+                    if receipt.has(ReceiptLevel.ACKNOWLEDGED):
+                        self._release_share(row.question_event_id)
+            self._put_receipt(row, receipt)
+            return receipt
+
+    def forward_unknown(self, reply_id: str, command_id: str, reason: str) -> ReplyReceipt | None:
+        """Record that the reply's forward can no longer be learned (sections 6.2, 6.3): the
+        executor has no record of its command and is not the incarnation and epoch it was
+        recorded under, so the absence proves nothing; the reply's outcome is unknown and the
+        forward is never sent again. A forward already decided is left as it is; ``None`` for
+        a reply the host does not hold."""
+        store = self._store
+        with store.transaction():
+            row = store.reply(reply_id)
+            if row is None:
+                return None
+            receipt = ReplyReceipt.from_dict(row.document)
+            if receipt.forwarding.state is not ForwardingState.UNCONFIRMED:
+                return receipt
+            unknown = Forwarding(ForwardingState.UNKNOWN, command_id, reason, self._clock())
+            receipt = replace(receipt, forwarding=unknown)
+            self._put_receipt(row, receipt)
+            return receipt
+
+    def import_reply(
+        self,
+        task: TaskRecord,
+        request: ReplyRequest,
+        engagement_id: str,
+        executor: ExecutorReplyReceipt,
+    ) -> ReplyReceipt:
+        """Import the executor's receipt for *request*, a reply the host does not hold
+        (sections 6.3, 7.2): the reply's row, bound to the request's fields, with its body;
+        ``accepted`` at the import's time and what the receipt states (``forwarded`` at its
+        ``stored_at``, ``served``, ``acknowledged``), the receipt kept in ``imported``, the
+        forward ``confirmed`` with no command of this host's (``forwards`` 0). The task's
+        receipt events already stored for the reply apply as they would have; its question,
+        when the host holds it, becomes ``answered``. No event is appended: this is evidence
+        about a reply whose events the host's store lost. The caller has found no other reply
+        to the question. Raises :class:`ReplyConflictError` when the receipt is bound to other
+        fields or the host holds the reply id."""
+        bound = (
+            engagement_id,
+            task.task_id,
+            request.question_event_id,
+            request.reply_id,
+            request.body_sha256,
+            request.body_bytes,
+        )
+        if executor.bound != bound:
+            raise ReplyConflictError(
+                f"The executor holds reply {request.reply_id} bound to another engagement, "
+                "task, question or body."
+            )
+        store = self._store
+        with store.transaction():
+            if store.reply(request.reply_id) is not None:
+                raise ReplyConflictError(f"The host already holds reply {request.reply_id}.")
+            now = self._clock()
+            receipt = ReplyReceipt(
+                reply_id=request.reply_id,
+                task_id=task.task_id,
+                engagement_id=engagement_id,
+                question_event_id=request.question_event_id,
+                body_sha256=request.body_sha256,
+                body_bytes=request.body_bytes,
+                levels={ReceiptLevel.ACCEPTED: {"at": format_time(now)}},
+                forwarding=Forwarding(ForwardingState.CONFIRMED, None, None, now),
+                forwards=0,
+            )
+            receipt = _with_executor_receipt(receipt, executor, now)
+            kinds = tuple(kind.value for kind in RECEIPT_EVENT_KINDS)
+            for stored in store.events_of(task.task_id, kinds):
+                event = TaskEvent.from_dict(stored.document)
+                if event.payload.get("reply_id") == request.reply_id:
+                    receipt = _with_event(receipt, event, now)
+            store.insert_reply(
+                ReplyRow(
+                    reply_id=request.reply_id,
+                    engagement_id=engagement_id,
+                    task_id=task.task_id,
+                    question_event_id=request.question_event_id,
+                    event_id=request.reply_id,
+                    body_sha256=request.body_sha256,
+                    body_bytes=request.body_bytes,
+                    level=receipt.level.value,
+                    accepted_at=now,
+                    body=request.body,
+                    document=receipt.to_dict(),
+                )
+            )
+            question = store.question(request.question_event_id)
+            if question is not None:
+                held = question.holds_share and not receipt.has(ReceiptLevel.ACKNOWLEDGED)
+                store.update_question(replace(question, state=QUESTION_ANSWERED, holds_share=held))
+            store.after_commit(self._wake)
+        return receipt
+
+    def merge_receipt(self, reply_id: str, executor: ExecutorReplyReceipt) -> ReplyReceipt | None:
+        """The host's receipt for *reply_id* with the stronger facts the executor's receipt
+        states (section 6.3: a duplicate returns the strongest durable facts about the
+        original), kept in ``imported`` when it adds any. A receipt bound to other fields is a
+        conflict, never a match: it is recorded once beside the levels and adds nothing. The
+        forward's state is the forwarder's to learn, by the command's id. ``None`` for a reply
+        the host does not hold."""
+        store = self._store
+        with store.transaction():
+            row = store.reply(reply_id)
+            if row is None:
+                return None
+            receipt = ReplyReceipt.from_dict(row.document)
+            now = self._clock()
+            if executor.bound != _bound(receipt):
+                kinds = {refusal["kind"] for refusal in receipt.refusals}
+                if "reply_id_conflict" not in kinds:
+                    receipt = receipt.with_refusal("reply_id_conflict", _CONFLICT, now)
+            else:
+                receipt = _with_executor_receipt(receipt, executor, now)
+                if receipt.has(ReceiptLevel.ACKNOWLEDGED):
+                    self._release_share(row.question_event_id)
+            self._put_receipt(row, receipt)
+            return receipt
+
+    def _put_receipt(self, row: ReplyRow, receipt: ReplyReceipt) -> None:
+        """Store *receipt* as *row*'s, with its level, waking the receipt's readers once the
+        write commits; an unchanged receipt is not written."""
+        document = receipt.to_dict()
+        if document == row.document:
+            return
+        self._store.update_reply(replace(row, level=receipt.level.value, document=document))
+        self._store.after_commit(self._wake)
+
+    def reply_receipt(self, task_id: str, reply_id: str) -> ReplyReceipt | None:
+        """*task_id*'s receipt for *reply_id*; ``None`` when the host holds no such reply for
+        that task (section 7.1)."""
+        row = self._store.reply(reply_id)
+        if row is None or row.task_id != task_id:
+            return None
+        return ReplyReceipt.from_dict(row.document)
+
+    def read_receipt(self, task_id: str, reply_id: str, *, wait: float) -> ReplyReceipt | None:
+        """:meth:`reply_receipt`, waiting up to *wait* seconds for the receipt to change from
+        what it was when the read began (section 7.1); like :meth:`read`, no read is held
+        across the wait."""
+        deadline = self._monotonic() + max(0.0, wait)
+        first: dict[str, Any] | None = None
+        while True:
+            with self._condition:
+                version = self._version
+            receipt = self.reply_receipt(task_id, reply_id)
+            if receipt is None or wait <= 0:
+                return receipt
+            current = receipt.to_dict()
+            if first is None:
+                first = current
+            elif current != first:
+                return receipt
+            with self._condition:
+                remaining = deadline - self._monotonic()
+                if remaining <= 0 or self._closed:
+                    return receipt
+                if self._version == version:
+                    self._condition.wait(min(remaining, RECHECK_SECONDS))
+
+    def note_served(self, page: EventPage) -> None:
+        """Record when the coordinator was first served each question on *page*
+        (``served_to_coordinator_at``, section 6.3), in a transaction of its own: the agent
+        gateway's reads call this, the operator's do not. A store that cannot be written loses
+        the note, never the read."""
+        questions = [event for event in page.events if event.kind is EventKind.QUESTION]
+        if not questions:
+            return
+        store = self._store
+        now = format_time(self._clock())
+        try:
+            with store.transaction():
+                for event in questions:
+                    row = store.question(event.event_id)
+                    if row is not None and "served_to_coordinator_at" not in row.document:
+                        document = {**row.document, "served_to_coordinator_at": now}
+                        store.update_question(replace(row, document=document))
+        except StorageUnavailableError as exc:
+            LOG.warning("a question's first serve to the coordinator was not recorded: %s", exc)
 
     # --- reports_state --------------------------------------------------------------------
 
@@ -823,6 +1239,82 @@ def _executor_counts(reports: Mapping[str, Any]) -> dict[str, Any]:
             EventClass.PROGRESS.value: _count(final.get("progress_seq")),
         }
     return counts
+
+
+def _with_event(receipt: ReplyReceipt, event: TaskEvent, now: datetime) -> ReplyReceipt:
+    """*receipt* with what *event* establishes (section 6.3), at the executor's time of it:
+    ``served`` and its count, ``acknowledged`` (a digest other than the reply's is recorded as
+    a refusal, never as the level), ``not_delivered``, ``used``; a redelivery refusal is
+    recorded beside the levels."""
+    payload = event.payload
+    at = event.received_at or event.at
+    stamp = format_time(at)
+    kind = event.kind
+    if kind is EventKind.REPLY_SERVED:
+        count = int(payload["count"])
+        served = receipt.with_level(ReceiptLevel.SERVED, {"at": stamp, "count": count})
+        return served.with_served_count(count, now)
+    if kind is EventKind.REPLY_ACKNOWLEDGED:
+        sha256 = str(payload["sha256"])
+        if sha256 != receipt.body_sha256:
+            return receipt.with_refusal("digest_mismatch", f"acknowledged with {sha256}", at)
+        return receipt.with_level(ReceiptLevel.ACKNOWLEDGED, {"at": stamp, "sha256": sha256})
+    if kind is EventKind.REPLY_NOT_DELIVERED:
+        record = {"at": stamp, "reason": payload["reason"]}
+        return receipt.with_level(ReceiptLevel.NOT_DELIVERED, record)
+    if kind is EventKind.REPLY_REDELIVERY_REFUSED:
+        return receipt.with_refusal("reply_redelivery_refused", str(payload["reason"]), at)
+    if kind is EventKind.REPLY_USED:
+        record = {"at": stamp, "event_id": event.event_id, "summary": payload["summary"]}
+        return receipt.with_level(ReceiptLevel.USED, record)
+    return receipt
+
+
+def _with_executor_receipt(
+    receipt: ReplyReceipt, executor: ExecutorReplyReceipt, now: datetime
+) -> ReplyReceipt:
+    """*receipt* with what the executor's receipt states (sections 6.3, 7.2): ``forwarded`` at
+    its ``stored_at``, ``served`` at its first serve, ``acknowledged`` with its digest, and its
+    served count, learned *now*; kept in ``imported`` when it adds anything. A level already
+    recorded keeps its own record: levels only rise."""
+    merged = receipt.with_level(ReceiptLevel.FORWARDED, {"at": format_time(executor.stored_at)})
+    if executor.first_served_at is not None:
+        served = {"at": format_time(executor.first_served_at), "count": executor.served_count}
+        merged = merged.with_level(ReceiptLevel.SERVED, served)
+    if executor.acknowledged_at is not None and executor.acknowledged_sha256 is not None:
+        acknowledged = {
+            "at": format_time(executor.acknowledged_at),
+            "sha256": executor.acknowledged_sha256,
+        }
+        merged = merged.with_level(ReceiptLevel.ACKNOWLEDGED, acknowledged)
+    merged = merged.with_served_count(executor.served_count, now)
+    if merged == receipt:
+        return receipt
+    return replace(merged, imported={"at": format_time(now), "receipt": executor.to_dict()})
+
+
+def _carried_receipt(detail: Mapping[str, Any]) -> ExecutorReplyReceipt | None:
+    """The executor's reply receipt a command's answer carries (section 7.2), when valid."""
+    document = detail.get("receipt")
+    if document is None:
+        return None
+    try:
+        return ExecutorReplyReceipt.from_dict(document)
+    except ValueError as exc:
+        LOG.warning("the executor's answer carries an invalid reply receipt (%s); ignored", exc)
+        return None
+
+
+def _bound(receipt: ReplyReceipt) -> tuple[str, str, str, str, str, int]:
+    """What a reply is bound to (D19), in :attr:`ExecutorReplyReceipt.bound`'s order."""
+    return (
+        receipt.engagement_id,
+        receipt.task_id,
+        receipt.question_event_id,
+        receipt.reply_id,
+        receipt.body_sha256,
+        receipt.body_bytes,
+    )
 
 
 def _reports_state(task: TaskRecord, stream: EventStreamRow | None) -> ReportsState:
