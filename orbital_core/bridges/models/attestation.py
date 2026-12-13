@@ -42,8 +42,9 @@ VALUELESS_OPTIONS = EXCLUDED_FLAGS | {"--print-delimiter", "--no-worker-reports"
 SUBCOMMANDS: Mapping[str, frozenset[str]] = {
     "propose": frozenset({"create", "switch", "status", "withdraw"}),
 }
+# R2 adds ``reply`` (R2 section 6.3): a reply to a worker's question acts for thread C.
 MUTATING_OPERATIONS = frozenset(
-    {"delegate", "propose create", "propose switch", "propose withdraw"}
+    {"delegate", "propose create", "propose switch", "propose withdraw", "reply"}
 )
 MAX_VALIDITY = timedelta(hours=1)
 VALIDITY_AFTER_OUTPUT = timedelta(seconds=10)
