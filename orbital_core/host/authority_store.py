@@ -16,7 +16,9 @@ R2 adds each task's events and their streams (R2 sections 6.1 and 6.2), whose ru
 task observer in the same transaction, with the task's previous record and the new one, so every
 path that stores a task stores the lifecycle events it implies with it; and
 :meth:`AuthorityStore.after_commit` runs a callback once the transaction has committed, since a
-reader woken earlier could not yet see what it waits for.
+reader woken earlier could not yet see what it waits for. A task's questions and the replies to
+them (R2 section 6.3) are rows of their own beside its events, keyed by the question's event id
+and by the reply id; a reply's receipt is its row's document.
 """
 
 from __future__ import annotations
@@ -40,7 +42,13 @@ from orbital_core.bridges.models.selection_transition import SelectionTransition
 from orbital_core.bridges.models.session_request import SessionRequest
 from orbital_core.bridges.models.skill_installation import SkillAgent, SkillInstallation
 from orbital_core.bridges.models.task_record import TaskRecord, TerminationState
-from orbital_core.bridges.models.utils import format_time, new_id, parse_time, utc_now
+from orbital_core.bridges.models.utils import (
+    encode_text,
+    format_time,
+    new_id,
+    parse_time,
+    utc_now,
+)
 from orbital_core.host.store_schema import migrate
 
 LINKS = ("launcher", "executor", "relay")
@@ -249,6 +257,45 @@ class StreamCursor:
     updated_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class QuestionRow:
+    """A worker's question (R2 sections 6.3 and 6.6), stored with its ``question`` event:
+    ``open`` until a reply to it is accepted, then ``answered``. It holds one of its task's
+    question shares (*holds_share*) until its reply's acknowledgement is ingested or the task
+    settles. *document* keeps what the host learns of it (``served_to_coordinator_at``)."""
+
+    event_id: str
+    task_id: str
+    seq: int
+    state: str
+    holds_share: bool
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyRow:
+    """A reply (R2 sections 6.3, D9, D19), bound at its acceptance to the engagement, the
+    task, the question, its id and its body's digest and size. *level* is the highest level
+    its receipt reached; *body* is kept until compaction; *document* is the receipt."""
+
+    reply_id: str
+    engagement_id: str
+    task_id: str
+    question_event_id: str
+    event_id: str
+    body_sha256: str
+    body_bytes: int
+    level: str
+    accepted_at: datetime
+    body: str | None
+    document: dict[str, Any]
+
+
+_QUESTION_COLUMNS = "event_id, task_id, seq, state, holds_share, document"
+_REPLY_COLUMNS = (
+    "reply_id, engagement_id, task_id, question_event_id, event_id, body_sha256, body_bytes, "
+    "level, accepted_at, body, document"
+)
 _EVENT_COLUMNS = (
     "task_id, seq, event_id, kind, class, part, executor_seq, ingested_at, late, compacted, "
     "content_sha256, logical_bytes, document"
@@ -316,6 +363,46 @@ def _event_row(row: Any) -> EventRow:
         logical_bytes=int(row[11]),
         document=_load(row[12]),
     )
+
+
+def _question_row(row: Any) -> QuestionRow:
+    return QuestionRow(
+        event_id=row[0],
+        task_id=row[1],
+        seq=int(row[2]),
+        state=row[3],
+        holds_share=bool(row[4]),
+        document=_load(row[5]),
+    )
+
+
+def _reply_row(row: Any) -> ReplyRow:
+    return ReplyRow(
+        reply_id=row[0],
+        engagement_id=row[1],
+        task_id=row[2],
+        question_event_id=row[3],
+        event_id=row[4],
+        body_sha256=row[5],
+        body_bytes=int(row[6]),
+        level=row[7],
+        accepted_at=_required_time(row[8]),
+        body=_body(row[9]),
+        document=_load(row[10]),
+    )
+
+
+def _body(value: object) -> str | None:
+    """A reply's body as stored: its UTF-8 bytes, or none once compacted."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    return str(value)
+
+
+def _blob(body: str | None) -> bytes | None:
+    return None if body is None else encode_text(body)
 
 
 def _stream_row(row: Any) -> EventStreamRow:
@@ -916,13 +1003,15 @@ class AuthorityStore:
         """Insert or update a task. *prompt* is stored with a new task only: the host keeps
         the text until the dispatch has it (:meth:`clear_task_prompt`), never in a log. The task
         observer, when one is installed, is then called in the same transaction with the task's
-        previous record (``None`` for a new task) and this one."""
+        previous record (``None`` for a new task) and this one. A follow-up's ``follow_up_of``
+        is written with the new task and never changed (R2 section 6.3)."""
         observer = self._task_observer
         previous = None if observer is None else self.task(task.task_id)
         self._execute(
             "INSERT INTO tasks (task_id, engagement_id, origin, payload_sha256, status, "
-            "dispatch_state, accepted_at, settled_at, response_pruned, prompt, document) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (task_id) DO UPDATE SET "
+            "dispatch_state, accepted_at, settled_at, response_pruned, prompt, follow_up_of, "
+            "document) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (task_id) DO UPDATE SET "
             "status = excluded.status, dispatch_state = excluded.dispatch_state, "
             "settled_at = excluded.settled_at, response_pruned = excluded.response_pruned, "
             "document = excluded.document",
@@ -937,6 +1026,7 @@ class AuthorityStore:
                 None if task.settled_at is None else format_time(task.settled_at),
                 int(task.response_pruned),
                 prompt,
+                task.follow_up_of,
                 _dump(task.to_dict()),
             ),
         )
@@ -1299,6 +1389,15 @@ class AuthorityStore:
         )
         return row is not None
 
+    def events_of(self, task_id: str, kinds: tuple[str, ...]) -> list[EventRow]:
+        """*task_id*'s events of *kinds*, in ``seq`` order."""
+        if not kinds:
+            return []
+        marks = ", ".join("?" for _ in kinds)
+        return self._events(
+            f"WHERE task_id = ? AND kind IN ({marks}) ORDER BY seq", (task_id, *kinds)
+        )
+
     def _events(self, clause: str, parameters: tuple[Any, ...]) -> list[EventRow]:
         rows = self._all(
             f"SELECT {_EVENT_COLUMNS} FROM events {clause}",  # noqa: S608 - the columns and the clause are constants of this module
@@ -1374,6 +1473,94 @@ class AuthorityStore:
                 format_time(cursor.updated_at),
             ),
         )
+
+    # --- questions and replies (R2 sections 6.3 and 6.6) ---------------------------------
+
+    def insert_question(self, question: QuestionRow) -> None:
+        """Store a question with its event; one already stored is kept as it is."""
+        self._execute(
+            f"INSERT INTO questions ({_QUESTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?) "  # noqa: S608 - the columns are a constant of this module
+            "ON CONFLICT (event_id) DO NOTHING",
+            (
+                question.event_id,
+                question.task_id,
+                question.seq,
+                question.state,
+                int(question.holds_share),
+                _dump(question.document),
+            ),
+        )
+
+    def update_question(self, question: QuestionRow) -> None:
+        """Store a question's state, its share and its document."""
+        self._execute(
+            "UPDATE questions SET state = ?, holds_share = ?, document = ? WHERE event_id = ?",
+            (
+                question.state,
+                int(question.holds_share),
+                _dump(question.document),
+                question.event_id,
+            ),
+        )
+
+    def question(self, event_id: str) -> QuestionRow | None:
+        rows = self._questions("WHERE event_id = ?", (event_id,))
+        return rows[0] if rows else None
+
+    def questions_holding(self, task_id: str) -> list[QuestionRow]:
+        """*task_id*'s questions that still hold a share, in the order they were asked."""
+        return self._questions("WHERE task_id = ? AND holds_share = 1 ORDER BY seq", (task_id,))
+
+    def _questions(self, clause: str, parameters: tuple[Any, ...]) -> list[QuestionRow]:
+        rows = self._all(
+            f"SELECT {_QUESTION_COLUMNS} FROM questions {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_question_row(row) for row in rows]
+
+    def insert_reply(self, reply: ReplyRow) -> None:
+        """Store a reply: its id, its question and its event id are each unique (one reply per
+        question, D9)."""
+        self._execute(
+            f"INSERT INTO replies ({_REPLY_COLUMNS}) "  # noqa: S608 - the columns are a constant of this module
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                reply.reply_id,
+                reply.engagement_id,
+                reply.task_id,
+                reply.question_event_id,
+                reply.event_id,
+                reply.body_sha256,
+                reply.body_bytes,
+                reply.level,
+                format_time(reply.accepted_at),
+                _blob(reply.body),
+                _dump(reply.document),
+            ),
+        )
+
+    def update_reply(self, reply: ReplyRow) -> None:
+        """Store a reply's level, body and receipt; what binds it never changes."""
+        self._execute(
+            "UPDATE replies SET level = ?, body = ?, document = ? WHERE reply_id = ?",
+            (reply.level, _blob(reply.body), _dump(reply.document), reply.reply_id),
+        )
+
+    def reply(self, reply_id: str) -> ReplyRow | None:
+        rows = self._replies("WHERE reply_id = ?", (reply_id,))
+        return rows[0] if rows else None
+
+    def reply_to(self, question_event_id: str) -> ReplyRow | None:
+        """The reply accepted for a question, if any (one per question, D9)."""
+        rows = self._replies("WHERE question_event_id = ?", (question_event_id,))
+        return rows[0] if rows else None
+
+    def _replies(self, clause: str, parameters: tuple[Any, ...]) -> list[ReplyRow]:
+        rows = self._all(
+            f"SELECT {_REPLY_COLUMNS} FROM replies {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_reply_row(row) for row in rows]
 
     # --- links and commands --------------------------------------------------------------
 
