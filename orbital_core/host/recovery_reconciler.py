@@ -26,7 +26,9 @@ restart left unsettled is reconciled from the launcher's record, never replayed.
     (a restored host store, row 6); each opens one ``integrity_failure`` hold, which blocks
     everything until you resolve it, with the component's facts kept in the timeline. After a
     detected restore of the host store a superseded decision never returns to ``pending``
-    (section 6.6): its request closes ``unknown`` and the attempt's ids are retired.
+    (section 6.6): its request closes ``unknown`` and the attempt's ids are retired; and a
+    reply to a task accepted before this start, whose id neither the host nor the executor
+    holds, is refused ``reply_outcome_unknown`` (R2 section 6.3).
 """
 
 from __future__ import annotations
@@ -378,6 +380,12 @@ class ReconcilingAuthority(SessionAuthority):
     def restore_detected(self) -> bool:
         """Whether a restore of the host's store was detected since this start (row 6)."""
         return self._restore_detected
+
+    def _reply_may_be_lost(self, task: TaskRecord) -> bool:
+        """R2 section 6.3: once a restore of the host's store was detected, a reply to a task
+        accepted before this start may have been recorded and lost with it; a task accepted
+        since keeps every reply it was sent."""
+        return self._restore_detected and task.accepted_at < self._started_at
 
     # --- record integrity (section 8.6) -------------------------------------------------
 
