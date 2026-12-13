@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.reply_receipt import ReplyAck, ReplyFetch
 from orbital_core.bridges.reports.capability_registry import (
     Admission,
     CapabilityRegistry,
@@ -63,9 +64,9 @@ revision, effective deadline and seconds left; ``None`` when this process does n
 
 
 class WorkerService:
-    """The executor's side of the worker socket: capabilities and admission
+    """The executor's side of the worker socket: capabilities, admission and replies
     (:class:`CapabilityRegistry`), anchors (:class:`PeerAttribution`), and the supervisor's
-    facts for ``whoami``."""
+    facts for ``whoami`` and for the seconds a fetch's dispatch has left."""
 
     def __init__(
         self,
@@ -85,6 +86,25 @@ class WorkerService:
 
     def report(self, token: str | None, speaker: Speaker, request: ReportRequest) -> Admission:
         return self._registry.submit(token, lambda: self.dispatch_of(speaker), request)
+
+    def fetch(self, token: str | None, speaker: Speaker, request: ReplyFetch) -> Admission:
+        return self._registry.fetch(
+            token, lambda: self.dispatch_of(speaker), request, self._remaining
+        )
+
+    def acknowledge(
+        self, token: str | None, speaker: Speaker, reply_id: str, request: ReplyAck
+    ) -> Admission:
+        return self._registry.acknowledge(
+            token, lambda: self.dispatch_of(speaker), reply_id, request
+        )
+
+    def _remaining(self, dispatch_id: str) -> int | None:
+        """The whole seconds the dispatch has left, as ``whoami`` gives them; ``None``
+        without a time bound."""
+        facts = self._facts(dispatch_id)
+        value = None if facts is None else facts.get("remaining_execution_seconds")
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
     def whoami(self, token: str | None, speaker: Speaker) -> Mapping[str, Any]:
         """The capability's task and time left (section 7.3), for a speaker of its own
