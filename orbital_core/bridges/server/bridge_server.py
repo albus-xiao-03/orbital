@@ -6,11 +6,13 @@ in the launch sandbox (section 5.7), and the host serves R1's routes (section 7.
 here is the executor of Claude Code's tool commands, one per worker sandbox user (D8):
 
 - ``/x1/`` for the host's executor link, under the executor key (:mod:`.request_handler`):
-  hello, the host's lease, the host's tool commands, their receipts and the executor's state;
+  hello, the host's lease, the host's tool commands, their receipts and the executor's state,
+  and from R2 the replies the host delivers (``deliver_reply``) and their receipts;
 - ``/e1/``, the exec service, under each dispatch's own tokens (:mod:`.exec_service`): the
   commands the launcher's exec client sends, and its control operations;
 - the worker socket (R2 sections 6.4, 7.3; :mod:`.worker_server`), where ``orbital-report``
-  reports for its task, under the task's capability and from a command of the task;
+  reports for its task and fetches and acknowledges the replies to its questions, under the
+  task's capability and from a command of the task;
 - a watch: the executor's clocks and time bound, each dispatch's deadline and leftover grace,
   each reporting window's cutoff, and the orphans it inherits as a subreaper.
 
@@ -59,7 +61,11 @@ from orbital_core.bridges.executor.utils.process_runner import (
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.event_class import EventClass
 from orbital_core.bridges.models.event_page import DEFAULT_PAGE_EVENTS
-from orbital_core.bridges.models.executor_command import ExecutorCommand, ExecutorCommandKind
+from orbital_core.bridges.models.executor_command import (
+    DeliverReply,
+    ExecutorCommand,
+    ExecutorCommandKind,
+)
 from orbital_core.bridges.models.launcher_command import (
     CommandReceipt,
     HostClockStamp,
@@ -261,7 +267,13 @@ class BridgeServer:
         self._report_store = report_store
         outbox = ReportOutbox(report_store)
         self._outbox = outbox
-        reports = CapabilityRegistry(outbox, config.report_bounds, cutoff=self._report_cutoff)
+        reports = CapabilityRegistry(
+            outbox,
+            config.report_bounds,
+            instance_id=registry.instance_id,
+            epoch=self.epoch,
+            cutoff=self._report_cutoff,
+        )
         self._reports = reports
         try:
             # Their tokens died with the process that held them.
@@ -676,11 +688,13 @@ class BridgeServer:
 
         Commands are applied one at a time; each one's effect (a dispatch's record, its tree)
         is written by the supervisor before its receipt is recorded and answered. A copy of a
-        command with other content is answered from the record, and the conflict recorded."""
+        command with other content is answered from the record, and the conflict recorded. The
+        record keeps a reply's digest and size, never its body (R2 section 6.6)."""
         try:
             command = ExecutorCommand.from_dict(document)
             envelope = command.to_dict()
             canonical_json(envelope)
+            recorded = command.recorded()
         except ValueError as exc:
             raise ExecutorRefusalError(
                 400, ErrorCode.INVALID_REQUEST, f"The command is invalid: {exc}."
@@ -690,7 +704,7 @@ class BridgeServer:
             self._observe(command.clock)
             existing = registry.command(command.command_id)
             if existing is not None:
-                if _content(existing.envelope) != _content(envelope):
+                if _content(existing.envelope) != _content(recorded):
                     self.log.warning(
                         "command %s was received again with other content; its record answers",
                         command.command_id,
@@ -710,7 +724,7 @@ class BridgeServer:
             else:
                 receipt = self._apply(command)
             with registry.transaction():
-                registry.insert_command(envelope, receipt.to_dict(), utc_now())
+                registry.insert_command(recorded, receipt.to_dict(), utc_now())
                 self._append(
                     "command",
                     detail={
@@ -736,10 +750,40 @@ class BridgeServer:
             state, reason, detail = supervisor.close_tools(command.payload)
         elif kind in (ExecutorCommandKind.DEADLINE_PREPARE, ExecutorCommandKind.DEADLINE_COMMIT):
             state, reason, detail = supervisor.extension_command(kind.value, command.payload)
-        else:
-            # deliver_reply is R2's (section 7.4).
+        elif kind is ExecutorCommandKind.DELIVER_REPLY:
+            return self._deliver_reply(command)
+        else:  # pragma: no cover - every kind is handled
             return _receipt(command, ReceiptState.REFUSED, "not_implemented", {"kind": kind.value})
         return _receipt(command, ReceiptState(state), reason, detail)
+
+    def _deliver_reply(self, command: ExecutorCommand) -> CommandReceipt:
+        """``deliver_reply`` (R2 sections 6.2, 7.2): judged and, while its task's window is
+        open, stored by the capability registry (:meth:`CapabilityRegistry.deliver`). A record
+        that fails refuses the command whole: nothing was applied and nothing is recorded, so
+        the host may send the same command again."""
+        try:
+            reply = DeliverReply.from_dict(command.payload)
+        except ValueError as exc:
+            return _receipt(command, ReceiptState.REFUSED, "invalid_payload", {"message": str(exc)})
+        try:
+            delivery = self.reports.deliver(command.command_id, reply)
+        except ReportStoreError as exc:
+            raise ExecutorStoreError(f"the reply could not be stored ({exc})") from exc
+        reason = None if delivery.reason is None else delivery.reason.value
+        return _receipt(command, delivery.state, reason, delivery.detail)
+
+    def reply_receipt(self, reply_id: str) -> dict[str, Any]:
+        """``GET /x1/replies/<reply_id>`` (R2 section 7.2): the executor's receipt for a
+        reply, never its body; ``404 reply_not_found`` when none is stored."""
+        try:
+            stored = self.reports.replies.find(reply_id)
+        except ReportStoreError as exc:
+            raise ExecutorStoreError(f"the reply could not be read ({exc})") from exc
+        if stored is None:
+            raise ExecutorRefusalError(
+                404, ErrorCode.REPLY_NOT_FOUND, f"No reply with id {reply_id} is stored."
+            )
+        return {"boot_ns": self._boot(), "receipt": stored.receipt().to_dict()}
 
     def command_status(self, command_id: str) -> dict[str, Any]:
         row = self._require_registry().command(command_id)
