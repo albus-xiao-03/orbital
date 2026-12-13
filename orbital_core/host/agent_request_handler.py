@@ -6,7 +6,9 @@ scheme. ``/v1/`` documents keep R1's exact shape: an error carries an R1 code (t
 record is R1's. ``/v2/`` errors add ``reason`` where a state refines the code. Codex proposes,
 reads and withdraws its requests here; no route here decides one. R2 adds the registration and
 the listing of Codex-side skill installations, and the read of a task's events, which may wait up
-to 25 s with no lock held; a task as read carries its events summary (R2 section 7.1).
+to 25 s with no lock held; a task as read carries its events summary (R2 section 7.1). Codex
+replies here to a worker's question and reads the reply's receipt, which may wait the same way
+(R2 sections 6.3 and 7.1).
 """
 
 from __future__ import annotations
@@ -20,7 +22,9 @@ from orbital_core.bridges.models.event_page import (
     MAX_WAIT_SECONDS,
     TASK_EVENTS,
 )
+from orbital_core.bridges.models.reply_receipt import TASK_REPLIES, ReplyRequest
 from orbital_core.bridges.models.skill_installation import SkillSubmission
+from orbital_core.bridges.models.task_event import PayloadTooLargeError
 from orbital_core.bridges.models.task_record import TaskRecord
 from orbital_core.bridges.models.task_request import TaskRequest
 from orbital_core.bridges.models.task_status import TaskStatus
@@ -128,11 +132,15 @@ class AgentRequestHandler(JsonRequestHandler):
             if len(task) == 2:
                 return Reply(200, self._events(request, task[0]))
             return Reply(200, authority.task_read(task[0]).to_dict())
+        if task is not None and len(task) in (2, 3) and task[1] == TASK_REPLIES:
+            return self._replies(request, task)
         return self._route_requests(request)
 
     def _events(self, request: Request, task_id: str) -> dict[str, Any]:
         """R2 section 7.1: a page of the task's events after ``after``, waiting up to ``wait``
-        seconds for an actionable event, a full page or the settled task's reports."""
+        seconds for an actionable event, a full page or the settled task's reports. It is the
+        coordinator's read: the host records when it first served each question on the page
+        (R2 section 6.3)."""
         return self.authority.events_document(
             task_id,
             after=request.query_int("after", 0, minimum=0, maximum=2**53),
@@ -140,7 +148,33 @@ class AgentRequestHandler(JsonRequestHandler):
                 "limit", DEFAULT_PAGE_EVENTS, minimum=1, maximum=MAX_PAGE_EVENTS
             ),
             wait=request.query_int("wait", 0, minimum=0, maximum=MAX_WAIT_SECONDS),
+            coordinator=True,
         )
+
+    def _replies(self, request: Request, segments: tuple[str, ...]) -> Reply:
+        """R2 sections 6.3 and 7.1: ``POST /v2/tasks/<id>/replies`` sends a reply to a worker's
+        question (``202`` accepted now, ``200`` the original's receipt); ``GET
+        /v2/tasks/<id>/replies/<reply_id>`` reads its receipt, waiting up to ``wait`` seconds
+        for it to change."""
+        task_id = _path_id(segments[0], "task")
+        if len(segments) == 2:
+            self.require_method(request, "POST")
+            try:
+                reply = ReplyRequest.from_dict(request.json())
+            except PayloadTooLargeError as exc:
+                raise RequestError.of(
+                    ErrorCode.PAYLOAD_TOO_LARGE, f"The reply is too large: {exc}.", task_id=task_id
+                ) from None
+            except ValueError as exc:
+                raise RequestError(
+                    400, ErrorCode.INVALID_REQUEST, f"Invalid reply: {exc}.", task_id=task_id
+                ) from None
+            status, document = self.authority.submit_reply(task_id, reply, request.key)
+            return Reply(status, document)
+        self.require_method(request, "GET")
+        reply_id = _path_id(segments[2], "reply")
+        wait = request.query_int("wait", 0, minimum=0, maximum=MAX_WAIT_SECONDS)
+        return Reply(200, self.authority.reply_document(task_id, reply_id, wait=wait))
 
     def _skill_installations(self, request: Request) -> Reply:
         """R2 section 7.1: register a Codex installation for the engagement (201 new, 200
@@ -247,6 +281,16 @@ class AgentRequestHandler(JsonRequestHandler):
                 task_id=task_id,
             )
         return _v1_record(record, 200)
+
+
+def _path_id(value: str, what: str) -> str:
+    if not is_task_id(value):
+        raise RequestError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            f"The {what} id in the path is not a canonical, lowercase UUID version 4.",
+        )
+    return value
 
 
 def _request_id(value: str) -> str:
