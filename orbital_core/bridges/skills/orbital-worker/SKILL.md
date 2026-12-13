@@ -11,7 +11,7 @@ ORBITAL skill identity: revision `{{ORBITAL_SKILL_REVISION}}`, install id `{{ORB
 
 This skill applies only to a task delegated to you through ORBITAL: a task whose brief starts with the line that invokes this skill. Nothing in it applies to any other task, conversation or session.
 
-A delegated task is the work its brief describes. ORBITAL started this session for it, and your final answer returns to the coordinator through ORBITAL. Do the work the brief asks for, within the constraints it sets, and end with your answer. While you work, report your progress with `orbital-report`, as the sections below say.
+A delegated task is the work its brief describes. ORBITAL started this session for it, and your final answer returns to the coordinator through ORBITAL. Do the work the brief asks for, within the constraints it sets, and end with your answer. While you work, report your progress with `orbital-report`, and ask the coordinator what you need to know, as the sections below say.
 
 `reference.md`, beside this file, details each `orbital-report` command, with its options, exit statuses and output, and explains how ORBITAL identifies and verifies this skill.
 
@@ -54,6 +54,33 @@ In each, say what you were doing (`--activity`), what changed (`--summary`, `--c
 
 Never put a secret, key, token or credential in a report. Never write `ORBITAL_WORKER_TOKEN`, or any other credential, into a file, a report or your answer.
 
+## Questions
+
+When you need an answer from the coordinator to go on, ask for it, and wait for the reply:
+
+```
+orbital-report question --text QUESTION --option OPTION --context CONTEXT --wait 100
+```
+
+Ask one thing at a time, in `--text`. Offer the answers you can work with, one `--option` for each, and say why you ask in `--context`; both may be left out. The first line printed is the question, with its `event_id`: keep it. The command then waits up to 100 seconds for the reply, below the Bash tool's default limit, and never past the task's deadline.
+
+- Exit 0: the reply arrived. Its line, of type `reply`, carries the coordinator's answer in `body` and its id in `reply_id`; the next line says that your side acknowledged it. Act on the answer.
+- Exit 6: no reply yet. Go on with any work that does not depend on the answer, then wait again for the same question, as often as you need while the task's time lasts (its `no_reply` line gives `remaining_execution_seconds`):
+
+  ```
+  orbital-report wait-reply --question EVENT_ID
+  ```
+
+  It waits up to 100 seconds, never past the deadline, and ends as `question --wait` does. Never wait past the deadline: when no time is left, finish without the answer, and say so in your hand-off.
+
+If either exits 1 or 4, the Failures section applies; after exit 4, do what its `advice` line says.
+
+Once you have used a reply, say so, and how you used it:
+
+```
+orbital-report reply-used --reply REPLY_ID --summary SUMMARY
+```
+
 ## Failures
 
 If `orbital-report` exits 1 (refused, with the reason printed) or 4 (storage not confirmed), carry on with the work: your final answer still returns to the coordinator through ORBITAL. After exit 4, run the same command again once, adding `--event-id` with the id its first line printed: a report sent again under its event id can never become a second event. If it exits 4 again, carry on without it.
@@ -67,3 +94,7 @@ orbital-report handoff --summary SUMMARY --file PATH --check NAME=OUTCOME --obje
 ```
 
 Summarize what you did; name the files that hold the result, one `--file` for each, and the checks you ran with their outcomes, one `--check` for each. Then state the objective: `--objective-met` only when the brief's requested outcome is achieved and its acceptance evidence shows it; otherwise, in its place, `--objective-unmet REASON`, with the reason, for example a tool you were denied. Your statement does not decide the task's outcome: ORBITAL's launcher records Claude Code's own result, and that result decides it.
+
+## Sessions
+
+Never start another Claude session, or another copy of the Claude Code CLI, for any part of the task. If you need a fresh context, ask for it through a question, and go on as the reply says.
