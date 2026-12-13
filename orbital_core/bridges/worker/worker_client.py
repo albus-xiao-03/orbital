@@ -28,6 +28,11 @@ MAX_SUN_PATH = 107
 """The longest path ``sockaddr_un.sun_path`` holds, without its terminating NUL."""
 
 
+def fetch_timeout(wait: int) -> float:
+    """A reply fetch's timeout: its server-side wait, then as long as any request may take."""
+    return wait + TIMEOUT_SECONDS
+
+
 class TransportError(Exception):
     """No complete answer, so storage is not confirmed. ``reason`` is ``unreachable``,
     ``timeout`` or ``response_lost``."""
