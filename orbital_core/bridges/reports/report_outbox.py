@@ -13,6 +13,14 @@ milestones after its progress cursor. Writers are serialized, and each takes its
 inside its own write transaction, so sequences become visible in order: a reader never
 sees a later event of a class before an earlier one, and a cursor past a sequence has
 every event of its class up to it.
+
+Beside the outbox, :class:`ReplyStore` holds the replies the host delivered (``replies``,
+R2 sections 6.3, 6.6, 7.2, 7.3): each bound at its first durable record to the engagement,
+task, question, reply id, body digest and size, with the store's identity and epoch then
+(D19), and its body until the helper acknowledged it. The executor's own events of a reply
+(``reply_served``, ``reply_acknowledged``, ``reply_not_delivered``,
+``reply_redelivery_refused``) are outbox rows of the system-only part, carried by the state
+stream like the worker's control events; they are not worker reports.
 """
 
 from __future__ import annotations
@@ -22,7 +30,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Self
@@ -30,6 +38,7 @@ from typing import Any, Self
 from orbital_core.bridges.models.event_class import EventClass, ReservePart
 from orbital_core.bridges.models.event_kind import EventKind
 from orbital_core.bridges.models.event_page import MAX_PAGE_EVENTS
+from orbital_core.bridges.models.reply_receipt import ExecutorReplyReceipt, WorkerReply
 from orbital_core.bridges.models.task_event import (
     check_event_id,
     content_sha256,
@@ -41,6 +50,8 @@ from orbital_core.bridges.models.utils import (
     format_time,
     is_task_id,
     is_uuid,
+    new_id,
+    optional_time,
     parse_time,
     read_enum,
     read_int,
@@ -57,8 +68,8 @@ BUSY_SECONDS = 15.0
 """How long a write waits for the record's other writer: beyond the 10 s drain."""
 
 REQUIRED_SCHEMA = 2
-"""Migration 2 (``server/executor_store_schema.py``) creates ``capabilities``, ``anchors``
-and ``outbox``."""
+"""Migration 2 (``server/executor_store_schema.py``) creates ``capabilities``, ``anchors``,
+``outbox`` and ``replies``."""
 
 RECHECK_SECONDS = 1.0
 """A waiting reader reads again at least this often, should a wake-up be missed."""
@@ -532,3 +543,373 @@ class ReportOutbox:
         with self._changed:
             self._generation += 1
             self._changed.notify_all()
+
+
+# --- replies (sections 6.3, 6.6, 7.2, 7.3) ---------------------------------------------------
+
+_REPLY_COLUMNS = (
+    "reply_id, engagement_id, task_id, question_event_id, body_sha256, body_bytes, "
+    "store_incarnation, epoch, served_count, acknowledged, stored_at, body, document"
+)
+
+REDELIVERY_REASONS = ("stored", "served")
+"""``reply_redelivery_refused``'s reason: what the executor had done with the reply."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoredReply:
+    """A reply as the executor holds it (``replies``, D19): bound at its first durable record
+    to the engagement, task, question, reply id, body digest and size, with the store's
+    identity (``instance_id``) and epoch then; the dispatch whose window admitted it and the
+    ``deliver_reply`` command that stored it; how often it was served; its acknowledgement,
+    with the sequence of its ``reply_acknowledged``; its body until then; and the later
+    ``deliver_reply`` commands it refused (``redeliveries``)."""
+
+    reply_id: str
+    engagement_id: str
+    task_id: str
+    question_event_id: str
+    body_sha256: str
+    body_bytes: int
+    instance_id: str
+    epoch: str
+    stored_at: datetime
+    dispatch_id: str
+    command_id: str
+    body: str | None
+    served_count: int = 0
+    first_served_at: datetime | None = None
+    acknowledged_at: datetime | None = None
+    acknowledged_seq: int | None = None
+    redeliveries: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (self.acknowledged_at is None) != (self.acknowledged_seq is None):
+            raise ValueError("a stored reply's acknowledgement has its time and its sequence")
+        if (self.body is None) != (self.acknowledged_at is not None):
+            raise ValueError("a stored reply keeps its body exactly until its acknowledgement")
+
+    @property
+    def acknowledged(self) -> bool:
+        """Whether the helper's acknowledgement is stored."""
+        return self.acknowledged_at is not None
+
+    @property
+    def bound(self) -> tuple[str, str, str, str, str, int]:
+        """The fields the reply is bound to (D19), as :attr:`ExecutorReplyReceipt.bound`."""
+        return (
+            self.engagement_id,
+            self.task_id,
+            self.question_event_id,
+            self.reply_id,
+            self.body_sha256,
+            self.body_bytes,
+        )
+
+    def receipt(self) -> ExecutorReplyReceipt:
+        """The executor's receipt (``GET /x1/replies/<reply_id>``); it never carries the body."""
+        return ExecutorReplyReceipt(
+            reply_id=self.reply_id,
+            engagement_id=self.engagement_id,
+            task_id=self.task_id,
+            question_event_id=self.question_event_id,
+            body_sha256=self.body_sha256,
+            body_bytes=self.body_bytes,
+            instance_id=self.instance_id,
+            epoch=self.epoch,
+            stored_at=self.stored_at,
+            served_count=self.served_count,
+            first_served_at=self.first_served_at,
+            acknowledged_at=self.acknowledged_at,
+            acknowledged_sha256=None if self.acknowledged_at is None else self.body_sha256,
+        )
+
+    def worker_reply(self) -> WorkerReply:
+        """The reply as a fetch returns it (section 7.3): its original bytes until its
+        acknowledgement; after it, the acknowledged form without the body, which the
+        acknowledgement reduced to its digest (section 6.6)."""
+        if self.body is None:
+            return WorkerReply(
+                reply_id=self.reply_id,
+                sha256=self.body_sha256,
+                bytes=self.body_bytes,
+                acknowledged=True,
+                body_available=False,
+            )
+        return WorkerReply(
+            reply_id=self.reply_id,
+            sha256=self.body_sha256,
+            bytes=self.body_bytes,
+            acknowledged=False,
+            question_event_id=self.question_event_id,
+            body=self.body,
+        )
+
+    def document(self) -> dict[str, Any]:
+        """What the row's ``document`` keeps beside its columns."""
+        return {
+            "dispatch_id": self.dispatch_id,
+            "command_id": self.command_id,
+            "first_served_at": optional_time(self.first_served_at),
+            "acknowledged": None
+            if self.acknowledged_at is None
+            else {
+                "at": format_time(self.acknowledged_at),
+                "executor_seq": self.acknowledged_seq,
+            },
+            "redeliveries": list(self.redeliveries),
+        }
+
+
+def _reply(row: tuple[Any, ...]) -> StoredReply:
+    what = "a stored reply"
+    document = decode_canonical_json(str(row[12]).encode("utf-8"), what)
+    acknowledged = document["acknowledged"]
+    first = document["first_served_at"]
+    body = row[11]
+    reply = StoredReply(
+        reply_id=str(row[0]),
+        engagement_id=str(row[1]),
+        task_id=str(row[2]),
+        question_event_id=str(row[3]),
+        body_sha256=str(row[4]),
+        body_bytes=int(row[5]),
+        instance_id=str(row[6]),
+        epoch=str(row[7]),
+        served_count=int(row[8]),
+        stored_at=parse_time(str(row[10]), f"{what}'s stored_at"),
+        body=None if body is None else bytes(body).decode("utf-8"),
+        dispatch_id=str(document["dispatch_id"]),
+        command_id=str(document["command_id"]),
+        first_served_at=None if first is None else parse_time(str(first), what),
+        acknowledged_at=None if acknowledged is None else parse_time(str(acknowledged["at"]), what),
+        acknowledged_seq=None if acknowledged is None else int(acknowledged["executor_seq"]),
+        redeliveries=tuple(str(item) for item in document["redeliveries"]),
+    )
+    if bool(row[9]) != reply.acknowledged:
+        raise ReportStoreError(f"the stored reply {reply.reply_id} disagrees with itself")
+    return reply
+
+
+def _blob(body: str | None) -> bytes | None:
+    return None if body is None else body.encode("utf-8")
+
+
+class ReplyStore:
+    """The executor's replies on a :class:`ReportStore`, and the events it writes of them in the
+    outbox's system part. Its writes join the caller's transaction, in which the caller has
+    judged the task's window; a fetch waits on it for a reply."""
+
+    def __init__(
+        self, outbox: ReportOutbox, *, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self.outbox = outbox
+        self.store = outbox.store
+        self._clock = clock
+        self._changed = threading.Condition()
+        self._generation = 0
+
+    def find(self, reply_id: str) -> StoredReply | None:
+        row = self.store.query_one(
+            f"SELECT {_REPLY_COLUMNS} FROM replies WHERE reply_id = ?",  # noqa: S608 - fixed columns
+            (reply_id,),
+        )
+        return None if row is None else _reply(row)
+
+    def for_question(self, task_id: str, question_event_id: str) -> StoredReply | None:
+        """The reply to the task's question, if one is stored: there is at most one (D9)."""
+        row = self.store.query_one(
+            f"SELECT {_REPLY_COLUMNS} FROM replies "  # noqa: S608 - fixed columns
+            "WHERE task_id = ? AND question_event_id = ?",
+            (task_id, question_event_id),
+        )
+        return None if row is None else _reply(row)
+
+    def has_question(self, task_id: str, event_id: str) -> bool:
+        """Whether the task asked the question *event_id* here: a ``question`` it stored."""
+        row = self.store.query_one(
+            "SELECT 1 FROM outbox WHERE event_id = ? AND task_id = ? AND kind = ?",
+            (event_id, task_id, EventKind.QUESTION.value),
+        )
+        return row is not None
+
+    def insert(self, reply: StoredReply) -> None:
+        """Store *reply*, with its body and not yet served, in the caller's transaction; waiting
+        fetches are woken once it commits. :class:`ReportConflictError` when its id, or a reply
+        to its question, is stored."""
+        self._require_transaction("stored")
+        if reply.body is None or reply.served_count or reply.redeliveries:
+            raise ValueError("a reply is stored with its body, before it is served")
+        self.store.execute(
+            f"INSERT INTO replies ({_REPLY_COLUMNS}) "  # noqa: S608 - fixed columns
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                reply.reply_id,
+                reply.engagement_id,
+                reply.task_id,
+                reply.question_event_id,
+                reply.body_sha256,
+                reply.body_bytes,
+                reply.instance_id,
+                reply.epoch,
+                reply.served_count,
+                0,
+                format_time(reply.stored_at),
+                _blob(reply.body),
+                _text(reply.document()),
+            ),
+        )
+        self.store.after_commit(self.wake)
+
+    def serve(self, reply_id: str, at: datetime) -> StoredReply | None:
+        """In the caller's transaction: count one serve of the reply and return it. The first
+        serve writes ``reply_served`` (count 1); later ones only raise the count (section 6.6:
+        a served counter, never one event per serve). An acknowledged reply is returned as it
+        is: it is not served again."""
+        self._require_transaction("served")
+        reply = self.find(reply_id)
+        if reply is None or reply.acknowledged:
+            return reply
+        first = reply.served_count == 0
+        served = replace(
+            reply,
+            served_count=reply.served_count + 1,
+            first_served_at=at if first else reply.first_served_at,
+        )
+        self._update(served)
+        if first:
+            self._event(served, EventKind.REPLY_SERVED, {"reply_id": reply_id, "count": 1}, at)
+        return served
+
+    def acknowledge(self, reply_id: str, at: datetime) -> StoredReply:
+        """In the caller's transaction: the helper's acknowledgement of a served reply, whose
+        digest the caller has checked. ``reply_acknowledged`` is written, and the body reduced
+        to its digest and receipt (section 6.6)."""
+        self._require_transaction("acknowledged")
+        reply = self.find(reply_id)
+        if reply is None or reply.served_count == 0 or reply.acknowledged:
+            raise ValueError("only a served reply not yet acknowledged is acknowledged")
+        event = self._event(
+            reply,
+            EventKind.REPLY_ACKNOWLEDGED,
+            {"reply_id": reply_id, "sha256": reply.body_sha256},
+            at,
+        )
+        acknowledged = replace(
+            reply, body=None, acknowledged_at=at, acknowledged_seq=event.executor_seq
+        )
+        self._update(acknowledged)
+        return acknowledged
+
+    def refuse_redelivery(self, reply_id: str, command_id: str, at: datetime) -> StoredReply:
+        """In the caller's transaction: a later ``deliver_reply`` of a stored reply, refused.
+        ``reply_redelivery_refused`` is written, its reason ``served`` or ``stored``, once for
+        each such command, so the same command applied again writes nothing more."""
+        self._require_transaction("refused")
+        reply = self.find(reply_id)
+        if reply is None:
+            raise ValueError("only a stored reply's redelivery is refused")
+        if command_id in reply.redeliveries:
+            return reply
+        reason = REDELIVERY_REASONS[1] if reply.served_count else REDELIVERY_REASONS[0]
+        self._event(
+            reply,
+            EventKind.REPLY_REDELIVERY_REFUSED,
+            {"reply_id": reply_id, "reason": reason},
+            at,
+        )
+        refused = replace(reply, redeliveries=(*reply.redeliveries, command_id))
+        self._update(refused)
+        return refused
+
+    def not_delivered(
+        self, task_id: str, dispatch_id: str, reply_id: str, at: datetime
+    ) -> OutboxEvent:
+        """In the caller's transaction: ``reply_not_delivered`` for a reply the task's closed
+        admission kept from ever being stored (reason ``admission_closed``); written once for
+        a reply, and found again for any later delivery of it."""
+        self._require_transaction("refused")
+        rows = self.store.query(
+            f"SELECT {_COLUMNS} FROM outbox WHERE task_id = ? AND kind = ? "  # noqa: S608 - fixed columns
+            "ORDER BY executor_seq",
+            (task_id, EventKind.REPLY_NOT_DELIVERED.value),
+        )
+        for row in rows:
+            event = _event(row)
+            if event.payload.get("reply_id") == reply_id:
+                return event
+        event = self.outbox.prepare(
+            task_id=task_id,
+            dispatch_id=dispatch_id,
+            event_id=new_id(),
+            kind=EventKind.REPLY_NOT_DELIVERED,
+            payload={"reply_id": reply_id, "reason": "admission_closed"},
+            received_at=at,
+        )
+        self.outbox.insert(event)
+        return event
+
+    def wait(
+        self,
+        task_id: str,
+        question_event_id: str,
+        timeout: float,
+        still_open: Callable[[], bool],
+    ) -> StoredReply | None:
+        """Wait up to *timeout* seconds, while *still_open* holds, for the reply to the task's
+        question; the reply, or ``None``. No lock is held while reading or while asking
+        *still_open*."""
+        deadline = self._clock() + max(timeout, 0.0)
+        while True:
+            with self._changed:
+                seen = self._generation
+            found = self.for_question(task_id, question_event_id)
+            if found is not None or not still_open():
+                return found
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return None
+            with self._changed:
+                if self._generation == seen:
+                    self._changed.wait(min(remaining, RECHECK_SECONDS))
+
+    def wake(self) -> None:
+        """Wake the waiting fetches: a reply was stored, or a window closed."""
+        with self._changed:
+            self._generation += 1
+            self._changed.notify_all()
+
+    def _update(self, reply: StoredReply) -> None:
+        self.store.execute(
+            "UPDATE replies SET served_count = ?, acknowledged = ?, body = ?, document = ? "
+            "WHERE reply_id = ?",
+            (
+                reply.served_count,
+                int(reply.acknowledged),
+                _blob(reply.body),
+                _text(reply.document()),
+                reply.reply_id,
+            ),
+        )
+
+    def _event(
+        self, reply: StoredReply, kind: EventKind, payload: Mapping[str, Any], at: datetime
+    ) -> OutboxEvent:
+        event = self.outbox.prepare(
+            task_id=reply.task_id,
+            dispatch_id=reply.dispatch_id,
+            event_id=new_id(),
+            kind=kind,
+            payload=payload,
+            received_at=at,
+        )
+        self.outbox.insert(event)
+        return event
+
+    def _require_transaction(self, what: str) -> None:
+        if not self.store.in_transaction:
+            raise RuntimeError(f"a reply is {what} inside a write transaction")
+
+
+def _text(document: Mapping[str, Any]) -> str:
+    return canonical_json(document).decode("utf-8")
