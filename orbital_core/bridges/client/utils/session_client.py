@@ -24,7 +24,6 @@ from orbital_core.bridges.models.task_status import TaskStatus
 from orbital_core.bridges.utils import SERVICE_NAME, decode_json_object
 
 API_VERSION = 2
-REQUIRED_CAPABILITIES = ("tasks.v1", "sessions.v1", "attestation.v1")
 DELIMITER_PREFIX = "ORBITAL_BRIEF_"
 UNVERIFIED_TEXT_MARKER = "Unverified response text: "
 DELIMITER_HEX_DIGITS = 32
@@ -370,37 +369,6 @@ def read_document(status: int, body: bytes) -> dict[str, Any] | ErrorDetail:
     if isinstance(found, str):
         return ErrorDetail(ErrorCode.INVALID_RESPONSE, found)
     return found[0]
-
-
-def capability_problem(status: int, body: bytes, url: str) -> ErrorDetail | None:
-    """``None`` when the bridge offers the continuity-aware API this client needs; otherwise
-    ``capability_missing`` (an R1 server answers ``/v2/`` with a verified 404) or the error."""
-    if status == 404:
-        return ErrorDetail(
-            ErrorCode.CAPABILITY_MISSING,
-            f"The bridge at {url} does not offer the continuity-aware API (/v2/); it is an R1 "
-            "server. Nothing was sent.",
-        )
-    document = read_document(status, body)
-    if isinstance(document, ErrorDetail):
-        return document
-    capabilities = document.get("capabilities")
-    if (
-        document.get("service") != SERVICE_NAME
-        or document.get("api") != API_VERSION
-        or not isinstance(capabilities, list)
-    ):
-        return ErrorDetail(
-            ErrorCode.CAPABILITY_MISSING,
-            f"The bridge at {url} does not describe API {API_VERSION}. Nothing was sent.",
-        )
-    missing = [name for name in REQUIRED_CAPABILITIES if name not in capabilities]
-    if missing:
-        return ErrorDetail(
-            ErrorCode.CAPABILITY_MISSING,
-            f"The bridge at {url} lacks {', '.join(missing)}. Nothing was sent.",
-        )
-    return None
 
 
 def offered_capabilities(status: int, body: bytes, url: str) -> tuple[str, ...] | ErrorDetail:
