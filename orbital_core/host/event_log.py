@@ -42,6 +42,18 @@ record a refusal beside them, in the transaction that appends them.
 the executor's own receipt states (section 7.2). Levels only rise: each is recorded once, a
 level the executor established at the executor's time of it.
 
+**Claims** (section 6.5, R2-07). Each worker report is counted in its stream's ``claims`` in
+the transaction that takes it in, whether it is stored or pruned on its arrival: in
+``reports``, a question also in ``questions``, and a hand-off as the latest ``handoff`` (its
+event, sequence, objective and reason) and, when it states the objective met, as the latest
+``claimed``. A question of the task that becomes ``answered`` (its reply accepted or imported,
+or the question stored with its reply already held) is counted in ``answered``. Nothing is
+counted once the stream is ``complete``: its claims are then final. Only reports the executor
+admitted before its cutoff reach the host, and retention changes none of the counts, so
+:meth:`EventLog.with_events` shows the task's ``worker_claims`` and ``discrepancy`` from them
+on every read, provisional while its ``reports_state`` is ``pending`` or ``incomplete``. A
+claim never changes the task's outcome.
+
 **reports_state** (section 6.2 step 5). A stream is ``pending`` from its first event.
 :meth:`EventLog.judge` applies the step with what the executor states of the task's dispatch;
 a task with nothing to report is ``complete`` when it settles. ``complete`` and
@@ -101,6 +113,7 @@ from orbital_core.bridges.models.event_origin import EventOrigin
 from orbital_core.bridges.models.event_page import EventPage
 from orbital_core.bridges.models.executor_command import DeliveryRefusal
 from orbital_core.bridges.models.launcher_command import CommandReceipt, ReceiptState
+from orbital_core.bridges.models.objective_statement import ObjectiveStatement
 from orbital_core.bridges.models.receipt_level import ReceiptLevel
 from orbital_core.bridges.models.reply_receipt import (
     REPLY_EVENT_LIMIT,
@@ -125,6 +138,7 @@ from orbital_core.bridges.models.task_record import (
     TerminationState,
     WorkerStatement,
 )
+from orbital_core.bridges.models.task_status import TaskStatus
 from orbital_core.bridges.models.utils import (
     canonical_json,
     format_time,
@@ -134,6 +148,7 @@ from orbital_core.bridges.models.utils import (
     sha256_hex,
     utc_now,
 )
+from orbital_core.bridges.models.worker_claims import WorkerClaims
 from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode
 from orbital_core.bridges.reports.report_outbox import OutboxEvent
 from orbital_core.host.authority_store import (
@@ -191,6 +206,17 @@ QUESTION_OPEN = "open"
 QUESTION_ANSWERED = "answered"
 """A question's row is ``open`` until a reply to it is accepted or imported, then ``answered``
 (section 6.3)."""
+
+CLAIMS = "claims"
+"""The stream document's count of the worker's claims (section 6.5): ``reports``,
+``questions``, ``answered``, the latest ``handoff`` (``event_id``, ``seq``, ``objective``,
+``reason``) and the latest hand-off that stated the objective met (``claimed``: ``event_id``,
+``seq``)."""
+
+DISCREPANT_STATUSES = frozenset({TaskStatus.FAILED, TaskStatus.TIMED_OUT})
+"""The verified outcomes that contradict a claim that the objective is met (section 6.5). An
+unknown outcome (``communication_error``) contradicts nothing, and a ``rejected`` task never
+ran."""
 
 RECEIPT_EVENT_KINDS = (
     EventKind.REPLY_SERVED,
@@ -737,6 +763,10 @@ class EventLog:
                 document = _pruned_on_arrival(stream.document, event)
             if incomplete and kind.origin.relayed:
                 document["late"] = _count(document.get("late")) + 1
+            if stream.reports_state != ReportsState.COMPLETE.value:
+                # Section 6.5: each report counted once, as it arrives, whatever retention
+                # does to it later; a complete stream's claims are final.
+                document = _claimed(document, event)
             store.put_event_stream(
                 replace(stream, latest_seq=event.seq, updated_at=now, document=document)
             )
@@ -1265,6 +1295,20 @@ class EventLog:
                 document={},
             )
         )
+        if reply is not None:
+            self._count_answered(event.task_id)
+
+    def _count_answered(self, task_id: str) -> None:
+        """A question of *task_id* has just become ``answered``: counted in its stream's
+        claims (section 6.5), in the caller's transaction, unless the stream is ``complete``,
+        whose claims are final."""
+        store = self._store
+        stream = store.event_stream(task_id)
+        if stream is None or stream.reports_state == ReportsState.COMPLETE.value:
+            return
+        claims = dict(stream.document.get(CLAIMS) or {})
+        claims["answered"] = _count(claims.get("answered")) + 1
+        store.put_event_stream(replace(stream, document={**stream.document, CLAIMS: claims}))
 
     def _receipt_event(self, event: TaskEvent) -> None:
         """A receipt event just stored (:data:`RECEIPT_EVENT_KINDS`), applied to its reply's
@@ -1351,6 +1395,8 @@ class EventLog:
             )
             question = store.question(request.question_event_id)
             if question is not None:
+                if question.state != QUESTION_ANSWERED:
+                    self._count_answered(task.task_id)
                 store.update_question(replace(question, state=QUESTION_ANSWERED))
             store.after_commit(self._wake)
         return event, receipt
@@ -1501,6 +1547,8 @@ class EventLog:
             )
             question = store.question(request.question_event_id)
             if question is not None:
+                if question.state != QUESTION_ANSWERED:
+                    self._count_answered(task.task_id)
                 held = question.holds_share and not receipt.has(ReceiptLevel.ACKNOWLEDGED)
                 store.update_question(replace(question, state=QUESTION_ANSWERED, holds_share=held))
             store.after_commit(self._wake)
@@ -1863,14 +1911,21 @@ class EventLog:
         return None if stream is None else _summary(stream)
 
     def with_events(self, task: TaskRecord) -> TaskRecord:
-        """*task* as it is read: its ``events`` summary and its ``refused_reports``, from its
-        stream, which keeps them (``put_task`` is not called once per event)."""
+        """*task* as it is read: its ``events`` summary, its ``refused_reports`` and, once it
+        was dispatched, the worker's claims with any discrepancy (section 6.5), from its
+        stream, which keeps them (``put_task`` is not called once per event). The claims are
+        provisional while the stream's ``reports_state`` is ``pending`` or ``incomplete``, and
+        final once it is ``complete``; the outcome they stand beside is the record's own,
+        frozen at its settlement, which no claim changes."""
         stream = self._store.event_stream(task.task_id)
         if stream is None:
             return task
+        claims = None if task.dispatch_id is None else _worker_claims(stream.document)
         return task.with_changes(
             events=_summary(stream),
             refused_reports=_count(stream.document.get("refused_reports")),
+            worker_claims=claims,
+            discrepancy=None if claims is None else _discrepancy(task, stream.document),
         )
 
     def executor_tasks(self) -> list[dict[str, Any]]:
@@ -2004,6 +2059,88 @@ def _summary(stream: EventStreamRow) -> EventSummary:
         cut_off=_count(document.get("cut_off")),
         refused_late=_count(document.get("refused_late")),
     )
+
+
+def _claimed(document: Mapping[str, Any], event: TaskEvent) -> dict[str, Any]:
+    """*document* with *event* counted in its stream's claims (section 6.5): a worker report in
+    ``reports``, a question also in ``questions``, and a hand-off as the latest ``handoff`` and,
+    when it states the objective met, as the latest ``claimed``. An event of another origin
+    counts nothing."""
+    copied = dict(document)
+    if event.origin is not EventOrigin.WORKER:
+        return copied
+    claims = dict(copied.get(CLAIMS) or {})
+    claims["reports"] = _count(claims.get("reports")) + 1
+    if event.kind is EventKind.QUESTION:
+        claims["questions"] = _count(claims.get("questions")) + 1
+    elif event.kind is EventKind.HANDOFF:
+        objective = event.payload.get("objective")
+        claims["handoff"] = {
+            "event_id": event.event_id,
+            "seq": event.seq,
+            "objective": objective,
+            "reason": event.payload.get("reason"),
+        }
+        if objective == ObjectiveStatement.MET.value:
+            claims["claimed"] = {"event_id": event.event_id, "seq": event.seq}
+    copied[CLAIMS] = claims
+    return copied
+
+
+def _worker_claims(document: Mapping[str, Any]) -> WorkerClaims:
+    """A task's ``worker_claims`` from its stream's claims (section 6.5). The latest hand-off
+    states the objective (``not_stated`` without one); a question is open until it is
+    answered; ``completion_claimed`` keeps a hand-off that stated the objective met, even when
+    a later one did not."""
+    found = document.get(CLAIMS)
+    claims: Mapping[str, Any] = found if isinstance(found, Mapping) else {}
+    latest = claims.get("handoff")
+    handoff: Mapping[str, Any] = latest if isinstance(latest, Mapping) else {}
+    event_id = handoff.get("event_id")
+    stated = handoff.get("objective")
+    reason = handoff.get("reason")
+    # A statement and its reason come from a hand-off: without its id, nothing is stated.
+    identified = isinstance(event_id, str)
+    objective = ObjectiveStatement.NOT_STATED
+    if identified and isinstance(stated, str):
+        objective = {item.value: item for item in ObjectiveStatement}.get(stated, objective)
+    questions = _count(claims.get("questions"))
+    return WorkerClaims(
+        reports=_count(claims.get("reports")),
+        questions=questions,
+        open_questions=max(0, questions - _count(claims.get("answered"))),
+        handoff_event_id=event_id if identified else None,
+        completion_claimed=isinstance(claims.get("claimed"), Mapping),
+        objective=objective,
+        reason=reason if identified and isinstance(reason, str) else None,
+    )
+
+
+def _discrepancy(task: TaskRecord, document: Mapping[str, Any]) -> str | None:
+    """Section 6.5's discrepancy: a sentence when a hand-off stated the objective met and the
+    task settled ``failed`` or ``timed_out``, naming the claim's event, the outcome and its
+    code, and a later hand-off that did not state the objective met; ``None`` otherwise."""
+    if task.status not in DISCREPANT_STATUSES:
+        return None
+    found = document.get(CLAIMS)
+    claims: Mapping[str, Any] = found if isinstance(found, Mapping) else {}
+    claimed = claims.get("claimed")
+    if not isinstance(claimed, Mapping):
+        return None
+    code = "" if task.error is None else f" ({task.error.code.value})"
+    sentence = (
+        f"The worker claimed the objective met (event {claimed.get('seq')}) but the executor "
+        f"reported {task.status.value}{code}."
+    )
+    latest = claims.get("handoff")
+    if isinstance(latest, Mapping) and latest.get("seq") != claimed.get("seq"):
+        stated = (
+            "states the objective unmet"
+            if latest.get("objective") == ObjectiveStatement.UNMET.value
+            else "does not state the objective"
+        )
+        sentence += f" Its later hand-off (event {latest.get('seq')}) {stated}."
+    return sentence
 
 
 def _table_entry(stream: EventStreamRow) -> dict[str, Any]:
