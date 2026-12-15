@@ -5,7 +5,8 @@ carries the epoch it was issued in, and a document from another epoch is refused
 (``epoch_superseded``), so a document prepared before a restart is signed again. A decision
 recorded but not yet applied when the epoch ends is superseded: one that has not reached the
 authority to end A (event 2) is closed here, and its request, if it answered one, returns to
-``pending`` with a new request expiry. One that reached that authority is left to the
+``pending`` with a new request expiry; R2 (section 6.6) releases its first task's reservation,
+recorded at event 1, in the same transaction. One that reached that authority is left to the
 reconciliation of the launcher's record (section 6.6's four cases, the transition
 coordinator's), which runs before anything new is decided.
 """
@@ -21,6 +22,7 @@ from orbital_core.bridges.models.session_request import SessionRequest
 from orbital_core.bridges.models.transition_event import TransitionClosure, TransitionEvent
 from orbital_core.bridges.models.utils import is_epoch, new_id
 from orbital_core.host.authority_store import AuthorityStore
+from orbital_core.host.report_capacity import TRANSITION_CLOSED, release_reservation
 from orbital_core.host.utils import REQUEST_LIFETIME, new_epoch
 
 
@@ -72,8 +74,11 @@ def supersede_unapplied(store: AuthorityStore, epoch: str, at: datetime) -> list
     """Close every open transition still at ``decision_verified`` as ``superseded``.
 
     Its decision is marked superseded, and a request it answered returns to ``pending``
-    (:func:`return_to_pending`). Returns the ids of the superseded decisions. Call it inside a
-    transaction.
+    (:func:`return_to_pending`). Its first task's reservation, recorded at event 1, is released
+    (R2 section 6.6, ``transition_closed``), as any transition closing before its first task is
+    recorded releases it: its executor grant is cancelled, never renewed, and a decision signed
+    again takes the same first task in with a reservation of its own. Returns the ids of the
+    superseded decisions. Call it inside a transaction.
     """
     superseded: list[str] = []
     for transition in store.open_transitions():
@@ -86,6 +91,8 @@ def supersede_unapplied(store: AuthorityStore, epoch: str, at: datetime) -> list
         store.set_decision_state(transition.decision_id, "superseded")
         superseded.append(transition.decision_id)
         return_to_pending(store, transition, at)
+        if store.task(transition.first_task_id) is None:
+            release_reservation(store, transition.first_task_id, at, TRANSITION_CLOSED)
         store.record(
             "decision_superseded",
             at,
