@@ -12,7 +12,8 @@ serves control events after the host's control cursor, and ``GET /x1/progress`` 
 milestones after its progress cursor. Writers are serialized, and each takes its sequence
 inside its own write transaction, so sequences become visible in order: a reader never
 sees a later event of a class before an earlier one, and a cursor past a sequence has
-every event of its class up to it.
+every event of its class up to it. A waiting control read also answers once a window's
+final notice is written (:meth:`ReportOutbox.notice`), whose release needs no new event.
 
 Beside the outbox, :class:`ReplyStore` holds the replies the host delivered (``replies``,
 R2 sections 6.3, 6.6, 7.2, 7.3): each bound at its first durable record to the engagement,
@@ -21,6 +22,11 @@ task, question, reply id, body digest and size, with the store's identity and ep
 (``reply_served``, ``reply_acknowledged``, ``reply_not_delivered``,
 ``reply_redelivery_refused``) are outbox rows of the system-only part, carried by the state
 stream like the worker's control events; they are not worker reports.
+
+:class:`ReservationStore` holds the capacity reservations the host asked for (``reservations``,
+R2 sections 6.6 and 7.2, D18), each persisted before the answer that states it: ``granted``,
+or ``cancelled`` before any grant (a tombstone); then ``bound`` by its dispatch's
+``open_tools``, and ``released`` once its task's stream is delivered.
 """
 
 from __future__ import annotations
@@ -38,6 +44,11 @@ from typing import Any, Self
 from orbital_core.bridges.models.event_class import EventClass, ReservePart
 from orbital_core.bridges.models.event_kind import EventKind
 from orbital_core.bridges.models.event_page import MAX_PAGE_EVENTS
+from orbital_core.bridges.models.executor_command import (
+    CapacityReservation,
+    ExecutorReservation,
+    ReservationState,
+)
 from orbital_core.bridges.models.reply_receipt import ExecutorReplyReceipt, WorkerReply
 from orbital_core.bridges.models.task_event import (
     check_event_id,
@@ -374,13 +385,17 @@ def _event(row: tuple[Any, ...]) -> OutboxEvent:
 
 
 class ReportOutbox:
-    """The outbox's rows on a :class:`ReportStore`; readers wait on it for new events."""
+    """The outbox's rows on a :class:`ReportStore`; readers wait on it for new events, or
+    for a notice (:meth:`notice`)."""
 
     def __init__(self, store: ReportStore, *, clock: Callable[[], float] = time.monotonic) -> None:
         self.store = store
         self._clock = clock
         self._changed = threading.Condition()
         self._generation = 0
+        # How many notices were given: a wait given the count its read began with ends once
+        # the count moves.
+        self._notices = 0
 
     def find(self, event_id: str) -> StoredReport | None:
         row = self.store.query_one(
@@ -516,15 +531,22 @@ class ReportOutbox:
         )
         return 0 if row is None else int(row[0])
 
-    def wait(self, event_class: EventClass, after: int, timeout: float) -> bool:
+    def wait(
+        self, event_class: EventClass, after: int, timeout: float, notices: int | None = None
+    ) -> bool:
         """Wait up to *timeout* seconds for an event of *event_class* after *after*; whether
-        one is there. No lock is held while reading, so a writer is never blocked."""
+        one is there. Given *notices*, the count :meth:`notices` gave as the read began, the
+        wait also ends once a notice has been given since. No lock is held while reading, so
+        a writer is never blocked."""
         deadline = self._clock() + max(timeout, 0.0)
         while True:
             with self._changed:
                 seen = self._generation
+                noticed = notices is not None and self._notices != notices
             if self._has_after(event_class, after):
                 return True
+            if noticed:
+                return False
             remaining = deadline - self._clock()
             if remaining <= 0:
                 return False
@@ -538,6 +560,21 @@ class ReportOutbox:
             (event_class.value, after),
         )
         return row is not None
+
+    def notices(self) -> int:
+        """How many notices were given so far: a read takes it before it releases anything,
+        and its wait ends once a notice is given since (:meth:`wait`)."""
+        with self._changed:
+            return self._notices
+
+    def notice(self) -> None:
+        """Something a waiting read answers for has changed with no event written: a
+        window's final notice, whose reservation the host's next control read releases
+        (section 6.6). Ends each wait given an earlier count."""
+        with self._changed:
+            self._notices += 1
+            self._generation += 1
+            self._changed.notify_all()
 
     def _wake(self) -> None:
         with self._changed:
@@ -909,6 +946,146 @@ class ReplyStore:
     def _require_transaction(self, what: str) -> None:
         if not self.store.in_transaction:
             raise RuntimeError(f"a reply is {what} inside a write transaction")
+
+
+# --- capacity reservations (sections 6.6, 7.2; D18) ------------------------------------------
+
+_RESERVATION_COLUMNS = (
+    "reservation_id, engagement_id, task_id, dispatch_attempt, authority_epoch, bytes, state, "
+    "created_at, updated_at, document"
+)
+
+LIVE_STATES = tuple(state.value for state in ReservationState if state.holds_capacity)
+"""The states in which a reservation holds its reserve: ``granted`` and ``bound``."""
+
+_NEXT_STATES: dict[ReservationState, frozenset[ReservationState]] = {
+    ReservationState.GRANTED: frozenset({ReservationState.BOUND, ReservationState.CANCELLED}),
+    ReservationState.BOUND: frozenset({ReservationState.RELEASED}),
+}
+"""The changes a stored reservation may take; ``released`` and ``cancelled`` are final."""
+
+
+def _reservation(row: tuple[Any, ...]) -> ExecutorReservation:
+    what = "a stored reservation"
+    try:
+        document = decode_canonical_json(str(row[9]).encode("utf-8"), what)
+        dispatch_id = document["dispatch_id"]
+        return ExecutorReservation(
+            CapacityReservation(
+                reservation_id=str(row[0]),
+                engagement_id=str(row[1]),
+                task_id=str(row[2]),
+                dispatch_attempt=str(row[3]),
+                authority_epoch=str(row[4]),
+                size=int(row[5]),
+            ),
+            ReservationState(str(row[6])),
+            None if dispatch_id is None else str(dispatch_id),
+            parse_time(str(row[7]), f"{what}'s created_at"),
+            parse_time(str(row[8]), f"{what}'s updated_at"),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ReportStoreError(f"{what}, {row[0]}, cannot be read ({exc})") from None
+
+
+def _step(state: ReservationState, at: datetime, command_id: str | None) -> dict[str, Any]:
+    return {"state": state.value, "at": format_time(at), "command_id": command_id}
+
+
+class ReservationStore:
+    """The executor's capacity reservations (``reservations``, R2 sections 6.6 and 7.2, D18) on
+    a :class:`ReportStore`. Each is persisted before the answer that states it: its writes join
+    the caller's transaction. A row's ``document`` keeps the dispatch that bound it and its
+    history: each state it took, when, and the command that set it (none for a release, which
+    the host's state read makes)."""
+
+    def __init__(self, store: ReportStore) -> None:
+        self.store = store
+
+    def find(self, reservation_id: str) -> ExecutorReservation | None:
+        row = self.store.query_one(
+            f"SELECT {_RESERVATION_COLUMNS} FROM reservations "  # noqa: S608 - fixed columns
+            "WHERE reservation_id = ?",
+            (reservation_id,),
+        )
+        return None if row is None else _reservation(row)
+
+    def live_bytes(self, floor: int) -> int:
+        """The reserve the live reservations hold (``granted``, ``bound``): each one's recorded
+        ``bytes``, counted at least at *floor*."""
+        row = self.store.query_one(
+            "SELECT COALESCE(SUM(MAX(bytes, ?)), 0) FROM reservations WHERE state IN (?, ?)",
+            (floor, *LIVE_STATES),
+        )
+        return 0 if row is None else int(row[0])
+
+    def insert(self, reservation: ExecutorReservation, command_id: str) -> None:
+        """Store *reservation* in the caller's transaction: granted by the command *command_id*,
+        or cancelled by it before any grant (a tombstone). :class:`ReportConflictError` when its
+        id is stored."""
+        self._require_transaction("stored")
+        if reservation.state not in (ReservationState.GRANTED, ReservationState.CANCELLED):
+            raise ValueError("a reservation is stored granted, or cancelled as a tombstone")
+        bound = reservation.reservation
+        document = {
+            "dispatch_id": None,
+            "history": [_step(reservation.state, reservation.created_at, command_id)],
+        }
+        self.store.execute(
+            f"INSERT INTO reservations ({_RESERVATION_COLUMNS}) "  # noqa: S608 - fixed columns
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                bound.reservation_id,
+                bound.engagement_id,
+                bound.task_id,
+                bound.dispatch_attempt,
+                bound.authority_epoch,
+                bound.size,
+                reservation.state.value,
+                format_time(reservation.created_at),
+                format_time(reservation.updated_at),
+                _text(document),
+            ),
+        )
+
+    def change(self, reservation: ExecutorReservation, command_id: str | None) -> None:
+        """Write *reservation*'s new state, set by the command *command_id* (``None`` for a
+        release), with the dispatch that bound it, in the caller's transaction; its history
+        gains the step. Only a change :data:`_NEXT_STATES` allows is written."""
+        self._require_transaction("changed")
+        reservation_id = reservation.reservation.reservation_id
+        row = self.store.query_one(
+            "SELECT state, document FROM reservations WHERE reservation_id = ?",
+            (reservation_id,),
+        )
+        if row is None:
+            raise ValueError(f"reservation {reservation_id} is not stored")
+        stored = ReservationState(str(row[0]))
+        if reservation.state not in _NEXT_STATES.get(stored, frozenset()):
+            raise ValueError(
+                f"reservation {reservation_id} does not go from {stored.value} "
+                f"to {reservation.state.value}"
+            )
+        document = decode_canonical_json(str(row[1]).encode("utf-8"), "a stored reservation")
+        document["dispatch_id"] = reservation.dispatch_id
+        document["history"] = [
+            *document["history"],
+            _step(reservation.state, reservation.updated_at, command_id),
+        ]
+        self.store.execute(
+            "UPDATE reservations SET state = ?, updated_at = ?, document = ? "
+            "WHERE reservation_id = ?",
+            (
+                reservation.state.value,
+                format_time(reservation.updated_at),
+                _text(document),
+                reservation_id,
+            ),
+        )
+
+    def _require_transaction(self, what: str) -> None:
+        if not self.store.in_transaction:
+            raise RuntimeError(f"a reservation is {what} inside a write transaction")
 
 
 def _text(document: Mapping[str, Any]) -> str:
