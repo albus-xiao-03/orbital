@@ -368,6 +368,25 @@ class StaleSelection:
         )
 
 
+def stopped_line_for(
+    reason: str,
+    task_id: str,
+    authorized: tuple[str | None, int | None],
+    stale: StaleSelection,
+) -> dict[str, Any]:
+    """The final ``stopped`` line (plan R2 sections 6.6, 6.7; D13): *reason* (``stale_selection``
+    or ``resend_stale``), the task, the selection it was *authorized* for (session and revision)
+    and the current one, as *stale* found it."""
+    session_id, revision = authorized
+    return {
+        "type": "stopped",
+        "reason": reason,
+        "task_id": task_id,
+        "authorized": {"claude_session_id": session_id, "selection_revision": revision},
+        "current": stale.current(),
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class RetryLimits:
     """How many records the store keeps and for how long (``ORBITAL_RETRY_RECORD_*``)."""
@@ -554,20 +573,17 @@ class RetryRecord:
         )
 
     def stopped_line(self, reason: str) -> dict[str, Any]:
-        """The final ``stopped`` line (plan R2 section 6.7) of a record refused
-        ``stale_selection``: *reason* is ``stale_selection`` or ``resend_stale``."""
+        """The final ``stopped`` line (plan R2 section 6.7) of a record marked
+        ``stale_selection``: *reason* is ``stale_selection`` or ``resend_stale``; the selection
+        the command was authorized for, and the current one as found when it was marked."""
         if self.stale is None:
             raise ValueError("only a stale_selection record has a stopped line")
-        return {
-            "type": "stopped",
-            "reason": reason,
-            "task_id": self.task_id,
-            "authorized": {
-                "claude_session_id": self.expected_session_id,
-                "selection_revision": self.expected_selection_revision,
-            },
-            "current": self.stale.current(),
-        }
+        return stopped_line_for(
+            reason,
+            self.task_id,
+            (self.expected_session_id, self.expected_selection_revision),
+            self.stale,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -705,8 +721,10 @@ class RetryStore:
         return self._change(task_id, lambda record, at: record.refused(code, at))
 
     def mark_stale(self, task_id: str, stale: StaleSelection) -> RetryRecord | None:
-        """Mark the record ``stale_selection``; ``None`` when there is no record any more."""
-        return self._change(task_id, lambda record, _at: record.stale_selection(stale))
+        """Mark the record ``stale_selection``, unless it already is: its first marking, and
+        the selection that found, stand (``resend_stale`` repeats them); ``None`` when there is
+        no record any more."""
+        return self._change(task_id, lambda record, _at: _marked_stale(record, stale))
 
     def forget(self, task_id: str) -> bool:
         """Delete the record of *task_id*, whose task was settled and read; ``True`` if there
@@ -974,6 +992,13 @@ class RetryStore:
                 f"cannot delete {self._directory / name} ({exc.strerror})"
             ) from None
         return True
+
+
+def _marked_stale(record: RetryRecord, stale: StaleSelection) -> RetryRecord:
+    """*record* marked ``stale_selection`` with *stale*, or as it is if it already was."""
+    if record.state is RetryState.STALE_SELECTION:
+        return record
+    return record.stale_selection(stale)
 
 
 def _read_at_most(descriptor: int, limit: int) -> bytes:
