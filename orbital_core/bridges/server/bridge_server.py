@@ -7,7 +7,9 @@ here is the executor of Claude Code's tool commands, one per worker sandbox user
 
 - ``/x1/`` for the host's executor link, under the executor key (:mod:`.request_handler`):
   hello, the host's lease, the host's tool commands, their receipts and the executor's state,
-  and from R2 the replies the host delivers (``deliver_reply``) and their receipts;
+  and from R2 the replies the host delivers (``deliver_reply``) and their receipts, and the
+  capacity reservations it asks for (``reserve_capacity``, ``cancel_reservation``) with the
+  outbox's free capacity;
 - ``/e1/``, the exec service, under each dispatch's own tokens (:mod:`.exec_service`): the
   commands the launcher's exec client sends, and its control operations;
 - the worker socket (R2 sections 6.4, 7.3; :mod:`.worker_server`), where ``orbital-report``
@@ -21,7 +23,8 @@ answer that depends on it; its evidence stream is the host's to read (``GET /x1/
 from R2 the worker's events too: the control events with the state, the milestones at
 ``GET /x1/progress``. At start the executor sweeps what an earlier incarnation left (its
 dispatch cgroups killed, every dispatch it had stated ``lost``, every reporting window it left
-open closed ``executor_restarted``) before it answers anyone, under a new epoch.
+open closed ``executor_restarted``) before it answers anyone, under a new epoch, and notes its
+outbox's newest sequence then: every event the epoch writes is numbered above it.
 
 R2's layout: the ``orbital-report`` shim is written to ``<state>/bin`` at start. When the
 commands run as another user than the executor, the state directory is ``0711`` and ``bin/``
@@ -62,6 +65,7 @@ from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.event_class import EventClass
 from orbital_core.bridges.models.event_page import DEFAULT_PAGE_EVENTS
 from orbital_core.bridges.models.executor_command import (
+    CapacityReservation,
     DeliverReply,
     ExecutorCommand,
     ExecutorCommandKind,
@@ -78,7 +82,11 @@ from orbital_core.bridges.models.utils import (
     is_uuid,
     utc_now,
 )
-from orbital_core.bridges.reports.capability_registry import CapabilityRegistry, CloseReason
+from orbital_core.bridges.reports.capability_registry import (
+    CapabilityRegistry,
+    CloseReason,
+    TimeBoundUnavailableError,
+)
 from orbital_core.bridges.reports.peer_attribution import PeerAttribution
 from orbital_core.bridges.reports.report_outbox import ReportOutbox, ReportStore, ReportStoreError
 from orbital_core.bridges.server.errors import ExecutorRefusalError, ExecutorStartError
@@ -175,6 +183,7 @@ class BridgeServer:
         self._guard = threading.RLock()
         self._time = SharedTimeBound(config.drift_ppm)
         self.epoch = secrets.token_hex(16)
+        self._epoch_start_seq = 0
         self.started_at: datetime | None = None
         self._started_boot_ns = 0
         self._lease: dict[str, Any] | None = None
@@ -282,6 +291,12 @@ class BridgeServer:
             raise ExecutorStartError(
                 f"the reporting windows an earlier executor left open cannot be closed ({exc})"
             ) from None
+        try:
+            # R2 L427: every event this epoch writes is numbered above it, so the host reads
+            # a store restored from a copy on from here (the closures above wrote no event).
+            self._epoch_start_seq = outbox.latest_seq()
+        except ReportStoreError as exc:
+            raise ExecutorStartError(f"the outbox cannot be read ({exc})") from None
         boot: str | None = None
         with contextlib.suppress(OSError):
             boot = boot_id()
@@ -594,7 +609,8 @@ class BridgeServer:
 
     def _report_cutoff(self, dispatch_id: str) -> CloseReason | None:
         """The capability registry's hook at each admission instant: the supervisor's
-        cutoff, once it runs (before, nothing is served)."""
+        cutoff, once it runs (before, nothing is served), raising its
+        :class:`TimeBoundUnavailableError` while the deadline cannot be judged."""
         supervisor = self._supervisor
         return None if supervisor is None else supervisor.report_cutoff(dispatch_id)
 
@@ -689,7 +705,9 @@ class BridgeServer:
         Commands are applied one at a time; each one's effect (a dispatch's record, its tree)
         is written by the supervisor before its receipt is recorded and answered. A copy of a
         command with other content is answered from the record, and the conflict recorded. The
-        record keeps a reply's digest and size, never its body (R2 section 6.6)."""
+        record keeps a reply's digest and size, never its body (R2 section 6.6). Every answer
+        also carries the outbox's free capacity after the command (``outbox_free``, R2 section
+        7.2)."""
         try:
             command = ExecutorCommand.from_dict(document)
             envelope = command.to_dict()
@@ -713,7 +731,11 @@ class BridgeServer:
                         "command_conflict",
                         detail={"command_id": command.command_id, "kind": command.kind.value},
                     )
-                return {"boot_ns": self._boot(), "receipt": existing.receipt}
+                return {
+                    "boot_ns": self._boot(),
+                    "receipt": existing.receipt,
+                    "outbox_free": self._outbox_free(),
+                }
             if command.epoch != self.epoch:
                 receipt = _receipt(
                     command,
@@ -735,7 +757,8 @@ class BridgeServer:
                         "reason": receipt.reason,
                     },
                 )
-        return {"boot_ns": self._boot(), "receipt": receipt.to_dict()}
+            free = self._outbox_free()
+        return {"boot_ns": self._boot(), "receipt": receipt.to_dict(), "outbox_free": free}
 
     def _apply(self, command: ExecutorCommand) -> CommandReceipt:
         supervisor = self._require_supervisor()
@@ -752,6 +775,11 @@ class BridgeServer:
             state, reason, detail = supervisor.extension_command(kind.value, command.payload)
         elif kind is ExecutorCommandKind.DELIVER_REPLY:
             return self._deliver_reply(command)
+        elif kind in (
+            ExecutorCommandKind.RESERVE_CAPACITY,
+            ExecutorCommandKind.CANCEL_RESERVATION,
+        ):
+            return self._reservation_command(command)
         else:  # pragma: no cover - every kind is handled
             return _receipt(command, ReceiptState.REFUSED, "not_implemented", {"kind": kind.value})
         return _receipt(command, ReceiptState(state), reason, detail)
@@ -759,8 +787,9 @@ class BridgeServer:
     def _deliver_reply(self, command: ExecutorCommand) -> CommandReceipt:
         """``deliver_reply`` (R2 sections 6.2, 7.2): judged and, while its task's window is
         open, stored by the capability registry (:meth:`CapabilityRegistry.deliver`). A record
-        that fails refuses the command whole: nothing was applied and nothing is recorded, so
-        the host may send the same command again."""
+        that fails, or a window whose cutoff cannot be judged now (the time bound gone but not
+        yet lost: ``503 time_bound_unavailable``), refuses the command whole: nothing was
+        applied and nothing is recorded, so the host may send the same command again."""
         try:
             reply = DeliverReply.from_dict(command.payload)
         except ValueError as exc:
@@ -769,8 +798,44 @@ class BridgeServer:
             delivery = self.reports.deliver(command.command_id, reply)
         except ReportStoreError as exc:
             raise ExecutorStoreError(f"the reply could not be stored ({exc})") from exc
+        except TimeBoundUnavailableError as exc:
+            raise ExecutorRefusalError(
+                503,
+                ErrorCode.TIME_BOUND_UNAVAILABLE,
+                "The executor has no time bound now, so the task's reporting window cannot be "
+                "judged; nothing was applied, and the same command may be sent again.",
+            ) from exc
         reason = None if delivery.reason is None else delivery.reason.value
         return _receipt(command, delivery.state, reason, delivery.detail)
+
+    def _reservation_command(self, command: ExecutorCommand) -> CommandReceipt:
+        """``reserve_capacity`` and ``cancel_reservation`` (R2 sections 6.6, 7.2): judged and
+        stored by the capability registry (:meth:`CapabilityRegistry.reserve`,
+        :meth:`CapabilityRegistry.cancel_reservation`) before the answer. A record that fails
+        refuses the command whole: nothing was stored and nothing is recorded, so the host may
+        send the same command again."""
+        try:
+            reservation = CapacityReservation.from_dict(command.payload)
+        except ValueError as exc:
+            return _receipt(command, ReceiptState.REFUSED, "invalid_payload", {"message": str(exc)})
+        try:
+            if command.kind is ExecutorCommandKind.RESERVE_CAPACITY:
+                outcome = self.reports.reserve(command.command_id, reservation)
+            else:
+                outcome = self.reports.cancel_reservation(command.command_id, reservation)
+        except ReportStoreError as exc:
+            raise ExecutorStoreError(f"the reservation could not be stored ({exc})") from exc
+        reason = None if outcome.reason is None else outcome.reason.value
+        return _receipt(command, outcome.state, reason, outcome.detail)
+
+    def _outbox_free(self) -> int | None:
+        """The outbox's free capacity now, for a command's answer (R2 section 7.2); ``None``,
+        logged, when the record cannot be read, so the answer still goes out."""
+        try:
+            return self.reports.outbox_free()
+        except ReportStoreError as exc:
+            self.log.warning("the outbox's free capacity could not be read (%s)", exc)
+            return None
 
     def reply_receipt(self, reply_id: str) -> dict[str, Any]:
         """``GET /x1/replies/<reply_id>`` (R2 section 7.2): the executor's receipt for a
@@ -784,6 +849,21 @@ class BridgeServer:
                 404, ErrorCode.REPLY_NOT_FOUND, f"No reply with id {reply_id} is stored."
             )
         return {"boot_ns": self._boot(), "receipt": stored.receipt().to_dict()}
+
+    def reservation_document(self, reservation_id: str) -> dict[str, Any]:
+        """``GET /x1/reservations/<reservation_id>`` (R2 sections 6.6, 7.2): the executor's
+        record of the reservation, ``null`` when none is stored (a ``404`` would be ambiguous
+        with an executor without the route), and the outbox's free capacity."""
+        try:
+            stored = self.reports.reservations.find(reservation_id)
+            free = self.reports.outbox_free()
+        except ReportStoreError as exc:
+            raise ExecutorStoreError(f"the reservation could not be read ({exc})") from exc
+        return {
+            "boot_ns": self._boot(),
+            "reservation": None if stored is None else stored.to_dict(),
+            "outbox_free": free,
+        }
 
     def command_status(self, command_id: str) -> dict[str, Any]:
         row = self._require_registry().command(command_id)
@@ -839,26 +919,39 @@ class BridgeServer:
         }
 
     def _events(self, event_class: EventClass, after: int, limit: int, wait: int) -> dict[str, Any]:
-        """A page of *event_class*'s events after *after*, and the outbox's newest sequence.
+        """A page of *event_class*'s events after *after*, the outbox's newest sequence, and
+        the one this epoch began at (``epoch_start_seq``): every event this process wrote is
+        above it, so the host reads a store restored from a copy on from there (R2 L427).
 
         The read first marks that class's events up to *after* ingested: the host commits a
         page before it asks for the next. Only the progress share counts what is not
-        ingested, so a mark that cannot be written is logged and the page still served. The
-        wait holds no lock; it returns at the first event after *after*, or when it ends
-        (an empty page: the stream's heartbeat)."""
+        ingested, so a mark that cannot be written is logged and the page still served. A
+        control read then releases the reservations of the streams the cursor has passed (R2
+        section 6.6). The wait holds no lock; it returns at the first event after *after*, or
+        when it ends (an empty page: the stream's heartbeat). A control read's wait also
+        ends once a window's final notice is written after the read began: its release
+        needs no new event, so the host, reading again at once, has it released by that read
+        rather than by the one after the wait. A cursor beyond the outbox's
+        newest sequence was never given by this outbox (it was restored from a copy, or is
+        another store's): the read then marks and releases nothing and answers at once."""
         outbox = self._require_outbox()
+        # Taken before anything is released: a notice given after it ends the wait.
+        notices = outbox.notices() if event_class is EventClass.CONTROL else None
         try:
-            try:
-                outbox.mark_ingested(event_class, after)
-            except ReportStoreError as exc:
-                self.log.warning(
-                    "the outbox could not mark the %s events up to %d ingested (%s)",
-                    event_class.value,
-                    after,
-                    exc,
-                )
-            if wait > 0:
-                outbox.wait(event_class, after, wait)
+            if after <= outbox.latest_seq():
+                try:
+                    outbox.mark_ingested(event_class, after)
+                except ReportStoreError as exc:
+                    self.log.warning(
+                        "the outbox could not mark the %s events up to %d ingested (%s)",
+                        event_class.value,
+                        after,
+                        exc,
+                    )
+                if event_class is EventClass.CONTROL:
+                    self._release_delivered(after)
+                if wait > 0:
+                    outbox.wait(event_class, after, wait, notices)
             page = outbox.page(event_class, after, limit)
             latest = outbox.latest_seq()
         except ReportStoreError as exc:
@@ -866,7 +959,21 @@ class BridgeServer:
         return {
             "events": [event.to_dict() for event in page],
             "latest_executor_seq": latest,
+            "epoch_start_seq": self._epoch_start_seq,
         }
+
+    def _release_delivered(self, after: int) -> None:
+        """Release the reservations of the streams the host's control cursor *after* has
+        passed (R2 section 6.6). A release that cannot be written is logged and the page
+        still served; the next read releases them."""
+        try:
+            self.reports.release_delivered(after)
+        except ReportStoreError as exc:
+            self.log.warning(
+                "the reservations of the streams read up to %d could not be released (%s)",
+                after,
+                exc,
+            )
 
     def _require_registry(self) -> TaskRegistry:
         if self._registry is None:
