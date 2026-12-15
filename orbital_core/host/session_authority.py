@@ -91,10 +91,14 @@ from orbital_core.bridges.models.error_detail import ErrorDetail
 from orbital_core.bridges.models.event_class import EventClass
 from orbital_core.bridges.models.event_kind import EventKind
 from orbital_core.bridges.models.executor_command import (
+    CapacityReservation,
     DeliverReply,
     DeliveryRefusal,
     ExecutorCommand,
     ExecutorCommandKind,
+    ExecutorReservation,
+    ReservationRefusal,
+    ReservationState,
 )
 from orbital_core.bridges.models.hold_kind import HoldKind
 from orbital_core.bridges.models.launcher_command import (
@@ -143,10 +147,12 @@ from orbital_core.bridges.models.task_event import PayloadTooLargeError
 from orbital_core.bridges.models.task_record import (
     CodexSkill,
     DeadlineExtension,
+    DeferralReason,
     EndpointEnforcement,
     EnforcementState,
     ExtensionOutcome,
     SkillCheck,
+    TaskDeferral,
     TaskOrigin,
     TaskRecord,
     Termination,
@@ -170,7 +176,8 @@ from orbital_core.bridges.models.utils import (
     utc_now,
 )
 from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode, WorkerSkillScope
-from orbital_core.bridges.models.working_state import WorkingState
+from orbital_core.bridges.models.working_state import REPORT_CAPACITY, WorkingState
+from orbital_core.bridges.reports.utils import EventBounds
 from orbital_core.bridges.utils import encode_base64
 from orbital_core.host.authority_store import (
     AttestationUse,
@@ -182,6 +189,7 @@ from orbital_core.host.authority_store import (
     ExtensionRow,
     IssuedDocument,
     ReplyRow,
+    ReservationRow,
     SelectionRow,
     StorageUnavailableError,
 )
@@ -196,14 +204,36 @@ from orbital_core.host.decision_verifier import (
     VerifiedDecision,
     peek_decision_id,
 )
-from orbital_core.host.event_log import EventCursorError, EventLog, ReplyConflictError
+from orbital_core.host.event_log import (
+    EventCursorError,
+    EventCursorExpiredError,
+    EventLog,
+    ReplyConflictError,
+)
 from orbital_core.host.executor_link import ExecutorLink, command_to_send
+from orbital_core.host.host_config import (
+    DEFAULT_DEFERRED_TASK_MAX_SECONDS,
+    DEFAULT_EVENT_STORE_LIMIT,
+)
 from orbital_core.host.launcher_link import (
     LauncherLink,
     executor_report,
     grant_skill_fields,
     intake_worker_skill,
     worker_skill_labels,
+)
+from orbital_core.host.report_capacity import (
+    GRANT_POLL_SECONDS,
+    GRANT_RENEWED,
+    STORE_READER_PINNED,
+    TRANSITION_CLOSED,
+    UNRESOLVED,
+    CapacityLedger,
+    CapacitySizes,
+    GrantState,
+    GrantStep,
+    StoreMeter,
+    grant_reservation,
 )
 from orbital_core.host.skill_registry import VIA_ENROLL, VIA_REGISTER, SkillRegistry
 from orbital_core.host.transition_coordinator import (
@@ -284,6 +314,10 @@ INSTRUMENT_EFFECTS = BREACH_EFFECTS | {"response"}
 ENDED_RECORDS = frozenset({"process_ended", "launch_failed", "dispatch_lost"})
 # The launcher's records noted on the task as they are (sections 5.7 and D31).
 NOTED_RECORDS = frozenset({"cwd_outside_tree", "quarantined", "quarantine_failed"})
+# The causes of the launcher's ``work_closed`` that mean the deadline was reached (R2 section
+# 6.1): a stepped time basis is recorded as the cause of a late freeze. A lost time bound is
+# not one.
+DEADLINE_REACHED_CAUSES = frozenset({"deadline", "time_basis_stepped"})
 # A transition closed with one of these closures is an activation that failed (section 7.6).
 FAILED_CLOSURES = frozenset(
     {
@@ -657,10 +691,15 @@ class SessionAuthority(TransitionCoordinator):
         relay: CodexLink,
         clock_skew_seconds: int = 300,
         retained_tasks: int = 100,
+        capacity: CapacitySizes | None = None,
+        deferred_task_max_seconds: int = DEFAULT_DEFERRED_TASK_MAX_SECONDS,
+        meter: StoreMeter | None = None,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         if retained_tasks < 1:
             raise ValueError("retained_tasks must be at least 1")
+        if deferred_task_max_seconds < 1:
+            raise ValueError("deferred_task_max_seconds must be at least 1")
         self._store = store
         self._retained = retained_tasks
         self._epoch = epoch
@@ -671,6 +710,12 @@ class SessionAuthority(TransitionCoordinator):
         self._skew = clock_skew_seconds
         self._now = now
         self._lock = threading.RLock()
+        # R2 section 6.6: the executor epoch under which the executor grants the host had not
+        # settled were last reconciled by their ids (none since this start); nothing is
+        # dispatched under another while any is unsettled. One reconciliation or cancellation
+        # pass runs at a time (``_grants_lock``, never taken under ``_lock``).
+        self._grants_epoch: str | None = None
+        self._grants_lock = threading.Lock()
         self._nonces = NonceCache(ttl_seconds=2 * clock_skew_seconds)
         self._key: CoordinatorKey | None = None
         self._listeners: list[Callable[[MessageAuthenticator | None], None]] = []
@@ -681,7 +726,8 @@ class SessionAuthority(TransitionCoordinator):
         self._dispatch_lock = threading.Lock()
         self._dispatchers: dict[str, threading.Thread] = {}
         self._closing = threading.Event()
-        # R2's capacity step (section 8.1 step 2), empty in R1a; fixtures hold it.
+        # The capacity step's hook (section 8.1 step 2), empty: R2 takes the host's reservation
+        # and the executor's grant in the commitment's wait instead; fixtures hold it.
         self.capacity_step: Callable[[TaskRecord], None] = _no_capacity
         # Called with X right before 2a's transaction, no lock held; fixtures hold it.
         self.before_authority: Callable[[SelectionTransition], None] = _no_authority_hook
@@ -689,9 +735,28 @@ class SessionAuthority(TransitionCoordinator):
         # skill by one caller at a time, without the authority's lock.
         self._skills = SkillRegistry(store)
         self._skill_lock = threading.Lock()
+        # R2 (section 6.6, D18): the capacity ledger, whose reservations admit or defer each
+        # task; a task deferred longer than the maximum since its intake closes unstarted.
+        self._capacity = CapacityLedger(
+            store,
+            capacity or CapacitySizes.of(DEFAULT_EVENT_STORE_LIMIT, EventBounds()),
+        )
+        self._deferred_max = deferred_task_max_seconds
+        # R2 (section 6.6, D20): the store as measured, which defers admission while its files
+        # are above the physical limit or its volume below the free-space floor; without a
+        # meter (the in-process stacks), the store always admits and the floor is never reached.
+        self._meter = meter
         # R2 (sections 6.1 and 6.2): the task events. The log observes every task the store
-        # writes from here on and appends its lifecycle events in the same transaction.
-        self._events = EventLog(store, host_instance_id=epoch.host_instance_id, clock=now)
+        # writes from here on and appends its lifecycle events in the same transaction, and
+        # releases a task's reservation in the one that makes its stream final. Below the
+        # floor it writes no progress or late event and reclaims nothing by compaction.
+        self._events = EventLog(
+            store,
+            host_instance_id=epoch.host_instance_id,
+            clock=now,
+            capacity=self._capacity,
+            floor=self._at_floor,
+        )
         self._events.install()
         # R2 (section 6.3): the submissions in flight, counted by reply id (two of one reply may
         # overlap); while one is, the reply's first send may be too, and the forwarder leaves
@@ -712,6 +777,11 @@ class SessionAuthority(TransitionCoordinator):
     @property
     def store(self) -> AuthorityStore:
         return self._store
+
+    @property
+    def capacity(self) -> CapacityLedger:
+        """The capacity ledger (R2 section 6.6)."""
+        return self._capacity
 
     @property
     def events(self) -> EventLog:
@@ -852,6 +922,16 @@ class SessionAuthority(TransitionCoordinator):
         with self._store.reading():
             return self._events.with_events(self.task(task_id))
 
+    def task_document(self, task_id: str) -> dict[str, Any]:
+        """``GET /v2/tasks/<id>`` (R2 section 7.1): the task as :meth:`task_read` shows it,
+        with ``host_instance_id`` beside the record's keys, as on every read (a change tells
+        the client the host service restarted); a client parses the record ignoring the keys
+        it does not know (D14)."""
+        return {
+            **self.task_read(task_id).to_dict(),
+            "host_instance_id": self._epoch.host_instance_id,
+        }
+
     def with_events(self, task: TaskRecord) -> TaskRecord:
         """*task* as :meth:`task_read` shows it, for a record just written (an intake's)."""
         return self._events.with_events(task)
@@ -861,13 +941,25 @@ class SessionAuthority(TransitionCoordinator):
     ) -> dict[str, Any]:
         """A page of a task's events (R2 section 7.1), waiting up to *wait* seconds for an
         actionable event, a full page or the settled task's reports, with no lock held while it
-        waits (D20); ``unknown_task``, or ``invalid_request`` for a cursor past the task's
-        latest event. A read for the *coordinator* (the agent gateway's) records when each
-        question on its page was first served to it (R2 section 6.3)."""
+        waits (D20); ``unknown_task``, ``invalid_request`` for a cursor past the task's latest
+        event, or ``cursor_expired`` for one below the events it retains (R2 section 6.6),
+        naming ``earliest_retained_seq`` and ``host_instance_id``: the read resumes from
+        ``earliest_retained_seq`` - 1. A read for the *coordinator* (the agent gateway's)
+        records when each question on its page was first served to it (R2 section 6.3)."""
         try:
             page = self._events.read(task_id, after=after, limit=limit, wait=wait)
         except EventCursorError as exc:
             raise AuthorityError(ErrorCode.INVALID_REQUEST, str(exc), task_id=task_id) from None
+        except EventCursorExpiredError as exc:
+            raise AuthorityError(
+                ErrorCode.CURSOR_EXPIRED,
+                str(exc),
+                task_id=task_id,
+                detail={
+                    "earliest_retained_seq": exc.earliest_retained_seq,
+                    "host_instance_id": exc.host_instance_id,
+                },
+            ) from None
         if page is None:
             raise AuthorityError(
                 ErrorCode.UNKNOWN_TASK, f"No task with id {task_id} is known.", task_id=task_id
@@ -879,8 +971,20 @@ class SessionAuthority(TransitionCoordinator):
     def executor_document(self) -> dict[str, Any]:
         """The operator's view of the executor link (:meth:`link_document`) with one entry per
         task's reporting stream, the unfinished ones first, then the most recently finished
-        (R2 section 7.1)."""
-        return {**self.link_document("executor"), "tasks": self._events.executor_tasks()}
+        (R2 section 7.1). R2 (sections 6.6 and 7.2): ``outbox``, the executor outbox's free
+        capacity as its last answer stated it (``None`` until one did), and ``grants``, the
+        executor grants the host has not settled, by state, with whether they are reconciled
+        under the executor's current epoch (:meth:`reconcile_grants`). Reading records
+        nothing."""
+        reading = self._executor.outbox
+        with self._lock:
+            grants = self._grants_view()
+        return {
+            **self.link_document("executor"),
+            "outbox": None if reading is None else reading.to_dict(),
+            "grants": grants,
+            "tasks": self._events.executor_tasks(),
+        }
 
     def ingest_events(
         self, stream: EventClass, page: Mapping[str, Any], *, sent_ns: int, received_ns: int
@@ -1308,7 +1412,7 @@ class SessionAuthority(TransitionCoordinator):
             now = self._now()
             with self._store.transaction():
                 record, created = self._intake(submission, key, fetched, now)
-        if created and record.dispatch_state is DispatchState.ACCEPTED:
+        if created and record.dispatch_state in WAITING_STATES:
             self._begin_dispatch(record.task_id)
         if created and record.attestation_id is not None:
             self.report_attestations()
@@ -1422,7 +1526,7 @@ class SessionAuthority(TransitionCoordinator):
         refusal = working.state.task_refusal
         if refusal is not None or selection is None:
             code, reason = refusal if refusal is not None else (ErrorCode.NO_SELECTION, None)
-            if working.state is WorkingState.HELD:
+            if working.state is WorkingState.HELD or working.reason == REPORT_CAPACITY:
                 reason = working.reason
             raise AuthorityError(code, _refusal_message(working), task_id=task_id, reason=reason)
         # 7. The links are up and the CLI mode is qualified.
@@ -1457,9 +1561,22 @@ class SessionAuthority(TransitionCoordinator):
             worker_reports_enabled=submission.worker_reports,
             follow_up_of=submission.follow_up_of,
         )
+        # R2 (section 6.6, D18): the task's reservation, held now when the check passes;
+        # otherwise the task is deferred until a stream's release leaves room for it. D20: a
+        # task holding its reservation is deferred all the same while the store, measured now,
+        # does not admit it (``store_physical``), until a later measurement does.
+        check = self._capacity.check()
+        deferral = None
+        if not check.fits:
+            deferral = TaskDeferral(DeferralReason.REPORT_CAPACITY, check.holders, now)
+        elif not self._store_admits():
+            deferral = TaskDeferral(DeferralReason.STORE_PHYSICAL, (), now)
+        if deferral is not None:
+            record = record.with_changes(dispatch_state=DispatchState.DEFERRED, deferred=deferral)
         if attestation is not None:
             self._consume(attestation, "task", task_id, current, now)
         self._store.put_task(record, prompt=submission.prompt)
+        self._capacity.open(task_id, eid, now, held=check.fits)
         self._store.record(
             "task_accepted",
             now,
@@ -1480,6 +1597,8 @@ class SessionAuthority(TransitionCoordinator):
                 "follow_up_of": record.follow_up_of,
             },
         )
+        if record.deferred is not None:
+            self._note_deferral(record.task_id, None, record.deferred, now)
         return record, True
 
     def _require_follow_up(self, follow_up_of: str, engagement_id: str, task_id: str) -> None:
@@ -1973,6 +2092,16 @@ class SessionAuthority(TransitionCoordinator):
                 now,
                 task_id=task_id,
             )
+        if self._at_floor():
+            # R2 section 6.6 (D20): below the free-space floor only settlement, receipts and
+            # lifecycle events are written; nothing of the reply is recorded.
+            raise AuthorityError(
+                ErrorCode.STORAGE_UNAVAILABLE,
+                "The host store's volume is below its free-space floor, which is kept for "
+                "settlement, receipts and lifecycle events; the reply was not accepted and "
+                "nothing was delivered. Send it again, with the same reply id, later.",
+                task_id=task_id,
+            )
         if not self._executor.up:
             raise AuthorityError(
                 ErrorCode.EXECUTOR_UNREACHABLE,
@@ -2171,8 +2300,9 @@ class SessionAuthority(TransitionCoordinator):
 
     def reply_document(self, task_id: str, reply_id: str, *, wait: float) -> dict[str, Any]:
         """A reply's receipt (R2 section 7.1), waiting up to *wait* seconds for it to change,
-        with no lock held while it waits; ``unknown_task``, or ``reply_not_found`` for a reply
-        the host does not hold for that task."""
+        with no lock held while it waits, and ``host_instance_id``, as on every read;
+        ``unknown_task``, or ``reply_not_found`` for a reply the host does not hold for that
+        task."""
         self.task(task_id)
         receipt = self._events.read_receipt(task_id, reply_id, wait=wait)
         if receipt is None:
@@ -2181,7 +2311,11 @@ class SessionAuthority(TransitionCoordinator):
                 f"The host holds no reply {reply_id} for task {task_id}.",
                 task_id=task_id,
             )
-        return {"task_id": task_id, "receipt": receipt.to_dict()}
+        return {
+            "task_id": task_id,
+            "host_instance_id": self._epoch.host_instance_id,
+            "receipt": receipt.to_dict(),
+        }
 
     # --- requests (sections 6.3, 8.1 and 8.3) ----------------------------------------------
 
@@ -3410,7 +3544,7 @@ class SessionAuthority(TransitionCoordinator):
             created_at=now,
             updated_at=now,
         )
-        self._store.insert_transition(
+        self._record_transition(
             transition,
             {
                 "decision_id": decision.decision_id,
@@ -3489,7 +3623,7 @@ class SessionAuthority(TransitionCoordinator):
             created_at=now,
             updated_at=now,
         )
-        self._store.insert_transition(
+        self._record_transition(
             transition,
             {
                 "decision_id": decision.decision_id,
@@ -3606,7 +3740,7 @@ class SessionAuthority(TransitionCoordinator):
             created_at=now,
             updated_at=now,
         )
-        self._store.insert_transition(
+        self._record_transition(
             transition,
             {
                 "decision_id": decision.decision_id,
@@ -4383,6 +4517,9 @@ class SessionAuthority(TransitionCoordinator):
             reserved = self._store.session(transition.to_session_id)
             if reserved is not None and reserved.state is SessionState.RESERVED:
                 self._store.put_session(reserved.with_state(SessionState.RETIRED))
+        if self._store.task(transition.first_task_id) is None:
+            # R2 (section 6.6): the first task's reservation, recorded at event 1, ends with X.
+            self._capacity.release(transition.first_task_id, now, TRANSITION_CLOSED)
         self._store.record(
             "transition_closed",
             now,
@@ -4400,6 +4537,7 @@ class SessionAuthority(TransitionCoordinator):
             error=ErrorDetail(code, message),
             dispatch_state=DispatchState.CLOSED,
             settled_at=now,
+            deferred=None,
         )
         self._store.put_task(closed)
         self._store.clear_task_prompt(task.task_id)
@@ -4508,11 +4646,26 @@ class SessionAuthority(TransitionCoordinator):
         """Section 8.1 step 3: revalidate from the stored authorization, then record the
         dispatch id with ``deadline_at`` and take the slot, in one transaction under the
         lock. A failed revalidation closes the task before dispatch with its reason; a busy
-        slot or an open transition keeps it waiting (``deferred``)."""
+        slot or an open transition keeps it waiting (``deferred``).
+
+        R2 (section 6.6, D18): so does report capacity. The host's reservation is taken last,
+        in a transaction of its own (step 2), once nothing else holds the task back, and a
+        release wakes the wait. With it held, the task stays deferred (``store_physical``, D20)
+        while the store, measured at each pass, is above its physical limit or its volume below
+        the free-space floor. A reporting task then asks the executor's grant for it, outside
+        the lock (section 7.2), and stays deferred (``outbox_capacity``) while the executor's
+        outbox has no room. A task deferred for capacity longer than
+        ``ORBITAL_DEFERRED_TASK_MAX_SECONDS`` since its intake closes ``not_started``
+        (``report_capacity``). A task that waits for the slot or a transition again is no
+        longer deferred for capacity: its record's deferral ends. After any restart nothing
+        is committed until the executor's grants are reconciled by their ids (``reconcile``,
+        :meth:`reconcile_grants`), outside the lock; a reconciliation the executor does not
+        answer counts as the executor unreachable."""
         links_until = time.monotonic() + LINK_WAIT_SECONDS
         deferred = False
         while True:
             self._check_closing()
+            seen = self._capacity.version
             with self._lock:
                 task = self._store.task(task_id)
                 if task is None or task.dispatch_state not in WAITING_STATES:
@@ -4523,33 +4676,58 @@ class SessionAuthority(TransitionCoordinator):
                     with self._store.transaction():
                         self._close_before_dispatch(task, refusal[0], refusal[1], now)
                     return None
+                if self._deferral_expired(task, now):
+                    with self._store.transaction():
+                        self._close_deferred(task, now)
+                    return None
                 wait = self._commit_wait(task)
+                if wait == "capacity" and self._take_capacity(task, now):
+                    links_until = time.monotonic() + LINK_WAIT_SECONDS
+                    continue  # held: the commitment's other items are checked again at once
+                if wait == "store":
+                    with self._store.transaction():
+                        self._defer(task, DeferralReason.STORE_PHYSICAL, (), now)
                 if wait is None:
                     return self._record_commitment(task, now)
-                if wait in {"launcher", "executor"} and time.monotonic() > links_until:
+                link = "executor" if wait == "reconcile" else wait
+                if link in {"launcher", "executor"} and time.monotonic() > links_until:
                     with self._store.transaction():
                         self._close_before_dispatch(
                             task,
                             ErrorCode.NOT_STARTED,
-                            f"The {wait} became unreachable before the dispatch was opened "
-                            f"({wait}_unreachable); nothing was started.",
+                            f"The {link} became unreachable before the dispatch was opened "
+                            f"({link}_unreachable); nothing was started.",
                             now,
                         )
                     return None
-                if wait in {"slot", "transition"} and not deferred:
-                    deferred = True
+                if wait in {"slot", "transition"} and (not deferred or task.deferred is not None):
                     with self._store.transaction():
+                        # R1a's wait, recorded once; R2: no longer a deferral for capacity.
                         self._store.put_task(
-                            task.with_changes(dispatch_state=DispatchState.DEFERRED)
+                            task.with_changes(dispatch_state=DispatchState.DEFERRED, deferred=None)
                         )
-                        self._store.record(
-                            "task_deferred",
-                            now,
-                            epoch=self._epoch.value,
-                            subject=task_id,
-                            detail={"waiting_for": wait},
-                        )
-            self._sleep(DISPATCH_POLL_SECONDS)
+                        if not deferred:
+                            self._store.record(
+                                "task_deferred",
+                                now,
+                                epoch=self._epoch.value,
+                                subject=task_id,
+                                detail={"waiting_for": wait},
+                            )
+                    deferred = True
+            if wait == "grant":
+                self._grant_step(task, seen)  # outside the lock: the executor is asked
+                links_until = time.monotonic() + LINK_WAIT_SECONDS
+            elif wait == "reconcile":
+                if self.reconcile_grants():  # outside the lock: the executor is asked
+                    links_until = time.monotonic() + LINK_WAIT_SECONDS
+                else:
+                    self._sleep(DISPATCH_POLL_SECONDS)
+            elif wait in {"capacity", "store"}:
+                self._capacity.wait(seen, DISPATCH_POLL_SECONDS)
+                links_until = time.monotonic() + LINK_WAIT_SECONDS
+            else:
+                self._sleep(DISPATCH_POLL_SECONDS)
 
     def _synchronized(self) -> bool:
         """Whether the host's clock reports itself synchronized. An unsynchronized clock
@@ -4568,7 +4746,9 @@ class SessionAuthority(TransitionCoordinator):
     def _revalidate(self, task: TaskRecord) -> tuple[ErrorCode, str] | None:
         """The stored authorization still holds (section 8.1 step 3): the engagement open, the
         coordinator credential not rotated since intake, no hold, the selection current; and
-        the host's clock synchronized, without which no deadline is enforced."""
+        the host's clock synchronized, without which no deadline is enforced. The drain hold
+        of the engagement's open transition is not one (:meth:`_holding`): the task waits for
+        that transition's outcome (:meth:`_commit_wait`)."""
         engagement = self._store.open_engagement()
         if engagement is None or engagement.engagement_id != task.engagement_id:
             return ErrorCode.AUTHORITY_REVOKED, "The task's engagement is no longer open."
@@ -4577,7 +4757,7 @@ class SessionAuthority(TransitionCoordinator):
                 ErrorCode.AUTHORITY_REVOKED,
                 "The coordinator credential was rotated after the task was taken in.",
             )
-        if self._open_holds(engagement.engagement_id):
+        if self._holding(engagement.engagement_id):
             return ErrorCode.SELECTION_HELD, "A hold is open; the task was not dispatched."
         selection = self._store.current_selection(engagement.engagement_id)
         current = None if selection is None else (selection.session_id, selection.revision)
@@ -4595,8 +4775,28 @@ class SessionAuthority(TransitionCoordinator):
             )
         return None
 
+    def _holding(self, engagement_id: str) -> list[RecoveryHold]:
+        """The open holds that close a task waiting for its commitment: every open hold of the
+        engagement but the drain hold of its open transition (D33). That hold is the
+        transition's own, and section 8.1 step 3 keeps a task whose slot is reserved for a
+        transition waiting until that transition's outcome, after which a committed change
+        makes it ``stale_selection``. A drain hold of any other transition, or one left open
+        once its transition has closed, still closes the task ``selection_held``."""
+        transition = self._store.open_transition(engagement_id)
+        return [
+            hold
+            for hold in self._open_holds(engagement_id)
+            if transition is None
+            or hold.kind is not HoldKind.DRAIN_PENDING
+            or hold.transition_id != transition.transition_id
+        ]
+
     def _commit_wait(self, task: TaskRecord) -> str | None:
-        """What the commitment still waits for: the slot, a transition's outcome, a link."""
+        """What the commitment still waits for: the slot, a transition's outcome, a link; after
+        a restart, the executor's grants reconciled by their ids (``reconcile``, R2 section
+        6.6); then report capacity, last, so that a task waiting for anything else takes no
+        capacity meanwhile: the host's reservation, the store as measured now (``store``, D20),
+        then, for a reporting task, the executor's grant for it (``grant``, section 7.2)."""
         if self._slot is not None and self._slot != task.task_id:
             return "slot"
         if self._store.open_transition(task.engagement_id) is not None:
@@ -4605,7 +4805,593 @@ class SessionAuthority(TransitionCoordinator):
             return "launcher"
         if not self._executor.up:
             return "executor"
+        if not self._grants_reconciled():
+            return "reconcile"
+        row = self._capacity.reservation(task.task_id)
+        if row is None or not row.is_held:
+            return "capacity"
+        if not self._store_admits():
+            return "store"
+        grant = GrantState(row.grant_state)
+        if self._reports(task) and grant in (GrantState.NONE, GrantState.REQUESTED):
+            return "grant"
         return None
+
+    # --- R2: capacity (section 6.6, D18) -----------------------------------------------------
+
+    def _take_capacity(self, task: TaskRecord, now: datetime) -> bool:
+        """Under the lock, step 2's host reservation for *task*: held, in a transaction of its
+        own, once the check passes (``True``). Until then the task stays deferred, its record
+        following the tasks it waits on."""
+        with self._store.transaction():
+            if self._capacity.reservation(task.task_id) is None:
+                # Taken in before the ledger kept reservations.
+                self._capacity.open(task.task_id, task.engagement_id, now, held=False)
+            check = self._capacity.hold(task.task_id, now)
+            if check is None or check.fits:
+                return True
+            self._defer(task, DeferralReason.REPORT_CAPACITY, check.holders, now)
+        return False
+
+    def _defer(
+        self, task: TaskRecord, reason: DeferralReason, waiting_on: tuple[str, ...], now: datetime
+    ) -> None:
+        """In the caller's transaction, keep *task* deferred for capacity (*reason*), waiting on
+        the tasks *waiting_on*: its record's deferral follows them, ``since`` kept from when the
+        deferral began, and the timeline records it whenever its reason changes."""
+        noted = task.deferred
+        deferral = TaskDeferral(reason, waiting_on, now if noted is None else noted.since)
+        if deferral != noted or task.dispatch_state is not DispatchState.DEFERRED:
+            self._store.put_task(
+                task.with_changes(dispatch_state=DispatchState.DEFERRED, deferred=deferral)
+            )
+        self._note_deferral(task.task_id, noted, deferral, now)
+
+    def _note_deferral(
+        self, task_id: str, noted: TaskDeferral | None, deferral: TaskDeferral, now: datetime
+    ) -> None:
+        """The timeline's record of a task deferred for capacity, beside R1a's ``slot`` and
+        ``transition``: once when its deferral begins and again whenever its reason changes
+        (its ``task_deferred`` events follow its record)."""
+        if noted is not None and noted.reason is deferral.reason:
+            return
+        self._store.record(
+            "task_deferred",
+            now,
+            epoch=self._epoch.value,
+            subject=task_id,
+            detail={"waiting_for": deferral.reason.value, "waiting_on": list(deferral.waiting_on)},
+        )
+
+    def _deferral_expired(self, task: TaskRecord, now: datetime) -> bool:
+        """Whether *task*, an ordinary task deferred for capacity, was taken in at least
+        ``ORBITAL_DEFERRED_TASK_MAX_SECONDS`` ago (by the host's clock). An approved first task
+        waits under its signed cutoff instead."""
+        return (
+            task.deferred is not None
+            and task.origin is not TaskOrigin.TRANSITION
+            and (now - task.accepted_at).total_seconds() >= self._deferred_max
+        )
+
+    def _close_deferred(self, task: TaskRecord, now: datetime) -> None:
+        """Close an expired deferral ``not_started`` (``report_capacity``), in a transaction:
+        the closure releases its reservation. Resubmitting it is a new action."""
+        self._close_before_dispatch(
+            task,
+            ErrorCode.NOT_STARTED,
+            f"The task waited {self._deferred_max} s for report capacity without a dispatch "
+            "(report_capacity); nothing was started. Resubmitting it is a new action.",
+            now,
+        )
+
+    def expire_deferrals(self) -> int:
+        """R2 section 6.6, the host's sweep: close each ordinary task deferred for capacity
+        longer than ``ORBITAL_DEFERRED_TASK_MAX_SECONDS`` since its intake, whether or not its
+        dispatch thread still runs. How many it closed."""
+        closed = 0
+        with self._lock:
+            now = self._now()
+            for task in self._store.deferred_tasks():
+                if self._deferral_expired(task, now):
+                    with self._store.transaction():
+                        self._close_deferred(task, now)
+                    closed += 1
+        return closed
+
+    # --- R2: the physical store (section 6.6, D20) -------------------------------------------
+
+    def _store_admits(self) -> bool:
+        """At an admission check: whether the store, measured now, admits a task (its files
+        within the physical limit, its volume above the free-space floor). Always, without a
+        meter."""
+        return self._meter is None or self._meter.admits()
+
+    def _at_floor(self) -> bool:
+        """Whether the store's volume was last measured below its free-space floor: the host
+        then writes only settlement, receipts and lifecycle events. Never, without a meter."""
+        return self._meter is not None and self._meter.at_floor()
+
+    def checkpoint_store(self) -> None:
+        """R2 section 6.6 (D20), on the reports thread every ``CHECKPOINT_SECONDS``: a passive
+        checkpoint of the store, which never waits for a reader, then its measurement. The
+        first measurement of an episode below the free-space floor records
+        ``store_reader_pinned`` with the processes other than the host that hold the store's
+        files open, for the operator to end the reader that keeps the log from restarting.
+        The checkpoint is attempted throughout: once that reader ends, the log restarts from
+        its start and admissions resume."""
+        meter = self._meter
+        if meter is None:
+            return
+        found = meter.checkpoint()
+        if not meter.pinned_due(found):
+            return
+        holders = self._store.holders()
+        with self._lock:
+            now = self._now()
+            with self._store.transaction():
+                self._store.record(
+                    STORE_READER_PINNED,
+                    now,
+                    epoch=self._epoch.value,
+                    detail={
+                        "volume_free_bytes": found.volume_free_bytes,
+                        "free_space_min_bytes": meter.floor,
+                        "used_bytes": found.used,
+                        "wal_bytes": found.wal_bytes,
+                        "holders": holders,
+                    },
+                )
+        meter.note_pinned(now, holders)
+        LOG.warning(
+            "the host store's volume has %s bytes free, below its floor of %d bytes: only "
+            "settlement, receipts and lifecycle events are written; processes holding the "
+            "store's files open: %s",
+            found.volume_free_bytes,
+            meter.floor,
+            ", ".join(f"{item['pid']} ({item['command'] or '?'})" for item in holders)
+            or "none found",
+        )
+
+    # --- R2: the executor's grant (sections 6.6 and 7.2) ------------------------------------
+
+    def _reports(self, task: TaskRecord) -> bool:
+        """Whether *task*'s dispatch reports (R2 section 7.2): its launcher reports a worker
+        skill, so its grant carries R2's keys, and its reports are on. Only such a dispatch
+        gets a capability and a stream, so only it needs the executor's grant."""
+        return self._launcher.worker_skill is not None and task.worker_reports_enabled
+
+    def _grant_step(self, task: TaskRecord, seen: int) -> None:
+        """Outside the lock, the commitment's ``grant`` wait (sections 6.6 and 7.2): the
+        executor's grant asked for (:meth:`_obtain_grant`). Granted, or the task closed
+        meanwhile: the commitment is checked again at once. An outbox without room keeps the
+        task deferred (``outbox_capacity``), waiting on the tasks whose grants the outbox
+        holds, until the ledger changes or :data:`GRANT_POLL_SECONDS` pass. A grant that cannot
+        be had closes the task ``not_started``; anything else waits a poll. *seen* is the
+        ledger's version before the pass."""
+        step, reason = self._obtain_grant(task.task_id, task.engagement_id)
+        if step is GrantStep.GRANTED:
+            return
+        if step is GrantStep.RETRY:
+            self._sleep(DISPATCH_POLL_SECONDS)
+            return
+        with self._lock:
+            current = self._store.task(task.task_id)
+            if current is None or current.dispatch_state not in WAITING_STATES:
+                return
+            now = self._now()
+            with self._store.transaction():
+                if step is GrantStep.FAILED:
+                    self._close_before_dispatch(
+                        current,
+                        ErrorCode.NOT_STARTED,
+                        "The executor did not grant the task's report capacity reservation "
+                        f"({reason}); nothing was started.",
+                        now,
+                    )
+                    return
+                holders = self._capacity.grant_holders(task.task_id)
+                self._defer(current, DeferralReason.OUTBOX_CAPACITY, holders, now)
+        self._capacity.wait(seen, GRANT_POLL_SECONDS)
+
+    def _obtain_grant(self, task_id: str, engagement_id: str) -> tuple[GrantStep, str | None]:
+        """Outside the lock, R2 sections 6.6 and 7.2: ask the executor's grant for *task_id*'s
+        held reservation (``reserve_capacity``, by the reservation's id) and settle its row by
+        the answer (:meth:`_settle_grant`); an approved first task's grant is asked for the
+        same way, before its record exists. While the last refusal said the outbox had no
+        room, and no answer since has stated room enough, the reservation is only read by its
+        id, which records nothing and states the outbox's free capacity again. The step, and
+        for ``failed`` its reason."""
+        executor = self._executor
+        try:
+            executor.prepare()
+        except LinkError:
+            return GrantStep.RETRY, None
+        with self._lock:
+            row = self._capacity.reservation(task_id)
+            if row is None or not row.is_held:
+                return GrantStep.RETRY, None
+            if GrantState(row.grant_state) is GrantState.GRANTED:
+                return GrantStep.GRANTED, None
+        if self._outbox_short(row):
+            try:
+                executor.reservation(row.reservation_id)
+            except LinkError as exc:
+                LOG.info("the executor's outbox could not be read again: %s", exc)
+                return GrantStep.OUTBOX, None
+            if self._outbox_short(row):
+                return GrantStep.OUTBOX, None
+        with self._lock:
+            try:
+                with self._store.transaction():
+                    sent = self._capacity.request(
+                        task_id, engagement_id, self._epoch.value, self._now()
+                    )
+                    if sent is None:
+                        return GrantStep.RETRY, None
+                    command = executor.record(ExecutorCommandKind.RESERVE_CAPACITY, sent.to_dict())
+            except LinkError:
+                return GrantStep.RETRY, None
+        try:
+            receipt = self._deliver(
+                lambda: (command, executor.resend(command)),
+                executor.resend,
+                executor.command_status,
+                COMMAND_BUDGET_SECONDS,
+            )
+        except LinkError as exc:
+            LOG.warning("the executor's answer for reservation %s: %s", sent.reservation_id, exc)
+            return GrantStep.FAILED, "invalid_answer"
+        return self._settle_grant(sent, command.epoch, receipt)
+
+    def _outbox_short(self, row: ReservationRow) -> bool:
+        """Whether the executor's outbox is known to have no room for *row*'s grant: its last
+        request was refused ``outbox_capacity``, and the free capacity the executor has stated
+        since, in its current epoch, is still below what it needed."""
+        refused = row.document.get("grant_refused")
+        needed = refused.get("needed") if isinstance(refused, Mapping) else None
+        reading = self._executor.outbox
+        facts = self._executor.facts
+        if not isinstance(needed, int) or reading is None or reading.free is None:
+            return False
+        return facts is not None and reading.epoch == facts.epoch and reading.free < needed
+
+    def _settle_grant(
+        self, sent: CapacityReservation, epoch: str, receipt: CommandReceipt | None
+    ) -> tuple[GrantStep, str | None]:
+        """Settle the row of the reservation *sent* by the executor's answer to
+        ``reserve_capacity``, recorded under the executor's *epoch* (sections 6.6 and 7.2):
+
+        * granted: the grant is the task's to use, unless its row closed meanwhile (released
+          or renewed), whose grant stays to be cancelled;
+        * ``outbox_capacity``: refused, the outbox's sizes kept, so it is asked for again once
+          the executor states room for it;
+        * no longer obtainable by its id (cancelled, in conflict, or already bound or released
+          at the executor): a new reservation takes the row's place (:data:`GRANT_RENEWED`),
+          to be asked for at the next pass;
+        * not applied (recorded under an earlier executor epoch): asked for again;
+        * refused otherwise (``invalid_payload``), not answered within the command's budget,
+          or answered with something that is not an answer: ``failed``. A row the executor
+          may hold a grant of stays ``requested``, so that the task's closure, which releases
+          it, has that grant cancelled.
+        """
+        if receipt is None:
+            return GrantStep.FAILED, "executor_unreachable"
+        if not receipt.state.is_final:
+            return GrantStep.FAILED, _reason(receipt)
+        with self._lock:
+            now = self._now()
+            try:
+                answer = self._executor.reservation_answer(receipt, sent)
+            except LinkError as exc:
+                LOG.warning("%s", exc)
+                return GrantStep.FAILED, "invalid_answer"
+            state = receipt.state
+            with self._store.transaction():
+                if state is ReceiptState.APPLIED and answer.state is ReservationState.GRANTED:
+                    if self._capacity.granted(sent.reservation_id, epoch, now):
+                        return GrantStep.GRANTED, None
+                    return GrantStep.RETRY, None
+                if answer.needed is not None:
+                    self._capacity.refused(
+                        sent.reservation_id, answer.outbox_free, answer.needed, now
+                    )
+                    return GrantStep.OUTBOX, None
+                if answer.reservation is not None:
+                    row = self._capacity.reservation(sent.task_id)
+                    if row is not None and row.reservation_id == sent.reservation_id:
+                        LOG.warning(
+                            "the executor answered reservation %s %s (%s); a new reservation "
+                            "takes its place",
+                            sent.reservation_id,
+                            _reason(receipt),
+                            answer.reservation.state.value,
+                        )
+                        self._capacity.renew(sent.task_id, now, GRANT_RENEWED)
+                    return GrantStep.RETRY, None
+                if state is ReceiptState.NOT_APPLIED:
+                    # Recorded under an earlier executor epoch: nothing was stored.
+                    self._capacity.refused(sent.reservation_id, None, None, now)
+                    return GrantStep.RETRY, None
+                if state is ReceiptState.REFUSED:
+                    # The executor stored nothing, and no later request would change that.
+                    self._capacity.refused(sent.reservation_id, None, None, now)
+                return GrantStep.FAILED, _reason(receipt)
+
+    def reconcile_grants(self) -> bool:
+        """R2 section 6.6, "Reservations across failures": after any restart, the host's (this
+        start) or the executor's (a new epoch in its hello), every executor reservation the
+        host has not settled is reconciled by its id before anything is dispatched. Each one
+        asked for or granted is read by its id and settled (:meth:`_reconcile_grant`); then
+        every grant to cancel is cancelled until the executor answers
+        (:meth:`_send_cancellations`), so that a grant no dispatch bound before the restart is
+        never used. Outside the lock, one pass at a time, never beside the cancel sender's; the
+        reports thread runs it, and so do a commitment and an approved first task waiting for
+        it. Whether the executor's grants are reconciled under its current epoch: ``False``
+        while the executor cannot be asked, or a cancellation is not answered yet."""
+        with self._lock:
+            if self._grants_reconciled():
+                return True
+        executor = self._executor
+        with self._grants_lock:
+            with self._lock:
+                if self._grants_reconciled():
+                    return True  # reconciled by another pass meanwhile
+            if not executor.up:
+                return False
+            try:
+                facts = executor.prepare()
+            except LinkError:
+                return False
+            with self._lock:
+                rows = [
+                    row
+                    for row in self._capacity.unresolved()
+                    if GrantState(row.grant_state) is not GrantState.CANCELLING
+                ]
+            for row in rows:
+                try:
+                    found = executor.reservation(row.reservation_id)
+                except LinkError as exc:
+                    LOG.info("the executor's grants are reconciled later: %s", exc)
+                    return False
+                with self._lock, self._store.transaction():
+                    self._reconcile_grant(row.reservation_id, found, facts.epoch)
+            self._send_cancellations()
+            with self._lock:
+                current = executor.facts
+                if current is None or current.epoch != facts.epoch:
+                    return False  # the executor restarted meanwhile: reconciled again
+                if self._capacity.cancellations():
+                    return False
+                self._grants_epoch = facts.epoch
+        LOG.info(
+            "the executor's grants are reconciled (%d read by their ids) under its epoch %s",
+            len(rows),
+            facts.epoch,
+        )
+        return True
+
+    def _grants_reconciled(self) -> bool:
+        """Under the lock, R2 section 6.6: whether anything may be dispatched, the executor
+        grants the host had not settled having been reconciled by their ids under the
+        executor's current epoch (:meth:`reconcile_grants`). With none unsettled there is
+        nothing to reconcile, and the epoch counts as reconciled."""
+        facts = self._executor.facts
+        epoch = None if facts is None else facts.epoch
+        if epoch is not None and epoch == self._grants_epoch:
+            return True
+        if self._capacity.unresolved():
+            return False
+        self._grants_epoch = epoch
+        return True
+
+    def _grants_view(self) -> dict[str, Any]:
+        """Under the lock, for the operator's view (:meth:`executor_document`): how many
+        executor grants the host has not settled, by state, and whether they are reconciled,
+        judged as :meth:`_grants_reconciled` judges it, without recording the epoch."""
+        rows = self._capacity.unresolved()
+        view: dict[str, Any] = dict.fromkeys(UNRESOLVED, 0)
+        for row in rows:
+            view[row.grant_state] += 1
+        facts = self._executor.facts
+        epoch = None if facts is None else facts.epoch
+        view["reconciled"] = not rows or (epoch is not None and epoch == self._grants_epoch)
+        return view
+
+    def _reconcile_grant(
+        self, reservation_id: str, found: ExecutorReservation | None, executor_epoch: str
+    ) -> None:
+        """Under the lock, in the caller's transaction (:meth:`reconcile_grants`): settle one
+        row asked for or granted by the executor's row, read by its id (*found*; ``None`` when
+        the executor holds none). Bound to a dispatch that opened (``bound`` or ``released``
+        there), the grant stays bound. Asked for under this authorization epoch, it is granted
+        when the executor holds it with the fields asked for, and asked for again by its id
+        when the executor holds none (a request it never received, or a restored store).
+        Otherwise it is not the row's to use: in conflict, cancelled, unreadable, or of an
+        earlier authorization epoch, which a restart leaves unused. The row is then renewed
+        (:data:`GRANT_RENEWED`), its grant to be cancelled, and a task that still waits asks
+        for the new one."""
+        row = self._store.reservation(reservation_id)
+        if row is None or GrantState(row.grant_state) not in (
+            GrantState.REQUESTED,
+            GrantState.GRANTED,
+        ):
+            return  # settled meanwhile
+        now = self._now()
+        if found is not None and found.state in (
+            ReservationState.BOUND,
+            ReservationState.RELEASED,
+        ):
+            self._capacity.reconciled(reservation_id, GrantState.BOUND, executor_epoch, now)
+            return
+        try:
+            sent: CapacityReservation | None = grant_reservation(row)
+        except ValueError:
+            sent = None
+        if sent is not None and sent.authority_epoch == self._epoch.value:
+            if found is None:
+                self._capacity.reconciled(reservation_id, GrantState.NONE, executor_epoch, now)
+                return
+            if found.state is ReservationState.GRANTED and found.reservation == sent:
+                self._capacity.reconciled(reservation_id, GrantState.GRANTED, executor_epoch, now)
+                return
+        if sent is None:
+            why = "its fields cannot be read"
+        elif sent.authority_epoch != self._epoch.value:
+            why = "asked for under an earlier authorization epoch"
+        elif found is not None and found.reservation != sent:
+            why = "the executor holds it with other fields"
+        else:
+            why = f"the executor holds it {'unknown' if found is None else found.state.value}"
+        LOG.warning(
+            "reservation %s cannot be used after the restart (%s); a new reservation takes its "
+            "place, and its grant is cancelled",
+            reservation_id,
+            why,
+        )
+        self._capacity.renew(row.task_id, now, GRANT_RENEWED)
+
+    def send_cancellations(self) -> int:
+        """R2 section 6.6, the host's sweep (the reports thread): ``cancel_reservation`` for each
+        executor grant to cancel (``cancelling``: its task or its dispatch attempt closed
+        unused, or its row was renewed), oldest first, with the fields it was asked for, until
+        the executor answers it. A cancellation recorded before is asked for by its command's
+        id first, and the same command sent again only when the executor has no record of it
+        under the epoch it was recorded with, where no record means never received; otherwise
+        a new one is recorded, which changes nothing at the executor the second time.
+        Settlement, Stop and reads never wait for it; after a restart nothing is dispatched
+        until each is answered (:meth:`reconcile_grants`). The sweep waits while the link is
+        down, and stops at the first cancellation the executor does not answer; one pass runs
+        at a time. How many grants it settled."""
+        with self._grants_lock:
+            return self._send_cancellations()
+
+    def _send_cancellations(self) -> int:
+        """One pass of :meth:`send_cancellations`, its caller holding ``_grants_lock``."""
+        executor = self._executor
+        if not executor.up:
+            return 0
+        try:
+            executor.prepare()
+        except LinkError:
+            return 0
+        with self._lock:
+            rows = self._capacity.cancellations()
+        settled = 0
+        for row in rows:
+            if self._closing.is_set():
+                break
+            try:
+                if self._cancel_grant(row):
+                    settled += 1
+            except LinkError as exc:
+                LOG.info("the executor's grants are cancelled later: %s", exc)
+                break
+        return settled
+
+    def _cancel_grant(self, row: ReservationRow) -> bool:
+        """One grant's ``cancel_reservation`` (:meth:`send_cancellations`), recorded before it is
+        sent; whether its answer settled the grant. Raises :class:`LinkError` when the executor
+        did not answer."""
+        executor = self._executor
+        try:
+            sent = grant_reservation(row)
+        except ValueError as exc:
+            # No cancellation can name fields the row does not keep.
+            LOG.warning("%s; it is recorded cancelled", exc)
+            with self._lock, self._store.transaction():
+                self._capacity.cancel_answered(
+                    row.reservation_id, GrantState.CANCELLED, self._now()
+                )
+            return True
+        recorded = row.document.get("cancel_command_id")
+        command: ExecutorCommand | None = None
+        receipt: CommandReceipt | None = None
+        if isinstance(recorded, str):
+            receipt = executor.command_status(recorded)
+            if receipt is None:
+                command = self._cancel_to_resend(recorded)
+                if command is None:
+                    with self._lock, self._store.transaction():
+                        self._capacity.note_cancel_command(row.reservation_id, None)
+                    return False
+        else:
+            with self._lock, self._store.transaction():
+                command = executor.record(ExecutorCommandKind.CANCEL_RESERVATION, sent.to_dict())
+                self._capacity.note_cancel_command(row.reservation_id, command.command_id)
+        if command is not None:
+            receipt = executor.resend(command)
+        if receipt is None:
+            raise LinkError(
+                f"the executor did not answer the cancellation of reservation {row.reservation_id}"
+            )
+        return receipt.state.is_final and self._settle_cancel(sent, receipt)
+
+    def _cancel_to_resend(self, command_id: str) -> ExecutorCommand | None:
+        """The recorded ``cancel_reservation`` *command_id*, of which the executor has no
+        record, to send again (same id, same sequence): only under the executor's epoch it was
+        recorded with, where no record means never received. ``None`` under another epoch, or
+        for a record that cannot be read: a new command takes its place."""
+        found = self._store.command(command_id)
+        facts = self._executor.facts
+        if found is None or facts is None or facts.epoch != found.receiver_epoch:
+            return None
+        try:
+            return command_to_send(found.document)
+        except ValueError as exc:
+            LOG.warning("the cancellation %s cannot be sent again: %s", command_id, exc)
+            return None
+
+    def _settle_cancel(self, sent: CapacityReservation, receipt: CommandReceipt) -> bool:
+        """Under the lock, the executor's answer to ``cancel_reservation`` for the reservation
+        *sent* (section 6.6): cancelled; bound, which the executor keeps until it has delivered
+        the task's stream, or released already; in conflict (the id stored with other fields)
+        or refused otherwise (``invalid_payload``), where the executor holds no grant this row
+        could cancel. Not applied (recorded under an earlier executor epoch): a new command is
+        recorded at the next sweep. An answer that cannot be read is asked for again by its
+        command's id. Whether the grant is settled."""
+        with self._lock:
+            now = self._now()
+            try:
+                answer = self._executor.reservation_answer(receipt, sent)
+            except LinkError as exc:
+                LOG.warning("%s; the cancellation is asked for again", exc)
+                return False
+            state = receipt.state
+            if state is ReceiptState.APPLIED:
+                released = answer.state is ReservationState.RELEASED
+                settled = GrantState.BOUND if released else GrantState.CANCELLED
+            elif state is ReceiptState.NOT_APPLIED:
+                with self._store.transaction():
+                    self._capacity.note_cancel_command(sent.reservation_id, None)
+                return False
+            elif receipt.reason == ReservationRefusal.RESERVATION_BOUND.value:
+                settled = GrantState.BOUND
+            else:
+                LOG.warning(
+                    "the executor answered the cancellation of reservation %s %s; it holds no "
+                    "grant of it to cancel",
+                    sent.reservation_id,
+                    _reason(receipt),
+                )
+                settled = GrantState.CANCELLED
+            with self._store.transaction():
+                self._capacity.cancel_answered(sent.reservation_id, settled, now)
+            return True
+
+    def _record_transition(
+        self, transition: SelectionTransition, detail: Mapping[str, Any]
+    ) -> None:
+        """Event 1's records of X, in its transaction: X at ``decision_verified`` and, R2
+        (section 6.6), its first task's reservation, which your decision takes in. The tasks of
+        the engagement waiting before their dispatch hand back the reservations they hold
+        (see :mod:`orbital_core.host.report_capacity`)."""
+        now = transition.created_at
+        self._store.insert_transition(transition, detail)
+        for task in self._store.tasks_waiting(transition.engagement_id):
+            self._capacity.hand_back(task.task_id, now)
+        self._capacity.open(transition.first_task_id, transition.engagement_id, now, held=False)
+        self._first_capacity(transition, now)
 
     def _record_commitment(self, task: TaskRecord, now: datetime) -> DispatchRun | None:
         prompt = self._store.task_prompt(task.task_id)
@@ -4617,7 +5403,8 @@ class SessionAuthority(TransitionCoordinator):
                 )
             return None
         data = encode_text(prompt)
-        dispatch_id = new_id()
+        # R2 (section 7.2): the dispatch id is the reservation's dispatch attempt.
+        dispatch_id, reservation_id = self._attempt(task.task_id)
         deadline = (now + timedelta(seconds=task.execution_timeout_seconds)).replace(microsecond=0)
         exec_token = secrets.token_urlsafe(TOKEN_BYTES)
         control_token = secrets.token_urlsafe(TOKEN_BYTES)
@@ -4642,7 +5429,10 @@ class SessionAuthority(TransitionCoordinator):
             ),
         )
         committed = task.with_changes(
-            dispatch_state=DispatchState.COMMITTED, dispatch_id=dispatch_id, deadline_at=deadline
+            dispatch_state=DispatchState.COMMITTED,
+            dispatch_id=dispatch_id,
+            deadline_at=deadline,
+            deferred=None,
         )
         with self._store.transaction():
             self._store.put_task(committed)
@@ -4663,17 +5453,20 @@ class SessionAuthority(TransitionCoordinator):
             control_token,
             exec_digest=grant.exec_token_sha256,
             control_digest=token_digest(control_token),
+            reservation_id=reservation_id if grant.worker_reports is True else None,
         )
 
     def _announce(self, run: DispatchRun) -> bool:
         """``open_tools``: the executor learns the dispatch's token digests and deadline
         before the launcher hears of the dispatch (trace 5.5 step 3).
 
-        A grant with the worker skill fields adds R2's four keys (R2 section 7.2), all four or
+        A grant with the worker skill fields adds R2's five keys (R2 section 7.2), all five or
         none: whether the task's commands may report, the task's worker skill mode, the
-        engagement's registered install id, and the selection revision ``whoami`` answers with
-        (section 7.3). The executor issues the dispatch a capability only when
-        ``worker_reports`` is true. A grant without them is R1a's, and so is its command."""
+        engagement's registered install id, the selection revision ``whoami`` answers with
+        (section 7.3), and the executor reservation whose grant the dispatch uses (section
+        6.6), named exactly when it reports. The executor issues the dispatch a capability
+        only when ``worker_reports`` is true, binding the grant to it, which the host then
+        records ``bound``. A grant without them is R1a's, and so is its command."""
         grant = run.grant
         payload: dict[str, Any] = {
             "dispatch_id": run.dispatch_id,
@@ -4689,6 +5482,7 @@ class SessionAuthority(TransitionCoordinator):
                 "worker_skill": grant.worker_skill.value,
                 "engagement_skill_install_id": grant.engagement_skill_install_id,
                 "selection_revision": grant.selection_revision,
+                "reservation_id": run.reservation_id,
             }
         executor = self._executor
         run.tools_maybe_open = True
@@ -4699,6 +5493,10 @@ class SessionAuthority(TransitionCoordinator):
             COMMAND_BUDGET_SECONDS,
         )
         if receipt is not None and receipt.state is ReceiptState.APPLIED:
+            if run.reservation_id is not None:
+                # The executor bound the grant with the capability it issued the dispatch.
+                with self._lock, self._store.transaction():
+                    self._capacity.bound(run.reservation_id, self._now())
             self._note(run, "tools_opened", {})
             return True
         reason = "executor_unreachable" if receipt is None else _reason(receipt)
@@ -4802,7 +5600,8 @@ class SessionAuthority(TransitionCoordinator):
         obtained is settled from the record once the deadline passed (section 8.6): closed
         with no start recorded, the prompt never left. The outcome comes with the record's
         worker skill evidence beside it, under ``worker_skill`` (R2 section 8.1), which the
-        outcome itself never carries."""
+        outcome itself never carries. Its work closed at the deadline (``work_closed``) is
+        published as ``deadline_reached`` (R2 section 6.1), before any outcome."""
         launcher = self._launcher
         ended = False
         while True:
@@ -4846,28 +5645,117 @@ class SessionAuthority(TransitionCoordinator):
                     )
                 elif kind == "init" and detail.get("matched") is True:
                     self._session_verified(run)
+                elif kind == "work_closed" and detail.get("cause") in DEADLINE_REACHED_CAUSES:
+                    run.launcher_deadline_at = _record_at(record) or self._now()
                 elif kind in NOTED_RECORDS:
                     self._note(run, kind, dict(detail))
                 elif kind in ENDED_RECORDS:
                     ended = True
-            if ended:
+            if ended or run.launcher_deadline_at is not None:
+                # The launcher's record of the dispatch: the outcome once its process ended,
+                # and the deadline it enforced once it closed the work at it (published first).
                 try:
                     found = launcher.dispatch(run.dispatch_id)
                 except LinkError:
                     self._sleep(DISPATCH_POLL_SECONDS)
                     continue
                 document = found.get("document") if isinstance(found, dict) else None
+                self._launcher_deadline_closed(run, document)
                 outcome = document.get("outcome") if isinstance(document, dict) else None
-                if isinstance(outcome, dict):
+                if ended and isinstance(outcome, dict):
                     evidence = document.get("worker_skill") if isinstance(document, dict) else None
                     return {**outcome, "worker_skill": evidence}
-                if found is None or found.get("state") in {"ended", "closed"}:
+                if ended and (found is None or found.get("state") in {"ended", "closed"}):
                     return None
-            elif run.start_unconfirmed and self._now() >= run.grant.deadline_at:
+            if not ended and run.start_unconfirmed and self._now() >= run.grant.deadline_at:
                 proven = self._never_started(run)
                 if proven is not None:
                     return proven
             self._sleep(DISPATCH_POLL_SECONDS)
+
+    def _launcher_deadline_closed(self, run: DispatchRun, document: object) -> None:
+        """R2 section 6.1: the launcher closed the dispatch's work at its deadline
+        (``work_closed``, kept as *run*'s ``launcher_deadline_at``): ``deadline_reached``,
+        observed by the launcher at its record's time, with the deadline it enforced, which its
+        record of the dispatch (*document*) states once an extension's commit moved it."""
+        at = run.launcher_deadline_at
+        if at is None:
+            return
+        found = document if isinstance(document, Mapping) else None
+        self._publish_deadline(
+            run.task_id, _launcher_deadline(found, run.grant.deadline_at), "launcher", at
+        )
+        run.launcher_deadline_at = None
+
+    def executor_deadline(self, task_id: str, found: Mapping[str, Any] | None) -> None:
+        """R2 section 6.1: the executor's statement of the task's dispatch (*found*) shows its
+        deadline action begun (``deadline_begun``): ``deadline_reached``, observed by the
+        executor, with the deadline it enforced, at the host's time of reading (the statement
+        keeps none). Called wherever the statement is read anyway: by the reports thread and
+        while termination is awaited."""
+        if found is None or found.get("deadline_begun") is not True:
+            return
+        deadline = _worker_deadline(found)
+        if deadline is not None:
+            self._publish_deadline(task_id, deadline, "executor", self._now())
+
+    def deadlines_by_host_clock(self) -> None:
+        """R2 section 6.1: while the launcher's or the executor's link is down, the host's own
+        clock observes the deadlines: ``deadline_reached`` (``host_clock``) for each dispatched
+        task not settled whose recorded deadline passed, on a synchronized clock only (an
+        unsynchronized one bounds nothing, section 6.6). Run by the reports thread; with both
+        links up, the components enforcing the deadline observe it."""
+        if self._launcher.up and self._executor.up:
+            return
+        now = self._now()
+        due: list[tuple[str, datetime]] = []
+        for task in self._store.dispatched_tasks():
+            deadline = task.deadline_at
+            if deadline is not None and now >= deadline:
+                due.append((task.task_id, deadline))
+        if not due or not self._synchronized():
+            return
+        for task_id, deadline in due:
+            self._publish_deadline(task_id, deadline, "host_clock", now)
+
+    def _publish_deadline(
+        self, task_id: str, deadline: datetime, observed_by: str, at: datetime
+    ) -> None:
+        """Append ``deadline_reached`` (R2 section 6.1) once per deadline of *task_id*, by
+        whichever observer sees it first: the deadline, the observer, when, and the extension
+        sent whose outcome is not known yet (``extension_pending``), which decides whether the
+        work goes on past *deadline*. Never retracted."""
+        stamp = format_time(deadline)
+        for row in self._store.events_of(task_id, (EventKind.DEADLINE_REACHED.value,)):
+            found = row.document.get("payload")
+            if isinstance(found, Mapping) and found.get("deadline_at") == stamp:
+                return  # published already: the usual case, read without the lock
+        with self._lock:
+            task = self._store.task(task_id)
+            if task is None:
+                return
+            sent = next(
+                (
+                    row
+                    for row in reversed(self._store.extensions_of(task_id))
+                    if row.outcome == ExtensionOutcome.SENT.value
+                ),
+                None,
+            )
+            pending: dict[str, str] | None = None
+            if sent is not None and sent.document.get("sent"):
+                to = sent.document.get("new_deadline")
+                if isinstance(to, str):
+                    pending = {"decision_id": sent.decision_id, "to": to}
+            payload = {
+                "deadline_at": stamp,
+                "observed_by": observed_by,
+                "at": format_time(at),
+                "extension_pending": pending,
+            }
+            self._events.append_unless(
+                task, EventKind.DEADLINE_REACHED, payload, same=("deadline_at",)
+            )
 
     def _session_verified(self, run: DispatchRun) -> None:
         """R2 section 6.1: the launcher's ``init`` showed the session the dispatch was granted;
@@ -5144,7 +6032,9 @@ class SessionAuthority(TransitionCoordinator):
 
     def _await_termination(self, run: DispatchRun) -> None:
         """Release the slot only when termination is verified (sections 6.7, 8.2 step 6): the
-        launch side's cgroup empty, and the executor's tool tree ended."""
+        launch side's cgroup empty, and the executor's tool tree ended. Each statement of the
+        executor read meanwhile also shows whether it began its deadline action
+        (``deadline_reached``, R2 section 6.1)."""
         if not run.process_possible:
             self._terminated(run, 0)
             return
@@ -5163,6 +6053,7 @@ class SessionAuthority(TransitionCoordinator):
             except LinkError:
                 self._sleep(DISPATCH_POLL_SECONDS)
                 continue
+            self.executor_deadline(run.task_id, found)
             if found is None:
                 if run.tools_maybe_open:
                     # It opened the tools, yet has no record of them: nothing proves they ended.
@@ -5379,7 +6270,9 @@ class SessionAuthority(TransitionCoordinator):
 
     def _working(self, engagement: Engagement, selection: SelectionRow | None) -> WorkingSummary:
         """The working state, exactly one (section 6.2): held, then unbound, then a transition,
-        then a task in flight, then idle."""
+        then a task in flight, then idle. R2 (section 6.6): while a task of the engagement is
+        deferred for capacity, a transition's state or ``working`` has the reason
+        ``report_capacity``."""
         eid = engagement.engagement_id
         transition = self._store.open_transition(eid)
         holds = [
@@ -5402,26 +6295,29 @@ class SessionAuthority(TransitionCoordinator):
             return WorkingSummary(WorkingState.UNBOUND, engagement.created_at)
         tasks = self._store.open_tasks(eid)
         running = tasks[0].task_id if tasks else None
+        deferred = any(task.deferred is not None for task in tasks) or (
+            transition is not None and self._capacity.deferral(transition.first_task_id) is not None
+        )
         if transition is not None:
             if is_waiting(transition):
                 return WorkingSummary(
                     WorkingState.TRANSITION_PENDING,
                     transition.created_at,
                     task_id=running,
-                    reason=WorkingState.TRANSITION_PENDING.value,
+                    reason=REPORT_CAPACITY if deferred else WorkingState.TRANSITION_PENDING.value,
                 )
             return WorkingSummary(
                 WorkingState.ACTIVATING,
                 transition.updated_at,
                 task_id=transition.first_task_id,
-                reason=WorkingState.ACTIVATING.value,
+                reason=REPORT_CAPACITY if deferred else WorkingState.ACTIVATING.value,
             )
         if tasks:
             return WorkingSummary(
                 WorkingState.WORKING,
                 tasks[0].accepted_at,
                 task_id=running,
-                reason=WorkingState.WORKING.value,
+                reason=REPORT_CAPACITY if deferred else WorkingState.WORKING.value,
             )
         holder = self._slot
         held = None if holder is None else self._store.task(holder)
@@ -5470,6 +6366,8 @@ class SessionAuthority(TransitionCoordinator):
                 "gate_refusals_since_start": 0,
             },
             "relay": {"reachable": self._relay.up},
+            # R2 section 6.6 (D20): the store as last measured, against its bounds.
+            "host": {"physical": None if self._meter is None else self._meter.summary()},
         }
 
     def _open_dispatch_id(self) -> str | None:
@@ -5532,7 +6430,8 @@ def _check_timeout(timeout: object) -> None:
 
 
 def _no_capacity(task: TaskRecord) -> None:
-    """R1a's capacity step: nothing to obtain (R2 obtains the executor's reservation)."""
+    """The capacity step's hook: nothing to obtain here. R2 takes the host's reservation and the
+    executor's grant in the commitment's wait (section 6.6)."""
 
 
 def _no_authority_hook(transition: SelectionTransition) -> None:
@@ -5834,6 +6733,17 @@ def _merged_enforcement(
     return built
 
 
+def _record_at(record: Mapping[str, Any]) -> datetime | None:
+    """When the launcher wrote *record* (its ``at``), or ``None`` where it states no time."""
+    found = record.get("at")
+    if not isinstance(found, str):
+        return None
+    try:
+        return parse_time(found, "at")
+    except ValueError:
+        return None
+
+
 def _launcher_deadline(document: Mapping[str, Any] | None, granted: datetime) -> datetime:
     """The deadline the launcher enforces: an extension's commit moved it (its dispatch row's
     ``effective_deadline_at``), otherwise the granted one."""
@@ -6095,6 +7005,11 @@ def _activation_failure(last: SelectionTransition | None) -> dict[str, Any] | No
 
 
 def _refusal_message(working: WorkingSummary) -> str:
+    if working.reason == REPORT_CAPACITY:
+        return (
+            "A task waits for report capacity (report_capacity); no new task until it is "
+            "dispatched or closed."
+        )
     match working.state:
         case WorkingState.UNBOUND:
             return "No session is selected yet."
