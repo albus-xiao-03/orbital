@@ -1,5 +1,6 @@
-"""Settings of the host service (plan R1a section 7.8), with R2's reporting bounds and the
-progress stream's address (R2 sections 6.2 and 6.6)."""
+"""Settings of the host service (plan R1a section 7.8), with R2's reporting bounds, the
+progress stream's address, the store's measured bound and free-space floor, and the longest
+wait of a deferred task (R2 sections 6.2, 6.6 and 7.5)."""
 
 from __future__ import annotations
 
@@ -28,6 +29,22 @@ DEFAULT_EVENT_STORE_LIMIT = 256 * MIB
 """The bound of the host's task events in its store (R2 section 6.6)."""
 MIN_EVENT_STORE_LIMIT = 10 * MIB
 """The smallest event store the host starts with (R2 section 6.6)."""
+PHYSICAL_LIMIT_VARIABLE = "ORBITAL_EVENT_STORE_PHYSICAL_LIMIT"
+"""The host store's bound as measured, its pages in use and its write-ahead log (R2 section
+6.6, D20): by default 1.5 times the logical limit, and never below it."""
+FREE_SPACE_VARIABLE = "ORBITAL_STORE_FREE_SPACE_MIN"
+DEFAULT_STORE_FREE_SPACE_MIN = 64 * MIB
+"""The free space the store's volume keeps for settlement (R2 section 6.6, D20)."""
+DEFERRED_TASK_VARIABLE = "ORBITAL_DEFERRED_TASK_MAX_SECONDS"
+DEFAULT_DEFERRED_TASK_MAX_SECONDS = 900
+"""How long a deferred ordinary task waits for capacity, from its intake, before it closes
+``not_started`` (R2 section 6.6, D18)."""
+
+
+def default_physical_limit(logical_limit: int) -> int:
+    """The measured bound's default for *logical_limit*: 1.5 times it, in whole bytes (R2
+    section 7.5)."""
+    return logical_limit + logical_limit // 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +59,11 @@ class HostConfig:
     R2: ``executor_progress_url`` is where the progress relay reads the executor's progress
     stream (``ORBITAL_EXECUTOR_PROGRESS_URL``; empty, the executor link's address); the
     ``ORBITAL_EVENT_*`` bounds are parsed as the executor parses them, and ``event_store_limit``
-    (``ORBITAL_EVENT_STORE_LIMIT``) is at least 10 MiB (R2 section 6.6).
+    (``ORBITAL_EVENT_STORE_LIMIT``) is at least 10 MiB (R2 section 6.6). The store's measured
+    bound (``ORBITAL_EVENT_STORE_PHYSICAL_LIMIT``, :attr:`store_physical_limit`) is at least
+    the logical one, the volume's free-space floor (``ORBITAL_STORE_FREE_SPACE_MIN``) at least
+    0, and a deferred task's longest wait (``ORBITAL_DEFERRED_TASK_MAX_SECONDS``) at least 1
+    second (R2 sections 6.6 and 7.5).
     """
 
     state_dir: Path
@@ -66,6 +87,9 @@ class HostConfig:
     executor_progress_url: str = ""
     event_bounds: EventBounds = field(default_factory=EventBounds)
     event_store_limit: int = DEFAULT_EVENT_STORE_LIMIT
+    event_store_physical_limit: int | None = None
+    store_free_space_min: int = DEFAULT_STORE_FREE_SPACE_MIN
+    deferred_task_max_seconds: int = DEFAULT_DEFERRED_TASK_MAX_SECONDS
 
     STORE_NAME: ClassVar[str] = "authority.sqlite3"
     LOCK_NAME: ClassVar[str] = "host.lock"
@@ -98,6 +122,24 @@ class HostConfig:
                 f"{EVENT_STORE_VARIABLE} must be an integer of at least {MIN_EVENT_STORE_LIMIT} "
                 f"bytes (10 MiB), not {limit!r}"
             )
+        physical = self.event_store_physical_limit
+        if physical is not None and (
+            isinstance(physical, bool) or not isinstance(physical, int) or physical < limit
+        ):
+            raise ValueError(
+                f"{PHYSICAL_LIMIT_VARIABLE} must be an integer of at least the logical limit "
+                f"({EVENT_STORE_VARIABLE}, {limit} bytes), not {physical!r}"
+            )
+        floor = self.store_free_space_min
+        if isinstance(floor, bool) or not isinstance(floor, int) or floor < 0:
+            raise ValueError(
+                f"{FREE_SPACE_VARIABLE} must be an integer of at least 0 bytes, not {floor!r}"
+            )
+        wait = self.deferred_task_max_seconds
+        if isinstance(wait, bool) or not isinstance(wait, int) or wait < 1:
+            raise ValueError(
+                f"{DEFERRED_TASK_VARIABLE} must be an integer of at least 1 second, not {wait!r}"
+            )
         defaults = {
             "executor_key_file": "executor.key",
             "launcher_key_file": "launcher.key",
@@ -106,6 +148,14 @@ class HostConfig:
         for name, file_name in defaults.items():
             if getattr(self, name) is None:
                 object.__setattr__(self, name, self.state_dir / file_name)
+
+    @property
+    def store_physical_limit(self) -> int:
+        """The host store's measured bound: ``ORBITAL_EVENT_STORE_PHYSICAL_LIMIT`` as set, or
+        1.5 times the logical limit (R2 sections 6.6 and 7.5, D20)."""
+        if self.event_store_physical_limit is None:
+            return default_physical_limit(self.event_store_limit)
+        return self.event_store_physical_limit
 
     @property
     def store_path(self) -> Path:
@@ -182,6 +232,15 @@ class HostConfig:
             executor_progress_url=env_text(source, "ORBITAL_EXECUTOR_PROGRESS_URL", ""),
             event_bounds=EventBounds.from_env(source),
             event_store_limit=env_int(source, EVENT_STORE_VARIABLE, DEFAULT_EVENT_STORE_LIMIT),
+            event_store_physical_limit=(
+                env_int(source, PHYSICAL_LIMIT_VARIABLE, 0)
+                if source.get(PHYSICAL_LIMIT_VARIABLE, "").strip()
+                else None
+            ),
+            store_free_space_min=env_int(source, FREE_SPACE_VARIABLE, DEFAULT_STORE_FREE_SPACE_MIN),
+            deferred_task_max_seconds=env_int(
+                source, DEFERRED_TASK_VARIABLE, DEFAULT_DEFERRED_TASK_MAX_SECONDS
+            ),
         )
         config.check_placement()
         return config
