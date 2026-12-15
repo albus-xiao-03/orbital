@@ -19,16 +19,29 @@ path that stores a task stores the lifecycle events it implies with it; and
 reader woken earlier could not yet see what it waits for. A task's questions and the replies to
 them (R2 section 6.3) are rows of their own beside its events, keyed by the question's event id
 and by the reply id; a reply's receipt is its row's document.
+
+R2 section 6.6 (D16, D20). The store keeps the total of its events' logical bytes in
+``store_meta`` (``event_bytes``): every accessor that stores, deletes, compacts or reduces an
+event adjusts it in the same transaction, and each open counts it again. Reclamation reads its
+candidates oldest first by ``ingest_seq`` and never their documents when it only deletes them.
+A compacted event keeps a summary as its document (``host/event_log.py`` says what it holds).
+:meth:`AuthorityStore.after_rollback` runs a callback once a transaction rolled back, in a
+transaction of its own. The physical store: every open sets ``journal_size_limit`` (1 MiB) and
+``wal_autocheckpoint`` (256 pages); :meth:`AuthorityStore.measure` reads the database's pages in
+use, the write-ahead log's size and the volume's free space; :meth:`AuthorityStore.checkpoint`
+runs a passive checkpoint, outside any transaction; :meth:`AuthorityStore.holders` names the
+other processes that hold the store's files open.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -54,6 +67,21 @@ from orbital_core.host.store_schema import migrate
 LINKS = ("launcher", "executor", "relay")
 # Section 8.6, disk pressure: how often a store's ``probe`` writes at most.
 PROBE_SECONDS = 5.0
+
+JOURNAL_SIZE_LIMIT = 1024 * 1024
+"""``PRAGMA journal_size_limit`` (R2 section 6.6, D20): the size a write-ahead log is cut back to
+once a checkpoint let it start again. A target, not a bound: a reader that holds an older
+snapshot stops the checkpoint, and only the measured sizes show what the files hold."""
+
+WAL_AUTOCHECKPOINT_PAGES = 256
+"""``PRAGMA wal_autocheckpoint`` (R2 section 6.6): a commit that leaves the log at least this many
+pages long runs a passive checkpoint."""
+
+EVENT_BYTES = "event_bytes"
+"""The ``store_meta`` key of the total of ``events.logical_bytes`` (R2 section 6.6)."""
+
+_CHUNK = 500
+"""How many ids one statement names at most."""
 
 LOG = logging.getLogger(__name__)
 
@@ -213,8 +241,11 @@ class TimelineEntry:
 class EventRow:
     """A task's event as stored (R2 section 6.1): *document* is its envelope, and the columns key
     and bound it. *part* is the control reserve's part the event is charged to (``None`` for
-    progress and for a late event), *logical_bytes* the envelope's size, and *content_sha256*
-    the digest of what its origin sent, which an identical retry matches."""
+    progress and for a late event), *logical_bytes* the document's size, and *content_sha256*
+    the digest of what its origin sent, which an identical retry matches. A *compacted* event's
+    document is its summary (section 6.6): the envelope's fields the columns do not keep, and
+    the summary's payload. A summary that reclamation reduced into its task's record counts 0
+    logical bytes."""
 
     task_id: str
     seq: int
@@ -243,6 +274,67 @@ class EventStreamRow:
     reports_state: str
     updated_at: datetime
     document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class EventSize:
+    """What reclamation reads of an event it may delete (R2 section 6.6): where it was stored
+    (*ingest_seq*), whose it is, its class, whether it is late, and its logical bytes. Its
+    document is not read."""
+
+    ingest_seq: int
+    task_id: str
+    seq: int
+    event_class: str
+    late: bool
+    logical_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class StoreMeasure:
+    """The host store's files as measured at *at* (R2 section 6.6, D20): the database's size
+    in pages and the part of it in its free list, the write-ahead log's size, and the free
+    space of the volume that holds them (``None`` when it cannot be read).
+
+    :attr:`used` is what the physical limit is held against: the pages in use and the log.
+    SQLite reuses free pages but shrinks the file only with ``VACUUM``, so the file's own size,
+    a high-water mark, would hold admissions back for good once it was reached."""
+
+    at: datetime
+    database_bytes: int
+    free_page_bytes: int
+    wal_bytes: int
+    volume_free_bytes: int | None
+
+    @property
+    def used(self) -> int:
+        """The database's pages in use and the write-ahead log, in bytes."""
+        return max(0, self.database_bytes - self.free_page_bytes) + self.wal_bytes
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "at": format_time(self.at),
+            "used_bytes": self.used,
+            "database_bytes": self.database_bytes,
+            "free_page_bytes": self.free_page_bytes,
+            "wal_bytes": self.wal_bytes,
+            "volume_free_bytes": self.volume_free_bytes,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointResult:
+    """One passive checkpoint (R2 section 6.6): whether it was kept from finishing (*busy*), the
+    log's frames, and how many of them it wrote back to the database. It is :attr:`complete`
+    when every frame was; otherwise a reader still holds an older snapshot."""
+
+    busy: bool
+    log_frames: int
+    checkpointed_frames: int
+
+    @property
+    def complete(self) -> bool:
+        return not self.busy and self.checkpointed_frames >= self.log_frames
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +383,26 @@ class ReplyRow:
     document: dict[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class ReservationRow:
+    """A task's reservation in the capacity ledger (R2 section 6.6, D18). It is live from the
+    task's intake until its stream is final or the task closes unused, one live per task, and
+    held while its *size* counts toward the logical capacity. *grant_state* is the executor's
+    grant for it as the host knows it, reconciled by *reservation_id* after a restart;
+    *document* keeps the rest: the dispatch attempt and authority epoch its grant is bound to,
+    and when and why it was held, released or closed."""
+
+    reservation_id: str
+    task_id: str
+    engagement_id: str | None
+    is_live: bool
+    is_held: bool
+    size: int
+    grant_state: str
+    created_at: datetime
+    document: dict[str, Any]
+
+
 _QUESTION_COLUMNS = "event_id, task_id, seq, state, holds_share, document"
 _REPLY_COLUMNS = (
     "reply_id, engagement_id, task_id, question_event_id, event_id, body_sha256, body_bytes, "
@@ -302,6 +414,10 @@ _EVENT_COLUMNS = (
 )
 _STREAM_COLUMNS = (
     "task_id, engagement_id, latest_seq, earliest_retained_seq, reports_state, updated_at, document"
+)
+_RESERVATION_COLUMNS = (
+    "reservation_id, task_id, engagement_id, is_live, is_held, bytes, grant_state, created_at, "
+    "document"
 )
 
 
@@ -392,6 +508,20 @@ def _reply_row(row: Any) -> ReplyRow:
     )
 
 
+def _reservation_row(row: Any) -> ReservationRow:
+    return ReservationRow(
+        reservation_id=row[0],
+        task_id=row[1],
+        engagement_id=row[2],
+        is_live=bool(row[3]),
+        is_held=bool(row[4]),
+        size=int(row[5]),
+        grant_state=row[6],
+        created_at=_required_time(row[7]),
+        document=_load(row[8]),
+    )
+
+
 def _body(value: object) -> str | None:
     """A reply's body as stored: its UTF-8 bytes, or none once compacted."""
     if value is None:
@@ -399,6 +529,32 @@ def _body(value: object) -> str | None:
     if isinstance(value, bytes):
         return value.decode("utf-8")
     return str(value)
+
+
+def _file_size(path: Path) -> int:
+    """*path*'s size in bytes; 0 when it does not exist."""
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def _volume_free(directory: Path) -> int | None:
+    """The space an unprivileged writer may still use on *directory*'s volume, in bytes;
+    ``None`` when it cannot be read."""
+    try:
+        stats = os.statvfs(directory)
+    except OSError:
+        return None
+    return stats.f_bavail * stats.f_frsize
+
+
+def _command_name(process: Path) -> str | None:
+    """A process's command name, from its ``/proc`` directory; ``None`` when unreadable."""
+    try:
+        return (process / "comm").read_text(encoding="utf-8", errors="replace").strip() or None
+    except OSError:
+        return None
 
 
 def _blob(body: str | None) -> bytes | None:
@@ -431,6 +587,7 @@ class AuthorityStore:
         # R2: the observer put_task calls, and what runs once the transaction commits.
         self._task_observer: TaskObserver | None = None
         self._committed: list[Callable[[], None]] = []
+        self._rolled_back: list[Callable[[], None]] = []
 
     @classmethod
     def open(cls, path: Path, *, release: str) -> AuthorityStore:
@@ -445,6 +602,8 @@ class AuthorityStore:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("PRAGMA synchronous = FULL")
             connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute(f"PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT}")
+            connection.execute(f"PRAGMA wal_autocheckpoint = {WAL_AUTOCHECKPOINT_PAGES}")
             migrate(connection, release)
         except sqlite3.Error as exc:
             connection.close()
@@ -456,6 +615,8 @@ class AuthorityStore:
         with store.transaction():
             if store._meta("store_id") is None:
                 store._set_meta("store_id", new_id())
+            counted = store._one("SELECT COALESCE(SUM(logical_bytes), 0) FROM events")
+            store._set_meta(EVENT_BYTES, str(0 if counted is None else int(counted[0])))
             for link in LINKS:
                 store._execute(
                     "INSERT OR IGNORE INTO links (link, updated_at, document) VALUES (?, ?, '{}')",
@@ -494,18 +655,22 @@ class AuthorityStore:
                 self._failed(exc)
                 raise StorageUnavailableError(f"the store cannot begin a write ({exc})") from None
             self._depth = 1
+            rolled_back: list[Callable[[], None]] = []
             try:
                 yield
                 self._connection.execute("COMMIT")
             except sqlite3.IntegrityError as exc:
                 self._rollback()
+                rolled_back = self._rolled_back
                 raise StoreIntegrityError(str(exc)) from None
             except sqlite3.Error as exc:
                 self._rollback()
+                rolled_back = self._rolled_back
                 self._failed(exc)
                 raise StorageUnavailableError(f"the store cannot be written ({exc})") from None
             except BaseException:
                 self._rollback()
+                rolled_back = self._rolled_back
                 raise
             else:
                 self._unwritable = None
@@ -513,6 +678,12 @@ class AuthorityStore:
             finally:
                 self._depth = 0
                 self._committed = []
+                self._rolled_back = []
+                for callback in rolled_back:
+                    try:
+                        callback()
+                    except Exception:  # the rollback stands; a failed callback is only logged
+                        LOG.exception("a callback after a store rollback failed")
         for callback in committed:
             try:
                 callback()
@@ -533,6 +704,17 @@ class AuthorityStore:
                 raise RuntimeError("after_commit outside a transaction")
             if callback not in self._committed:
                 self._committed.append(callback)
+
+    def after_rollback(self, callback: Callable[[], None]) -> None:
+        """Run *callback* once the current transaction has rolled back, never if it commits; it
+        runs under the store's lock, outside the rolled-back transaction, and may write in one of
+        its own. A callback that raises is logged: the rollback stands (R2 section 6.6's
+        ``event_store_full`` diagnostic is recorded this way)."""
+        with self._lock:
+            if not self._depth:
+                raise RuntimeError("after_rollback outside a transaction")
+            if callback not in self._rolled_back:
+                self._rolled_back.append(callback)
 
     @contextmanager
     def reading(self) -> Iterator[None]:
@@ -1004,17 +1186,18 @@ class AuthorityStore:
         the text until the dispatch has it (:meth:`clear_task_prompt`), never in a log. The task
         observer, when one is installed, is then called in the same transaction with the task's
         previous record (``None`` for a new task) and this one. A follow-up's ``follow_up_of``
-        is written with the new task and never changed (R2 section 6.3)."""
+        is written with the new task and never changed (R2 section 6.3); ``deferred_since`` is
+        the start of the task's deferral for capacity while it lasts (R2 section 6.6)."""
         observer = self._task_observer
         previous = None if observer is None else self.task(task.task_id)
         self._execute(
             "INSERT INTO tasks (task_id, engagement_id, origin, payload_sha256, status, "
             "dispatch_state, accepted_at, settled_at, response_pruned, prompt, follow_up_of, "
-            "document) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "deferred_since, document) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (task_id) DO UPDATE SET "
             "status = excluded.status, dispatch_state = excluded.dispatch_state, "
             "settled_at = excluded.settled_at, response_pruned = excluded.response_pruned, "
-            "document = excluded.document",
+            "deferred_since = excluded.deferred_since, document = excluded.document",
             (
                 task.task_id,
                 task.engagement_id,
@@ -1027,6 +1210,7 @@ class AuthorityStore:
                 int(task.response_pruned),
                 prompt,
                 task.follow_up_of,
+                None if task.deferred is None else format_time(task.deferred.since),
                 _dump(task.to_dict()),
             ),
         )
@@ -1061,6 +1245,26 @@ class AuthorityStore:
             "AND dispatch_state IN ('accepted', 'deferred') "
             "ORDER BY julianday(accepted_at), rowid",
             (engagement_id,),
+        )
+        return [TaskRecord.from_dict(_load(row[0])) for row in rows]
+
+    def deferred_tasks(self) -> list[TaskRecord]:
+        """Every task deferred for capacity and not settled, oldest intake first: those the
+        sweep closes once they have waited too long (R2 section 6.6)."""
+        rows = self._all(
+            "SELECT document FROM tasks WHERE deferred_since IS NOT NULL AND settled_at IS NULL "
+            "ORDER BY julianday(accepted_at), rowid"
+        )
+        return [TaskRecord.from_dict(_load(row[0])) for row in rows]
+
+    def dispatched_tasks(self) -> list[TaskRecord]:
+        """The tasks dispatched and not settled (committed, opened, launched or running),
+        oldest first: those whose deadline the host watches by its own clock while a link is
+        down (R2 section 6.2)."""
+        rows = self._all(
+            "SELECT document FROM tasks WHERE settled_at IS NULL AND dispatch_state IN "
+            "('committed', 'opened', 'launched', 'running') "
+            "ORDER BY julianday(accepted_at), rowid"
         )
         return [TaskRecord.from_dict(_load(row[0])) for row in rows]
 
@@ -1370,6 +1574,7 @@ class AuthorityStore:
                 _dump(event.document),
             ),
         )
+        self._add_event_bytes(event.logical_bytes)
 
     def event(self, event_id: str) -> EventRow | None:
         """The event stored under *event_id*, of whichever task."""
@@ -1404,6 +1609,216 @@ class AuthorityStore:
             parameters,
         )
         return [_event_row(row) for row in rows]
+
+    # --- reclamation, compaction and the event tombstone (R2 section 6.6) ----------------
+
+    def event_bytes(self) -> int:
+        """The logical bytes of every stored event: the total of ``events.logical_bytes``,
+        kept with every write that changes it."""
+        value = self._meta(EVENT_BYTES)
+        return 0 if value is None else int(value)
+
+    def _add_event_bytes(self, delta: int) -> None:
+        if delta:
+            self._execute(
+                "INSERT INTO store_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE "
+                "SET value = CAST(CAST(store_meta.value AS INTEGER) + ? AS TEXT)",
+                (EVENT_BYTES, str(max(0, delta)), delta),
+            )
+
+    def prunable_events(self, limit: int) -> list[EventSize]:
+        """Reclamation's first step, oldest first (``ingest_seq``), at most *limit*: the
+        progress events of settled tasks, and every late event, of either class (late events
+        are reclaimable like progress, R2 section 6.2)."""
+        settled = (
+            "EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = e.task_id "
+            "AND t.settled_at IS NOT NULL)"
+        )
+        columns = "e.ingest_seq, e.task_id, e.seq, e.class, e.late, e.logical_bytes"
+        progress = self._all(
+            f"SELECT {columns} FROM events e WHERE e.class = 'progress' AND e.compacted = 0 "  # noqa: S608 - constants of this module
+            f"AND (e.late = 1 OR {settled}) ORDER BY e.ingest_seq LIMIT ?",
+            (limit,),
+        )
+        late = self._all(
+            f"SELECT {columns} FROM events e WHERE e.class = 'control' AND e.compacted = 0 "  # noqa: S608 - constants of this module
+            "AND e.late = 1 ORDER BY e.ingest_seq LIMIT ?",
+            (limit,),
+        )
+        rows = sorted([*progress, *late], key=lambda row: int(row[0]))[:limit]
+        return [
+            EventSize(
+                ingest_seq=int(row[0]),
+                task_id=row[1],
+                seq=int(row[2]),
+                event_class=row[3],
+                late=bool(row[4]),
+                logical_bytes=int(row[5]),
+            )
+            for row in rows
+        ]
+
+    def reducible_events(self, limit: int) -> list[EventRow]:
+        """Reclamation's second step, oldest first, at most *limit*: the control events of
+        settled tasks whose stream is final that still count logical bytes (never reduced; a
+        compacted pair's summaries count theirs until then). Late events are the first step's."""
+        return self._events(
+            "WHERE part IS NOT NULL AND logical_bytes > 0 "
+            "AND EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = events.task_id "
+            "AND t.settled_at IS NOT NULL) "
+            "AND EXISTS (SELECT 1 FROM event_streams s WHERE s.task_id = events.task_id "
+            "AND s.reports_state != 'pending') "
+            "ORDER BY ingest_seq LIMIT ?",
+            (limit,),
+        )
+
+    def acknowledged_replies(
+        self, task_ids: Sequence[str], after: int, limit: int
+    ) -> list[tuple[int, ReplyRow]]:
+        """Reclamation's third step: the replies of *task_ids* whose receipt reached
+        ``acknowledged`` or ``used`` (the caller checks ``acknowledged`` itself) while their
+        question's event or their own is not compacted yet, each with its key, the
+        ``ingest_seq`` of the first of the two stored: oldest first, keys above *after*, at
+        most *limit*. A caller that passes over a reply reads on after its key. An imported
+        reply has no event of its own, and its question may not have been ingested."""
+        if not task_ids:
+            return []
+        marks = ", ".join("?" for _ in task_ids)
+        rows = self._all(
+            "SELECT COALESCE(q.ingest_seq, e.ingest_seq) AS pair_key, "  # noqa: S608 - constants of this module
+            f"{', '.join('r.' + name for name in _REPLY_COLUMNS.split(', '))} "
+            "FROM replies r "
+            "LEFT JOIN events q ON q.event_id = r.question_event_id "
+            "LEFT JOIN events e ON e.event_id = r.event_id "
+            f"WHERE r.task_id IN ({marks}) AND r.level IN ('acknowledged', 'used') "
+            "AND ((q.ingest_seq IS NOT NULL AND q.compacted = 0) "
+            "OR (e.ingest_seq IS NOT NULL AND e.compacted = 0)) "
+            "AND COALESCE(q.ingest_seq, e.ingest_seq) > ? "
+            "ORDER BY pair_key LIMIT ?",
+            (*task_ids, after, limit),
+        )
+        return [(int(row[0]), _reply_row(row[1:])) for row in rows]
+
+    def delete_events(self, ingest_seqs: Sequence[int]) -> int:
+        """Delete the events stored under *ingest_seqs*; the logical bytes freed."""
+        freed = 0
+        for start in range(0, len(ingest_seqs), _CHUNK):
+            chunk = tuple(ingest_seqs[start : start + _CHUNK])
+            marks = ", ".join("?" for _ in chunk)
+            row = self._one(
+                f"SELECT COALESCE(SUM(logical_bytes), 0) FROM events WHERE ingest_seq IN ({marks})",  # noqa: S608 - placeholders only
+                chunk,
+            )
+            freed += 0 if row is None else int(row[0])
+            self._execute(f"DELETE FROM events WHERE ingest_seq IN ({marks})", chunk)  # noqa: S608 - placeholders only
+        self._add_event_bytes(-freed)
+        return freed
+
+    def compact_event(self, row: EventRow, document: Mapping[str, Any], logical_bytes: int) -> None:
+        """Store *row*'s summary: *document* in place of its envelope, ``compacted``, counting
+        *logical_bytes* (0 once reduced into its task's record). Its id, sequence, kind and
+        content digest stay."""
+        self._execute(
+            "UPDATE events SET compacted = 1, logical_bytes = ?, document = ? WHERE event_id = ?",
+            (logical_bytes, _dump(document), row.event_id),
+        )
+        self._add_event_bytes(logical_bytes - row.logical_bytes)
+
+    def delete_task_events(self, task_id: str) -> int:
+        """The event tombstone (R2 section 6.6, R1a D15): delete every event of *task_id* and
+        clear its replies' bodies, whose rows keep their receipts and what binds them; the
+        logical bytes freed."""
+        row = self._one(
+            "SELECT COALESCE(SUM(logical_bytes), 0) FROM events WHERE task_id = ?", (task_id,)
+        )
+        freed = 0 if row is None else int(row[0])
+        self._execute("DELETE FROM events WHERE task_id = ?", (task_id,))
+        self._execute(
+            "UPDATE replies SET body = NULL WHERE task_id = ? AND body IS NOT NULL", (task_id,)
+        )
+        self._add_event_bytes(-freed)
+        return freed
+
+    def clear_reply_body(self, reply_id: str) -> None:
+        """A compacted reply keeps its receipt and what binds it, not its body."""
+        self._execute("UPDATE replies SET body = NULL WHERE reply_id = ?", (reply_id,))
+
+    def replies_of(self, reply_ids: Sequence[str]) -> dict[str, ReplyRow]:
+        """The replies stored under *reply_ids*, by id (a compacted reply's summary shows its
+        receipt from its row)."""
+        found: dict[str, ReplyRow] = {}
+        for start in range(0, len(reply_ids), _CHUNK):
+            chunk = tuple(reply_ids[start : start + _CHUNK])
+            marks = ", ".join("?" for _ in chunk)
+            for row in self._replies(f"WHERE reply_id IN ({marks})", chunk):
+                found[row.reply_id] = row
+        return found
+
+    # --- the physical store (R2 section 6.6, D20) ------------------------------------------
+
+    def measure(self) -> StoreMeasure:
+        """The store's files as they are now: its pages, those in its free list, the
+        write-ahead log's size, and the volume's free space."""
+        with self._lock:
+            page_size = self._pragma("page_size")
+            pages = self._pragma("page_count")
+            free = self._pragma("freelist_count")
+        return StoreMeasure(
+            at=utc_now(),
+            database_bytes=pages * page_size,
+            free_page_bytes=free * page_size,
+            wal_bytes=_file_size(Path(f"{self.path}-wal")),
+            volume_free_bytes=_volume_free(self.path.parent),
+        )
+
+    def _pragma(self, name: str) -> int:
+        row = self._one(f"SELECT * FROM pragma_{name}()")  # noqa: S608 - names of this module
+        return 0 if row is None else int(row[0])
+
+    def checkpoint(self) -> CheckpointResult:
+        """One passive checkpoint: the log's frames written back as far as no reader's snapshot
+        holds them; it never waits for a reader. Outside any transaction."""
+        with self._lock:
+            if self._depth:
+                raise RuntimeError("a checkpoint inside a transaction")
+            try:
+                row = self._connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            except sqlite3.Error as exc:
+                raise StorageUnavailableError(f"the store cannot be checkpointed ({exc})") from None
+        if row is None:
+            return CheckpointResult(False, 0, 0)
+        return CheckpointResult(bool(row[0]), int(row[1]), int(row[2]))
+
+    def holders(self) -> list[dict[str, Any]]:
+        """The other processes that hold the store's files open (R2 section 6.6,
+        ``store_reader_pinned``), read from ``/proc/*/fd``: each one's ``pid`` and ``command``
+        (its name, ``None`` where it cannot be read), by pid. A process whose descriptors
+        cannot be read, another user's, is not listed; the list is empty where ``/proc``
+        cannot be read."""
+        base = str(self.path.resolve())
+        targets = {base, f"{base}-wal", f"{base}-shm"}
+        own = os.getpid()
+        try:
+            entries = list(Path("/proc").iterdir())
+        except OSError:
+            return []
+        found: list[dict[str, Any]] = []
+        for entry in entries:
+            if not entry.name.isdigit() or int(entry.name) == own:
+                continue
+            try:
+                descriptors = list((entry / "fd").iterdir())
+            except OSError:
+                continue
+            for descriptor in descriptors:
+                try:
+                    target = str(descriptor.readlink())
+                except OSError:
+                    continue
+                if target in targets:
+                    found.append({"pid": int(entry.name), "command": _command_name(entry)})
+                    break
+        return sorted(found, key=lambda item: int(item["pid"]))
 
     def event_stream(self, task_id: str) -> EventStreamRow | None:
         rows = self._event_streams("WHERE task_id = ?", (task_id,))
@@ -1561,6 +1976,79 @@ class AuthorityStore:
             parameters,
         )
         return [_reply_row(row) for row in rows]
+
+    # --- the capacity ledger (R2 section 6.6, D18) -----------------------------------------
+
+    def insert_reservation(self, reservation: ReservationRow) -> None:
+        """Store a task's new reservation; the store refuses a second live one for a task."""
+        self._execute(
+            f"INSERT INTO capacity_reservations ({_RESERVATION_COLUMNS}) "  # noqa: S608 - the columns are a constant of this module
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                reservation.reservation_id,
+                reservation.task_id,
+                reservation.engagement_id,
+                int(reservation.is_live),
+                int(reservation.is_held),
+                reservation.size,
+                reservation.grant_state,
+                format_time(reservation.created_at),
+                _dump(reservation.document),
+            ),
+        )
+
+    def update_reservation(self, reservation: ReservationRow) -> None:
+        """Store whether a reservation is live and held, its grant and its document; what binds
+        it (its id, task, engagement, size and creation) never changes."""
+        self._execute(
+            "UPDATE capacity_reservations SET is_live = ?, is_held = ?, grant_state = ?, "
+            "document = ? WHERE reservation_id = ?",
+            (
+                int(reservation.is_live),
+                int(reservation.is_held),
+                reservation.grant_state,
+                _dump(reservation.document),
+                reservation.reservation_id,
+            ),
+        )
+
+    def reservation(self, reservation_id: str) -> ReservationRow | None:
+        rows = self._reservations("WHERE reservation_id = ?", (reservation_id,))
+        return rows[0] if rows else None
+
+    def live_reservation(self, task_id: str) -> ReservationRow | None:
+        """The task's live reservation, if it has one (at most one)."""
+        rows = self._reservations("WHERE task_id = ? AND is_live = 1", (task_id,))
+        return rows[0] if rows else None
+
+    def held_reservations(self) -> list[ReservationRow]:
+        """Every held reservation, of any engagement, oldest first: what the admission check
+        counts, since every engagement's events share the store."""
+        return self._reservations("WHERE is_held = 1 ORDER BY julianday(created_at), rowid", ())
+
+    def reservations_in(
+        self, grant_states: tuple[str, ...], *, live: bool = False
+    ) -> list[ReservationRow]:
+        """The reservations whose grant is in one of *grant_states*, oldest first; with *live*,
+        only the live ones, asked for in the query: a row keeps its last grant state once
+        released (a bound grant's stays ``bound``), and rows are never deleted. What the
+        reconciliation after a restart asks the executor about, and the tasks a deferral for
+        the outbox's capacity waits on."""
+        if not grant_states:
+            return []
+        marks = ", ".join("?" for _ in grant_states)
+        live_only = " AND is_live = 1" if live else ""
+        return self._reservations(
+            f"WHERE grant_state IN ({marks}){live_only} ORDER BY julianday(created_at), rowid",
+            grant_states,
+        )
+
+    def _reservations(self, clause: str, parameters: tuple[Any, ...]) -> list[ReservationRow]:
+        rows = self._all(
+            f"SELECT {_RESERVATION_COLUMNS} FROM capacity_reservations {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_reservation_row(row) for row in rows]
 
     # --- links and commands --------------------------------------------------------------
 
