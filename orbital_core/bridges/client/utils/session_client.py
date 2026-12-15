@@ -1,7 +1,7 @@
 """Helpers of SessionClient: the outcomes of tasks, requests and replies to a worker's
-questions, the mapping of verified ``/v2/`` answers, the capability check, the here-document
-delimiter and the brief's bytes with their newline mode (plan R1a sections 7.2, 7.5; plan R2
-sections 6.3, 6.7, 7.1)."""
+questions, the mapping of verified ``/v2/`` answers (with the recovery cursor of an expired
+events cursor), the capability check, the here-document delimiter and the brief's bytes with
+their newline mode (plan R1a sections 7.2, 7.5; plan R2 sections 6.3, 6.6, 6.7, 7.1)."""
 
 from __future__ import annotations
 
@@ -56,6 +56,14 @@ class TaskOutcome:
     def settled(self) -> bool:
         """``True`` unless the task is (or may still be) running."""
         return self.status is not TaskStatus.RUNNING
+
+    @property
+    def stale_selection(self) -> bool:
+        """``True`` when the selection changed under the task: the host refused it
+        ``stale_selection``, or took it in and closed it so before it started, as it closes a
+        deferred task whose selection moved by its release (plan R2 sections 6.6, 6.7; D13)."""
+        error = self.error if self.record is None else self.record.error
+        return error is not None and error.code is ErrorCode.STALE_SELECTION
 
     def to_dict(self) -> dict[str, Any]:
         """One NDJSON line: the record as the host sent it, or ``task_id``, ``status`` and
@@ -330,8 +338,9 @@ def receipt_read(
     task_id: str, reply_id: str, status: int, body: bytes
 ) -> ReplyReceipt | ErrorDetail:
     """Map a **verified** answer to ``GET /v2/tasks/<id>/replies/<reply_id>`` (plan R2 section
-    7.1): ``200 {"task_id", "receipt"}``, the receipt this reply's, of this task; else the
-    error (``404 reply_not_found`` when the host holds no such reply of this task)."""
+    7.1): ``200 {"task_id", "host_instance_id", "receipt"}``, the receipt this reply's, of
+    this task; else the error (``404 reply_not_found`` when the host holds no such reply of
+    this task)."""
     if status == 200:
         try:
             document = decode_json_object(body)
@@ -369,6 +378,22 @@ def read_document(status: int, body: bytes) -> dict[str, Any] | ErrorDetail:
     if isinstance(found, str):
         return ErrorDetail(ErrorCode.INVALID_RESPONSE, found)
     return found[0]
+
+
+def recovery_cursor(status: int, body: bytes, task_id: str) -> int | None:
+    """The cursor to read on from after a **verified** ``410 cursor_expired`` answer to a read
+    of *task_id*'s events (plan R2 section 6.6): ``earliest_retained_seq`` - 1, since a read
+    returns the events after its cursor. ``None`` for any other answer, and for one that names
+    no positive ``earliest_retained_seq``: its error then stands as it is."""
+    if status != ErrorCode.CURSOR_EXPIRED.http_status:
+        return None
+    found = v2_error(status, body, task_id)
+    if isinstance(found, str) or found[0].code is not ErrorCode.CURSOR_EXPIRED:
+        return None
+    earliest = decode_json_object(body).get("earliest_retained_seq")
+    if isinstance(earliest, bool) or not isinstance(earliest, int) or earliest < 1:
+        return None
+    return earliest - 1
 
 
 def offered_capabilities(status: int, body: bytes, url: str) -> tuple[str, ...] | ErrorDetail:
