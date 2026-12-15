@@ -38,13 +38,18 @@ commands started:
   dispatch's tools are frozen (the kernel's ``frozen 1``), then ended (SIGTERM unless frozen,
   5 s, the kill). A freeze confirmed when U is already past the deadline (one that cannot be
   shown on time) is recorded ``freeze_late`` with its lateness.
-- **Reports (R2 sections 6.2, 6.4, 12).** For a dispatch whose ``open_tools`` says
-  ``worker_reports``, the capability is issued and persisted before the receipt. Its
+- **Reports (R2 sections 6.2, 6.4, 6.6, 12).** For a dispatch whose ``open_tools`` says
+  ``worker_reports``, the capability is issued and persisted before the receipt, and the
+  capacity reservation ``open_tools`` names, which must be granted to the task for this very
+  dispatch (else ``reservation_missing``), is bound to it in the same transaction. Its
   reporting window closes at the root's end (the launcher's ``root_ended``, or the host's
   ``close_tools``) and at the effective deadline, on the time bound with no margin: each
   watch round for every open window, whatever the tools' state, and at each report's
-  admission (:meth:`TaskSupervisor.report_cutoff`). A lost time bound closes it too, for
-  good. Each command gets, added after R1a's allowlist, the shim directory first on
+  admission (:meth:`TaskSupervisor.report_cutoff`). A lost time bound (the tools frozen
+  for it, or no bound for longer than m) closes it too, for good; a bound only gone
+  closes nothing, and what the window cannot judge meanwhile is refused for now
+  (``time_bound_unavailable``). Each command gets, added after R1a's allowlist, the shim
+  directory first on
   ``PATH`` and its task's ``ORBITAL_TASK_ID``, so that without a capability the helper
   still names the task and exits 4 (section 6.4); while its dispatch's window is open,
   also ``ORBITAL_WORKER_SOCKET`` and ``ORBITAL_WORKER_TOKEN``, and such a command is
@@ -87,6 +92,7 @@ from orbital_core.bridges.executor.utils.process_runner import (
     start_ticks,
 )
 from orbital_core.bridges.models.error_code import ErrorCode
+from orbital_core.bridges.models.executor_command import ReservationRefusal
 from orbital_core.bridges.models.task_record import Termination, TerminationState
 from orbital_core.bridges.models.time_bound import NS_PER_SECOND, to_unix_ns
 from orbital_core.bridges.models.utils import (
@@ -104,7 +110,11 @@ from orbital_core.bridges.models.utils import (
     utc_now,
 )
 from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode
-from orbital_core.bridges.reports.capability_registry import CapabilityRegistry, CloseReason
+from orbital_core.bridges.reports.capability_registry import (
+    CapabilityRegistry,
+    CloseReason,
+    TimeBoundUnavailableError,
+)
 from orbital_core.bridges.reports.peer_attribution import PeerAttribution, PendingStart
 from orbital_core.bridges.reports.report_outbox import ReportStoreError
 from orbital_core.bridges.server.errors import ExecutorRefusalError
@@ -158,10 +168,16 @@ OPEN_KEYS = frozenset(
     }
 )
 REPORT_KEYS = frozenset(
-    {"worker_reports", "worker_skill", "engagement_skill_install_id", "selection_revision"}
+    {
+        "worker_reports",
+        "worker_skill",
+        "engagement_skill_install_id",
+        "selection_revision",
+        "reservation_id",
+    }
 )
-"""R2's ``open_tools`` keys, all four or none (section 7.2; ``selection_revision`` for
-``whoami``, section 7.3)."""
+"""R2's ``open_tools`` keys, all five or none (section 7.2; ``selection_revision`` for
+``whoami``, section 7.3; ``reservation_id``, the stream's capacity reservation, section 6.6)."""
 EXTENSION_OPERATIONS = frozenset({"deadline_prepare", "deadline_commit"})
 CONTROL_OPERATIONS = (
     frozenset({"suspend_token", "freeze_tools", "terminate_tools", "root_ended"})
@@ -190,13 +206,15 @@ Outcome = tuple[str, str | None, dict[str, Any]]
 @dataclass(frozen=True, slots=True)
 class ReportGrant:
     """R2's part of ``open_tools``: whether the task's commands may report, how the worker
-    skill reaches the session, the engagement plugin's install id, and the selection
-    revision the dispatch runs under."""
+    skill reaches the session, the engagement plugin's install id, the selection revision
+    the dispatch runs under, and the capacity reservation its stream holds (section 6.6):
+    named exactly when the task reports, since only then does the dispatch have a stream."""
 
     worker_reports: bool
     worker_skill: WorkerSkillMode
     engagement_skill_install_id: str | None
     selection_revision: int
+    reservation_id: str | None
 
     @classmethod
     def parse(cls, payload: Mapping[str, Any]) -> ReportGrant:
@@ -204,11 +222,19 @@ class ReportGrant:
         revision = read_int(payload, "selection_revision", what)
         if revision < 0:
             raise ValueError("open_tools.selection_revision must be at least 0")
+        reports = read_bool(payload, "worker_reports", what)
+        reservation_id = read_optional_uuid(payload, "reservation_id", what)
+        if reports != (reservation_id is not None):
+            raise ValueError(
+                "open_tools.reservation_id names the stream's reservation exactly when "
+                "worker_reports is true"
+            )
         return cls(
-            read_bool(payload, "worker_reports", what),
+            reports,
             read_enum(payload, "worker_skill", WorkerSkillMode, what),
             read_optional_uuid(payload, "engagement_skill_install_id", what),
             revision,
+            reservation_id,
         )
 
     def fields(self) -> dict[str, Any]:
@@ -217,6 +243,7 @@ class ReportGrant:
             "worker_skill": self.worker_skill.value,
             "engagement_skill_install_id": self.engagement_skill_install_id,
             "selection_revision": self.selection_revision,
+            "reservation_id": self.reservation_id,
         }
 
 
@@ -257,8 +284,9 @@ class DispatchTools:
         self.deadline_at = deadline_at
         self.deadline_ns = to_unix_ns(deadline_at)
         # The deadline enforced: open_tools' until a commit notice moves it in time (D30).
-        self.effective_at = deadline_at
-        self.effective_ns = self.deadline_ns
+        # One pair, replaced whole, so that a reader without the lock (``whoami``'s
+        # facts) never sees half of a move.
+        self.effective: tuple[int, datetime] = (self.deadline_ns, deadline_at)
         self.extensions: dict[str, dict[str, Any]] = {}
         self.deadline_begun = False
         self.exec_digest = exec_digest
@@ -293,6 +321,16 @@ class DispatchTools:
     @property
     def live(self) -> bool:
         return self.state in LIVE_STATES
+
+    @property
+    def effective_ns(self) -> int:
+        """The deadline enforced, on the Unix clock in nanoseconds."""
+        return self.effective[0]
+
+    @property
+    def effective_at(self) -> datetime:
+        """The deadline enforced."""
+        return self.effective[1]
 
     def grant(self) -> dict[str, Any]:
         """What ``open_tools`` said, to compare a copy of it."""
@@ -499,6 +537,8 @@ class TaskSupervisor:
             if existing is not None or stored is not None:
                 return self._reopened(dispatch_id, grant, existing, stored)
             refusal = self._open_refusal(exec_digest, control_digest, deadline_at)
+            if refusal is None:
+                refusal = self._reservation_refusal(dispatch_id, task_id, reporting)
             if refusal is not None:
                 return refusal
             now = utc_now()
@@ -600,16 +640,47 @@ class TaskSupervisor:
 
     def _issue_capability(self, dispatch: DispatchTools) -> None:
         """The dispatch's capability, issued and persisted before ``open_tools`` is
-        receipted when its task reports (R2 section 6.4). A write that fails refuses the
+        receipted when its task reports (R2 section 6.4), its capacity reservation bound to
+        the dispatch in the same transaction (section 6.6). A write that fails refuses the
         command whole (``storage_unavailable``, no receipt), so the host sends it again and
         the copy issues it (idempotent)."""
         reporting = dispatch.reporting
         if self.reports is None or reporting is None or not reporting.worker_reports:
             return
         try:
-            self.reports.issue(dispatch.dispatch_id, dispatch.task_id)
+            self.reports.issue(
+                dispatch.dispatch_id,
+                dispatch.task_id,
+                reservation_id=reporting.reservation_id,
+                command_id=dispatch.command_id,
+            )
         except ReportStoreError as exc:
             raise ExecutorStoreError(f"the capability could not be stored: {exc}") from exc
+
+    def _reservation_refusal(
+        self, dispatch_id: str, task_id: str, reporting: ReportGrant | None
+    ) -> Outcome | None:
+        """R2's ``open_tools`` of a reporting task names its capacity reservation (sections
+        6.6, 7.2): one granted to the task for this very dispatch, which the capability's
+        issue binds. Any other (unknown; cancelled, bound or released; another task's or
+        another attempt's) is ``reservation_missing``, with the reservation as stored
+        (``null`` when unknown), and nothing is opened."""
+        if self.reports is None or reporting is None or reporting.reservation_id is None:
+            return None
+        try:
+            bindable, stored = self.reports.bindable(reporting.reservation_id, task_id, dispatch_id)
+        except ReportStoreError as exc:
+            raise ExecutorStoreError(f"the reservation could not be read: {exc}") from exc
+        if bindable:
+            return None
+        return (
+            "refused",
+            ReservationRefusal.RESERVATION_MISSING.value,
+            {
+                "reservation_id": reporting.reservation_id,
+                "reservation": None if stored is None else stored.to_dict(),
+            },
+        )
 
     def freeze_tools(self, payload: Mapping[str, Any]) -> Outcome:
         """``freeze_tools``: the dispatch's tools frozen (the kernel's ``frozen 1``)."""
@@ -796,8 +867,7 @@ class TaskSupervisor:
                         committed_at=stamp["at"],
                         committed=stamp["bound"],
                     )
-                    dispatch.effective_at = extension.new_deadline
-                    dispatch.effective_ns = extension.new_ns
+                    dispatch.effective = (extension.new_ns, extension.new_deadline)
                 self._save(dispatch)
                 kind = "deadline_commit_late" if late else "deadline_committed"
                 detail = {**extension.fields(), "via": via}
@@ -1419,8 +1489,13 @@ class TaskSupervisor:
         dispatch is open; one of the tool user's outside every tree is ``foreign_run`` (the
         profile does not hold: new dispatches are refused while it runs, and the host holds
         ``profile_violation``); another user's is listed only."""
-        trees = {dispatch.dispatch_id: dispatch.tree.pids() for dispatch in live}
+
+        def trees() -> dict[str, list[int]]:
+            return {dispatch.dispatch_id: dispatch.tree.pids() for dispatch in live}
+
         try:
+            # The inspector reads the trees after it lists the processes, and again for one it
+            # finds outside every tree.
             inspection = inspector.inspect(trees)
         except OSError as exc:
             self.log.warning("the Claude Code inspection failed: %s", exc)
@@ -1494,12 +1569,16 @@ class TaskSupervisor:
     def _check_windows(self) -> None:
         """Each open window against its dispatch's effective deadline, two rounds ahead as
         R1a's closure, with no margin, whatever the tools' state. R1a's
-        own deadline check acts at the deadline minus m, and only for open or draining tools."""
+        own deadline check acts at the deadline minus m, and only for open or draining tools.
+        A window whose time bound is gone but not yet lost is left open (:meth:`_cutoff`)."""
         if self.reports is None:
             return
         boot = self._boot() + WATCH_AHEAD_NS
         for dispatch_id in self.reports.open_dispatches():
-            reason = self._cutoff(dispatch_id, boot)
+            try:
+                reason = self._cutoff(dispatch_id, boot)
+            except TimeBoundUnavailableError:
+                continue
             if reason is not None:
                 self.reports.close(dispatch_id, reason)
 
@@ -1507,35 +1586,48 @@ class TaskSupervisor:
         """The capability registry's hook for each report (steps 5 and 7 of its admission:
         before its window is judged, and at its admission instant): the cutoff judged now,
         with no margin, so a report is never admitted past the deadline between two watch
-        rounds. Called outside the registry's lock."""
+        rounds, nor while the deadline cannot be judged (:class:`TimeBoundUnavailableError`,
+        raised by :meth:`_cutoff`). Called outside the registry's lock."""
         return self._cutoff(dispatch_id, self._boot())
 
     def _cutoff(self, dispatch_id: str, boot_ns: int) -> CloseReason | None:
-        """``deadline`` once U(*boot_ns*) reaches the effective deadline, ``time_bound_lost``
-        without a bound (the deadline can no longer be judged; the window does not reopen),
-        else ``None``."""
+        """``time_bound_lost`` once the bound is lost (R1a section 6.6): the dispatch's
+        tools frozen for it, or no bound for longer than m since the watch first saw it gone
+        (the window does not reopen); ``deadline`` once U(*boot_ns*) reaches the effective
+        deadline; else ``None``. While the bound is gone but not yet lost, the deadline
+        cannot be judged and the host's next exchange may still restore the bound:
+        :class:`TimeBoundUnavailableError`, and nothing closes."""
         with self._lock:
             dispatch = self._dispatches.get(dispatch_id)
         if dispatch is None:
             return None
         with dispatch.lock:
             deadline_ns = dispatch.effective_ns
+            frozen, lost_since = dispatch.frozen, dispatch.lost_since
+        if frozen == "time_bound_lost":
+            return CloseReason.TIME_BOUND_LOST
         reached = self.time.reached(deadline_ns, boot_ns, 0)
         if reached is None:
-            return CloseReason.TIME_BOUND_LOST
+            margin = self.config.freeze_margin_ns / NS_PER_SECOND
+            if lost_since is not None and time.monotonic() - lost_since > margin:
+                return CloseReason.TIME_BOUND_LOST
+            raise TimeBoundUnavailableError(
+                f"dispatch {dispatch_id}: the executor has no time bound now"
+            )
         return CloseReason.DEADLINE if reached else None
 
     def report_facts(self, dispatch_id: str) -> dict[str, Any] | None:
         """What ``whoami`` says of the dispatch (section 7.3), ``None`` when this process
         does not know it: the task, the Claude session, the selection revision, the
         effective deadline and the whole seconds left until it on the time bound (``None``
-        without a bound)."""
+        without a bound). Read without the dispatch's lock: the root's end closes the
+        window, then saves the dispatch under that lock, where a write that meets a busy
+        store waits out the store's timeout, and ``whoami`` must show the cutoff meanwhile."""
         with self._lock:
             dispatch = self._dispatches.get(dispatch_id)
         if dispatch is None:
             return None
-        with dispatch.lock:
-            deadline_ns, deadline_at = dispatch.effective_ns, dispatch.effective_at
+        deadline_ns, deadline_at = dispatch.effective
         left = self.time.seconds_left(deadline_ns, self._boot(), 0)
         reporting = dispatch.reporting
         return {
