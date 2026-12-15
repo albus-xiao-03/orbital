@@ -50,6 +50,7 @@ from orbital_core.bridges.utils import (
     path_segments,
     task_id_from_path,
 )
+from orbital_core.host.authority_store import StorageUnavailableError
 from orbital_core.host.session_authority import (
     MAX_EXECUTION_TIMEOUT_SECONDS,
     RequestSubmission,
@@ -57,7 +58,7 @@ from orbital_core.host.session_authority import (
     SessionAuthority,
     TaskSubmission,
 )
-from orbital_core.host.utils import AuthorityError
+from orbital_core.host.utils import AuthorityError, storage_refusal
 
 if TYPE_CHECKING:
     from orbital_core.host.agent_server import AgentServer
@@ -88,8 +89,12 @@ class AgentRequestHandler(JsonRequestHandler):
         try:
             return self._route_v2(request)
         except AuthorityError as exc:
-            extra = {"reason": exc.reason} if exc.reason is not None else None
-            raise RequestError.of(exc.code, exc.message, task_id=exc.task_id, extra=extra) from None
+            raise RequestError.of(
+                exc.code, exc.message, task_id=exc.task_id, extra=exc.extra()
+            ) from None
+        except StorageUnavailableError as exc:
+            refused = storage_refusal(exc)
+            raise RequestError.of(refused.code, refused.message) from None
 
     def _route_v2(self, request: Request) -> Reply:
         path = request.path
@@ -131,7 +136,7 @@ class AgentRequestHandler(JsonRequestHandler):
                 )
             if len(task) == 2:
                 return Reply(200, self._events(request, task[0]))
-            return Reply(200, authority.task_read(task[0]).to_dict())
+            return Reply(200, authority.task_document(task[0]))
         if task is not None and len(task) in (2, 3) and task[1] == TASK_REPLIES:
             return self._replies(request, task)
         return self._route_requests(request)
@@ -251,6 +256,8 @@ class AgentRequestHandler(JsonRequestHandler):
             record, created = self.authority.submit_task(submission, request.key)
         except AuthorityError as exc:
             raise _v1_error(exc) from None
+        except StorageUnavailableError as exc:
+            raise _v1_error(storage_refusal(exc, task_id=task.task_id)) from None
         return _v1_record(record, 202 if created else 200)
 
     def _status_v1(self, task_id: str) -> Reply:
