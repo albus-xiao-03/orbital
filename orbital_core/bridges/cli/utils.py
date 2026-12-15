@@ -1,5 +1,5 @@
-"""Helpers of the CLI commands: exit codes, JSON output, logging, client construction, and the
-attested form's input and operands.
+"""Helpers of the CLI commands: exit codes, JSON output, logging, client construction, the
+attested form's input and operands, and the stop after a changed selection.
 
 R1's commands build a :class:`BridgeClient` from ``ORBITAL_BRIDGE_KEY``; the Codex-side commands
 (``delegate``, ``task``, ``selection``, ``propose``) build a :class:`SessionClient` from the
@@ -14,15 +14,29 @@ import logging
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime
 from typing import Any, assert_never
 
 from orbital_core.bridges.client.bridge_client import BridgeClient
 from orbital_core.bridges.client.client_config import ClientConfig
-from orbital_core.bridges.client.retry_record import NewlineMode, RetryStore
+from orbital_core.bridges.client.retry_record import (
+    NewlineMode,
+    RetryRecord,
+    RetryStore,
+    RetryStoreError,
+    StaleSelection,
+    stopped_line_for,
+)
 from orbital_core.bridges.client.session_client import SessionClient
-from orbital_core.bridges.client.utils.session_client import brief_ending
+from orbital_core.bridges.client.utils.session_client import (
+    TaskOutcome,
+    brief_ending,
+    selection_fields,
+)
 from orbital_core.bridges.models.attestation import AttestedContent
+from orbital_core.bridges.models.error_detail import ErrorDetail
 from orbital_core.bridges.models.task_status import TaskStatus
+from orbital_core.bridges.models.utils import utc_now
 
 EXIT_SUCCEEDED = 0
 EXIT_FAILED = 1
@@ -33,7 +47,7 @@ EXIT_REJECTED = 5
 EXIT_RUNNING = 6
 EXIT_STOPPED = 7
 EXIT_CODES_HELP = """exit codes (the last printed status; 2 for a usage or configuration error):
-  0  succeeded (as reported by Claude Code), ping ok, or serve stopped cleanly
+  0  succeeded (as reported by Claude Code), ping ok, serve stopped cleanly, or the deferred line
   1  failed
   2  usage or configuration error; no request is sent
   3  timed_out, confirmed by the Claude side
@@ -193,4 +207,50 @@ def build_session_client(args: argparse.Namespace, env: Mapping[str, str]) -> Se
         changes["use_env_proxy"] = False
     return SessionClient(
         replace(config, **changes) if changes else config, retries=RetryStore.from_env(env)
+    )
+
+
+def current_selection(client: SessionClient, at: datetime) -> StaleSelection:
+    """The selection found current at *at*, after the selection changed under a task (each part
+    null when it cannot be read)."""
+    snapshot = client.selection()
+    if isinstance(snapshot, ErrorDetail):
+        return StaleSelection.found(None, None, None, at)
+    session, revision = selection_fields(snapshot)
+    return StaleSelection.found(session, revision, snapshot.get("last_transition"), at)
+
+
+def stop_for_stale_selection(
+    client: SessionClient, outcome: TaskOutcome, retry: RetryRecord | None = None
+) -> int:
+    """Stop after the selection changed under a task (``stale_selection``: refused, or taken in
+    and closed before it started; plan R2 sections 6.6, 6.7; D13): mark its retry record, if one
+    is kept here, so that no resend sends the brief again (``resend_stale``); print the final
+    ``stopped`` line, naming the selection the task was authorized for (a closed record's
+    binding, or for a refusal the command's own, from *retry*) and the current one; return
+    exit 7. A retry record that cannot be updated is reported on standard error; the line and
+    the exit stand."""
+    store = client.retries
+    stale = current_selection(client, utc_now() if store is None else store.now())
+    marked: RetryRecord | None = None
+    if store is not None:
+        try:
+            marked = store.mark_stale(outcome.task_id, stale)
+        except RetryStoreError as exc:
+            warn_retry_record(outcome.task_id, exc)
+    authorized: tuple[str | None, int | None] = (None, None)
+    command = retry if retry is not None else marked
+    if outcome.record is not None:
+        authorized = (outcome.record.claude_session_id, outcome.record.selection_revision)
+    elif command is not None:
+        authorized = (command.expected_session_id, command.expected_selection_revision)
+    print_json(stopped_line_for("stale_selection", outcome.task_id, authorized, stale))
+    return EXIT_STOPPED
+
+
+def warn_retry_record(task_id: str, problem: Exception) -> None:
+    """Report on standard error a retry record that was not updated; the answer stands."""
+    print(
+        f"orbital-bridge: warning: the retry record of task {task_id} was not updated: {problem}",
+        file=sys.stderr,
     )
