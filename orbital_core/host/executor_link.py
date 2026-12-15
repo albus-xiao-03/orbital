@@ -6,6 +6,12 @@ reads the progress stream the same way (:class:`ExecutorStream`). A reply's ``de
 (section 7.2) is recorded in the transaction that accepts the reply (:meth:`ExecutorLink.record`)
 and sent once it has committed (:meth:`ExecutorLink.resend`); the executor's own receipt for a
 reply is read with :meth:`ExecutorLink.reply_receipt`.
+
+Capacity reservations (sections 6.6 and 7.2): ``reserve_capacity`` and ``cancel_reservation`` are
+recorded and sent like every command, and their receipts read against the reservation they
+carried (:class:`ReservationAnswer`); the executor's record of one is read by its id
+(:meth:`ExecutorLink.reservation`). Every command answer and every reservation read states the
+outbox's free capacity, which the link keeps (:attr:`ExecutorLink.outbox`).
 """
 
 from __future__ import annotations
@@ -14,20 +20,36 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import replace
-from typing import Any, Protocol
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Any, Protocol, Self
 from urllib.parse import urlencode
 
 from orbital_core.bridges.models.event_class import EventClass
 from orbital_core.bridges.models.event_page import MAX_PAGE_EVENTS, MAX_WAIT_SECONDS
 from orbital_core.bridges.models.executor_command import (
+    EXECUTOR_RESERVATIONS_PATH,
+    CapacityReservation,
     DeliverReply,
     ExecutorCommand,
     ExecutorCommandKind,
+    ExecutorReservation,
+    ReservationRefusal,
+    ReservationState,
 )
-from orbital_core.bridges.models.launcher_command import CommandReceipt, HostClockStamp
+from orbital_core.bridges.models.launcher_command import (
+    CommandReceipt,
+    HostClockStamp,
+    ReceiptState,
+)
 from orbital_core.bridges.models.reply_receipt import EXECUTOR_REPLIES_PATH, ExecutorReplyReceipt
-from orbital_core.bridges.models.utils import new_id, utc_now
+from orbital_core.bridges.models.utils import (
+    format_time,
+    new_id,
+    read_int,
+    require_exact_keys,
+    utc_now,
+)
 from orbital_core.bridges.utils import (
     EXECUTOR_COMMANDS_PATH,
     EXECUTOR_PREFIX,
@@ -43,9 +65,92 @@ LOG = logging.getLogger(__name__)
 STREAM_RETRY_SECONDS = 1.0
 """The pause after a failed read of an executor stream before the next one."""
 
+_RESERVATION_KINDS = frozenset(
+    {ExecutorCommandKind.RESERVE_CAPACITY.value, ExecutorCommandKind.CANCEL_RESERVATION.value}
+)
+_ROW_REFUSALS = frozenset(
+    {
+        ReservationRefusal.RESERVATION_CONFLICT.value,
+        ReservationRefusal.RESERVATION_CANCELLED.value,
+        ReservationRefusal.RESERVATION_BOUND.value,
+    }
+)
+"""The reservation refusals whose detail is the executor's row (R2 section 7.2)."""
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxReading:
+    """The executor outbox's free capacity as one answer stated it (R2 sections 6.6 and 7.2):
+    ``free`` in bytes, ``None`` when the executor could not read its record; the executor's
+    epoch the answer came from, and when the host received it. It guides when the host asks;
+    the executor's own count decides each grant."""
+
+    free: int | None
+    epoch: str | None
+    at: datetime
+
+    def to_dict(self) -> dict[str, Any]:
+        """The reading as the host shows it."""
+        return {"free": self.free, "epoch": self.epoch, "at": format_time(self.at)}
+
+
+@dataclass(frozen=True, slots=True)
+class ReservationAnswer:
+    """The executor's receipt for ``reserve_capacity`` or ``cancel_reservation``, read against
+    the reservation the command carried (R2 sections 6.6 and 7.2).
+
+    ``reservation`` is the executor's row when the receipt names one: an applied answer's (the
+    reservation as stored, which a repeated request may find ``bound`` or ``released``), and a
+    ``reservation_conflict``, ``reservation_cancelled`` or ``reservation_bound`` refusal's.
+    ``outbox_free`` and ``needed`` are an ``outbox_capacity`` refusal's (``needed``: the
+    reserve as the executor counts it). Any other receipt (``invalid_payload``,
+    ``epoch_superseded``, ...) carries neither."""
+
+    receipt: CommandReceipt
+    reservation: ExecutorReservation | None = None
+    outbox_free: int | None = None
+    needed: int | None = None
+
+    @property
+    def state(self) -> ReservationState | None:
+        """The reservation's state at the executor, when the answer names its row."""
+        return None if self.reservation is None else self.reservation.state
+
+    @classmethod
+    def from_receipt(cls, receipt: CommandReceipt, sent: CapacityReservation) -> Self:
+        """Read *receipt*, the answer to a reservation command that carried *sent*. Raises
+        ``ValueError`` for a receipt of another kind of command, a detail that is not the
+        receipt's, or a row of another reservation; a row with other bound fields than *sent*
+        only for a conflict, and with the same ones for every other answer."""
+        if receipt.kind not in _RESERVATION_KINDS:
+            raise ValueError(f"a receipt for {receipt.kind} is not a reservation's")
+        what = "reservation receipt"
+        detail = receipt.detail
+        refused = receipt.state is ReceiptState.REFUSED
+        if receipt.state is ReceiptState.APPLIED or (refused and receipt.reason in _ROW_REFUSALS):
+            require_exact_keys(detail, frozenset({"reservation"}), what)
+            row = ExecutorReservation.from_dict(detail["reservation"], f"{what}.reservation")
+            if row.reservation.reservation_id != sent.reservation_id:
+                raise ValueError("the executor answered for another reservation")
+            conflict = receipt.reason == ReservationRefusal.RESERVATION_CONFLICT.value
+            if (row.reservation == sent) == conflict:
+                raise ValueError(
+                    "only a conflict names other bound fields than the command carried"
+                )
+            return cls(receipt, reservation=row)
+        if refused and receipt.reason == ReservationRefusal.OUTBOX_CAPACITY.value:
+            require_exact_keys(detail, frozenset({"outbox_free", "needed"}), what)
+            free = read_int(detail, "outbox_free", what)
+            needed = read_int(detail, "needed", what)
+            if free < 0 or needed < 1:
+                raise ValueError(f"{what}: outbox_free and needed must be sizes")
+            return cls(receipt, outbox_free=free, needed=needed)
+        return cls(receipt)
+
 
 class ExecutorLink(CheckedLink):
-    """Hello, lease, the tool commands and the executor's state, as the host keeps them.
+    """Hello, lease, the tool commands, the capacity reservations and the executor's state
+    (its outbox's free capacity included), as the host keeps them.
 
     Every command is recorded with the link's next sequence number and the executor's epoch
     before it is sent (intent before effect, section 8.6); a lost answer is asked for by the
@@ -59,6 +164,13 @@ class ExecutorLink(CheckedLink):
 
     def __init__(self, client: LinkClient, clock: HostClock, store: AuthorityStore) -> None:
         super().__init__("executor", EXECUTOR_PREFIX, client, clock, store)
+        self._outbox: OutboxReading | None = None
+
+    @property
+    def outbox(self) -> OutboxReading | None:
+        """The executor outbox's free capacity as it last stated it, in a command answer or a
+        reservation read (R2 section 7.2); ``None`` until it said."""
+        return self._outbox
 
     @property
     def tools_available(self) -> bool:
@@ -149,6 +261,43 @@ class ExecutorLink(CheckedLink):
             raise LinkError("the executor answered for another reply")
         return receipt
 
+    def reservation(self, reservation_id: str) -> ExecutorReservation | None:
+        """``GET /x1/reservations/<reservation_id>`` (R2 sections 6.6 and 7.2): the executor's
+        record of a reservation, ``None`` when it stores none by that id. Raises
+        :class:`LinkError` when it cannot be asked, when the executor cannot read its record
+        (503) or serves no such route (404: an executor that predates reservations), or when
+        its answer is not a record of that reservation."""
+        reply = self.exchange("GET", join_path(EXECUTOR_RESERVATIONS_PATH, reservation_id))
+        if reply.status != 200:
+            raise LinkError(
+                f"the executor did not answer for reservation {reservation_id} ({reply.status})"
+            )
+        if "reservation" not in reply.document:
+            raise LinkError("the executor's answer for a reservation names none")
+        self._note_outbox(reply.document)
+        found = reply.document["reservation"]
+        if found is None:
+            return None
+        try:
+            row = ExecutorReservation.from_dict(found)
+        except ValueError as exc:
+            raise LinkError(f"the executor's record of a reservation is invalid: {exc}") from None
+        if row.reservation.reservation_id != reservation_id:
+            raise LinkError("the executor answered for another reservation")
+        return row
+
+    @staticmethod
+    def reservation_answer(receipt: CommandReceipt, sent: CapacityReservation) -> ReservationAnswer:
+        """The receipt of ``reserve_capacity`` or ``cancel_reservation`` read against the
+        reservation it carried (:meth:`ReservationAnswer.from_receipt`). Raises
+        :class:`LinkError` for a receipt that is not such an answer."""
+        try:
+            return ReservationAnswer.from_receipt(receipt, sent)
+        except ValueError as exc:
+            raise LinkError(
+                f"the executor's answer for reservation {sent.reservation_id} is invalid: {exc}"
+            ) from None
+
     def state(
         self,
         *,
@@ -184,10 +333,27 @@ class ExecutorLink(CheckedLink):
             raise LinkError(f"the executor's receipt is invalid: {exc}") from None
         if receipt.command_id != command_id:
             raise LinkError("the executor answered for another command")
+        self._note_outbox(document)
         if record:
             with self._store.transaction():
                 self._store.record_receipt(command_id, receipt.to_dict(), utc_now())
         return receipt
+
+    def _note_outbox(self, document: Mapping[str, Any]) -> None:
+        """Keep the outbox's free capacity an answer states (``outbox_free``: bytes, or
+        ``null`` when the executor could not read its record). An answer without it (a
+        command's status read) leaves the last reading. An invalid value is logged and
+        ignored: it only guides when the host asks."""
+        if "outbox_free" not in document:
+            return
+        value = document["outbox_free"]
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            LOG.warning("the executor stated an invalid outbox_free (%r); ignored", value)
+            return
+        facts = self.facts
+        self._outbox = OutboxReading(value, None if facts is None else facts.epoch, utc_now())
 
 
 def command_to_send(document: Mapping[str, Any], body: str | None = None) -> ExecutorCommand:
