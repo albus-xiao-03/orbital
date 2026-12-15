@@ -17,6 +17,13 @@ on from its own cursor until an actionable event (``--until actionable``, the de
 task's settlement (``--until settled``), until the task's stream ends, or until ``--max-wait``
 (default 25 s) has passed, retrying a transient failure each second. Reading never changes the
 task.
+
+A cursor whose events the host no longer holds (``410 cursor_expired``, once the task's record
+is reduced to its tombstone) is read again once from the recovery cursor the host names, and
+the expired range is reported among the summary's ``gaps``; a second ``cursor_expired`` is the
+error (5). A host restart while ``--follow`` reads keeps its cursor, since the events are kept:
+it is noted on standard error, and the summary's ``host_instance_id`` is the last read's (plan
+R2 section 6.6).
 """
 
 from __future__ import annotations
@@ -24,6 +31,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import sys
 
 from orbital_core.bridges.cli.utils import (
     EXIT_SUCCEEDED,
@@ -119,7 +127,15 @@ class EventsCommand:
             return _finish(EventFollow(args.task_id, None, args.after, (), (), found))
         _print_events(found)
         return _finish(
-            EventFollow(args.task_id, found, found.next_after, found.actionable, found.gaps, None)
+            EventFollow(
+                args.task_id,
+                found,
+                found.next_after,
+                found.actionable,
+                found.gaps,
+                None,
+                (found.host_instance_id,),
+            )
         )
 
 
@@ -132,7 +148,9 @@ def _print_events(page: EventPage) -> None:
 
 def _finish(read: EventFollow) -> int:
     """Print the error that ended the read, if any, then the summary, if a read succeeded;
-    return the exit code: 0 read, otherwise the error's (4 communication, 5 rejected)."""
+    return the exit code: 0 read, otherwise the error's (4 communication, 5 rejected). A host
+    restart the reads met is noted on standard error first."""
+    _note_restarts(read)
     error = read.error
     if error is not None:
         print_json({"type": "error", "status": error.code.category.value, "error": error.to_dict()})
@@ -152,3 +170,15 @@ def _finish(read: EventFollow) -> int:
             }
         )
     return EXIT_SUCCEEDED if error is None else exit_code_for(error.code.category)
+
+
+def _note_restarts(read: EventFollow) -> None:
+    """Say on standard error that the host service restarted while the events were read (plan
+    R2 section 6.6): its events are kept, and the read went on from its cursor."""
+    if len(read.host_instances) > 1:
+        print(
+            f"orbital-bridge: note: the host service restarted while task {read.task_id}'s "
+            f"events were read (host instance {', then '.join(read.host_instances)}); its "
+            "events are kept, and the read went on from its cursor.",
+            file=sys.stderr,
+        )
