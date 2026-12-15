@@ -1,5 +1,6 @@
 """A task's v2 record: R1's result plus its binding, dispatch and evidence (R1a section 6.5),
-and from R2 its capsule, what a settled task reports (R2 section 6.5)."""
+and from R2 its capsule, what a settled task reports (R2 section 6.5), and its deferral for
+capacity (R2 section 6.6)."""
 
 from __future__ import annotations
 
@@ -622,6 +623,68 @@ class EventSummary:
         )
 
 
+class DeferralReason(StrEnum):
+    """What capacity an admitted task waits for before its dispatch (R2 section 6.6, D18): the
+    ``reason`` of its ``task_deferred`` events and of its record's ``deferred``.
+
+    * ``report_capacity``: the host's capacity ledger has no room for the task's reservation
+      beside the reservations held for unfinished streams;
+    * ``store_physical``: the host store's measured size is above its physical limit, or the
+      volume's free space is below its floor (D20);
+    * ``outbox_capacity``: the executor's outbox has no room for the task's control reserve.
+    """
+
+    REPORT_CAPACITY = "report_capacity"
+    STORE_PHYSICAL = "store_physical"
+    OUTBOX_CAPACITY = "outbox_capacity"
+
+
+@dataclass(frozen=True, slots=True)
+class TaskDeferral:
+    """A task's deferral for capacity (R2 section 6.6, D18), shown in its record while it waits
+    before its dispatch: the capacity it waits for now, the tasks whose unfinished streams hold
+    what it waits on (oldest first; none when it waits for the store), and since when it
+    waits."""
+
+    reason: DeferralReason
+    waiting_on: tuple[str, ...]
+    since: datetime
+
+    KEYS: ClassVar[frozenset[str]] = frozenset({"reason", "waiting_on", "since"})
+
+    def __post_init__(self) -> None:
+        what = "deferred"
+        if not isinstance(self.reason, DeferralReason):
+            raise ValueError(f"{what}.reason must be a DeferralReason")
+        if not isinstance(self.waiting_on, tuple) or not all(
+            is_uuid(item) for item in self.waiting_on
+        ):
+            raise ValueError(f"{what}.waiting_on must be task ids")
+        if len(set(self.waiting_on)) != len(self.waiting_on):
+            raise ValueError(f"{what}.waiting_on names each task once")
+        check_time(self.since, f"{what}.since")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Wire form."""
+        return {
+            "reason": self.reason.value,
+            "waiting_on": list(self.waiting_on),
+            "since": format_time(self.since),
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> Self:
+        """Strictly parse the wire form."""
+        what = "deferred"
+        document = require_object(value, what)
+        require_exact_keys(document, cls.KEYS, what)
+        return cls(
+            read_enum(document, "reason", DeferralReason, what),
+            tuple(read_str_list(document, "waiting_on", what)),
+            read_time(document, "since", what),
+        )
+
+
 R1A_KEYS: frozenset[str] = frozenset(
     {
         "task_id",
@@ -677,6 +740,10 @@ CAPSULE_KEYS: frozenset[str] = frozenset(
 )
 """R2 section 6.5's capsule, on every record R2 writes."""
 
+DEFERRAL_KEYS: frozenset[str] = frozenset({"deferred"})
+"""R2 section 6.6's deferral for capacity (D18), on every record R2 writes: ``null`` unless
+the task waits before its dispatch for capacity."""
+
 
 @dataclass(frozen=True, slots=True)
 class TaskRecord:
@@ -693,6 +760,10 @@ class TaskRecord:
     (``brief_sha256`` is ``prompt_sha256``; a record written before R2 has no byte count);
     ``executor_report`` is frozen at settlement with the status; ``worker_claims`` and
     ``discrepancy`` come from the reports admitted before the reporting cutoff.
+
+    ``deferred`` shows a deferral for capacity (R2 section 6.6, D18) while the task waits
+    for it before its dispatch: what it waits for, on which tasks and since when. It is
+    ``null`` otherwise; the task's ``task_deferred`` events keep the history.
     """
 
     task_id: str
@@ -737,8 +808,9 @@ class TaskRecord:
     worker_reports_enabled: bool = False
     refused_reports: int = 0
     events: EventSummary | None = None
+    deferred: TaskDeferral | None = None
 
-    KEYS: ClassVar[frozenset[str]] = R1A_KEYS | CAPSULE_KEYS
+    KEYS: ClassVar[frozenset[str]] = R1A_KEYS | CAPSULE_KEYS | DEFERRAL_KEYS
 
     def __post_init__(self) -> None:
         check_uuid(self.task_id, "task_id")
@@ -820,6 +892,11 @@ class TaskRecord:
         check_non_negative_int(self.refused_reports, "refused_reports")
         if self.events is not None and not isinstance(self.events, EventSummary):
             raise ValueError("events must be an EventSummary or None")
+        if self.deferred is not None:
+            if not isinstance(self.deferred, TaskDeferral):
+                raise ValueError("deferred must be a TaskDeferral or None")
+            if self.is_settled or self.dispatch_state is not DispatchState.DEFERRED:
+                raise ValueError("only a task waiting before its dispatch shows a deferral")
 
     def _check_status(self) -> None:
         if self.error is not None and not isinstance(self.error, ErrorDetail):
@@ -929,6 +1006,7 @@ class TaskRecord:
             "worker_reports_enabled": self.worker_reports_enabled,
             "refused_reports": self.refused_reports,
             "events": None if self.events is None else self.events.to_dict(),
+            "deferred": None if self.deferred is None else self.deferred.to_dict(),
         }
 
     @classmethod
@@ -941,19 +1019,20 @@ class TaskRecord:
                 return True
             require_exact_keys(document, cls.KEYS, "task")
             return False
-        if present >= R1A_KEYS and not present & CAPSULE_KEYS:
+        if present >= R1A_KEYS and not present & (CAPSULE_KEYS | DEFERRAL_KEYS):
             return True
         require_keys(document, cls.KEYS, "task")
         return False
 
     @staticmethod
     def _capsule(document: Mapping[str, Any]) -> dict[str, Any]:
-        """The capsule fields of an R2 record."""
+        """The capsule fields of an R2 record, with its deferral."""
         what = "task"
         report = read_optional_object(document, "executor_report", what)
         claims = read_optional_object(document, "worker_claims", what)
         codex = read_optional_object(document, "codex_skill", what)
         events = read_optional_object(document, "events", what)
+        deferred = read_optional_object(document, "deferred", what)
         return {
             "termination": Termination.from_record_dict(read_object(document, "termination", what)),
             "execution_mode": read_enum(document, "execution_mode", ExecutionMode, what),
@@ -970,6 +1049,7 @@ class TaskRecord:
             "worker_reports_enabled": read_bool(document, "worker_reports_enabled", what),
             "refused_reports": read_int(document, "refused_reports", what),
             "events": None if events is None else EventSummary.from_dict(events),
+            "deferred": None if deferred is None else TaskDeferral.from_dict(deferred),
         }
 
     @classmethod
