@@ -162,7 +162,8 @@ def _choice(values: frozenset[str], *, optional: bool = False) -> Callable[[obje
     def check(value: object, what: str) -> None:
         if value is None and optional:
             return
-        if value not in values:
+        # Strings only: a set's ``in`` raises TypeError for a list or an object.
+        if not isinstance(value, str) or value not in values:
             raise ValueError(f"{what} must be one of {', '.join(sorted(values))}")
 
     return check
