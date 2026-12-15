@@ -40,7 +40,7 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -289,6 +289,15 @@ def session_files(config_dir: Path, since_ns: int) -> list[dict[str, Any]] | Non
     return found
 
 
+def _placed(trees: Mapping[str, Iterable[int]]) -> dict[int, str]:
+    """Each pid of *trees*, by the dispatch whose tree names it (the first that does)."""
+    placed: dict[int, str] = {}
+    for dispatch_id, tree in trees.items():
+        for pid in tree:
+            placed.setdefault(pid, dispatch_id)
+    return placed
+
+
 class ProcessInspector:
     """Finds the Claude Code processes of the sandbox and says where each runs."""
 
@@ -376,19 +385,28 @@ class ProcessInspector:
         return None
 
     def inspect(
-        self, trees: Mapping[str, Iterable[int]], *, pids: Iterable[int] | None = None
+        self,
+        trees: Callable[[], Mapping[str, Iterable[int]]],
+        *,
+        pids: Iterable[int] | None = None,
     ) -> Inspection:
         """Every Claude Code process among *pids* (default: the sandbox's), by where it runs:
-        *trees* maps each live dispatch to its tree's pids."""
+        *trees* reads each live dispatch's tree's pids.
+
+        The processes are listed before the trees are read: a process listed while it runs in
+        a tree is then among that tree's pids, and a copy a tree forks meanwhile waits for the
+        next look (read the other way round, it would look foreign). One still found outside
+        every tree is placed by a second reading when it is the same process (its start
+        ticks): the kernel shows a child in ``/proc`` a moment before it joins its parent's
+        cgroup."""
         self.programs.refresh()
-        placed: dict[int, str] = {}
-        for dispatch_id, tree in trees.items():
-            for pid in tree:
-                placed.setdefault(pid, dispatch_id)
-        nested: dict[str, list[ClaudeProcess]] = {dispatch_id: [] for dispatch_id in trees}
+        listed = all_pids() if pids is None else list(pids)
+        first = trees()
+        placed = _placed(first)
+        nested: dict[str, list[ClaudeProcess]] = {dispatch_id: [] for dispatch_id in first}
         foreign: list[ClaudeProcess] = []
         other: list[ClaudeProcess] = []
-        for pid in all_pids() if pids is None else pids:
+        for pid in listed:
             if pid == self._own_pid:
                 continue
             found = self.identify(pid)
@@ -401,6 +419,16 @@ class ProcessInspector:
                 foreign.append(found)
             else:
                 other.append(found)
+        if foreign:
+            again = _placed(trees())
+            outside: list[ClaudeProcess] = []
+            for found in foreign:
+                owner = again.get(found.pid)
+                if owner is not None and start_ticks(found.pid) == found.start_ticks:
+                    nested.setdefault(owner, []).append(found)
+                else:
+                    outside.append(found)
+            foreign = outside
         return Inspection(
             {dispatch_id: tuple(found) for dispatch_id, found in nested.items()},
             tuple(foreign),
