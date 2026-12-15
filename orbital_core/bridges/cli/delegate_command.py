@@ -26,6 +26,14 @@ settled; a reply to a settled task is refused, and this is how its work goes on)
 worker reports; ``--worker-skill quoted`` says the brief quotes the worker instructions itself
 (degraded, and recorded on the task).
 
+A task the host defers for capacity before its dispatch (plan R2 section 6.6, D18) is admitted
+and waits: each record that shows it so is followed by a ``deferred`` line, ``{"type":
+"deferred", "task_id", "reason", "waiting_on", "since"}`` (the capacity it waits for, the
+tasks whose unfinished reports hold it, oldest first, and since when), and the command exits 0
+when its last line is one (plan R2 section 7.4). ``--max-wait`` waits on as for any admitted
+task: the deferral may end in its dispatch or a closure meanwhile. A resend of a deferred task
+is answered with the record as it stands, and prints the same line.
+
 Before sending, the CLI writes the task's retry record (plan R2 section 6.7): the brief's size,
 digest and newline mode, never its text. ``--resend`` (with ``--task-id``) sends a task whose
 outcome is unknown again: the same command and the same brief, checked locally against the
@@ -33,7 +41,9 @@ record first. Any difference is ``resend_mismatch`` (exit 2) and nothing is sent
 selection has moved on, the task is refused (``stale_selection``) and runs nowhere: the CLI
 prints a final ``stopped`` line naming the authorized and the current selection, marks the
 record and exits 7, and it refuses any later resend of that task locally (``resend_stale``,
-exit 7).
+exit 7). A record closed ``stale_selection`` before its task started, as a deferred task whose
+selection moved is at its release (plan R2 section 6.6), stops the command the same way, the
+answer's or the wait's: the record, then the ``stopped`` line, exit 7.
 
 ``--print-delimiter`` prints a fresh delimiter (``ORBITAL_BRIEF_`` and 32 random hex digits), a
 fresh task id and the current selection, for writing that command.
@@ -44,8 +54,6 @@ from __future__ import annotations
 import argparse
 import math
 import os
-import sys
-from datetime import datetime
 from typing import Any
 
 from orbital_core.bridges.cli.utils import (
@@ -60,7 +68,9 @@ from orbital_core.bridges.cli.utils import (
     exit_code_for,
     print_json,
     read_brief_ending,
+    stop_for_stale_selection,
     usage_error,
+    warn_retry_record,
 )
 from orbital_core.bridges.client.retry_record import (
     Destination,
@@ -69,7 +79,6 @@ from orbital_core.bridges.client.retry_record import (
     RetryState,
     RetryStore,
     RetryStoreError,
-    StaleSelection,
 )
 from orbital_core.bridges.client.session_client import SessionClient
 from orbital_core.bridges.client.utils.session_client import (
@@ -246,12 +255,16 @@ class DelegateCommand:
         stopped = _learn(client, store, record, outcome)
         if stopped is not None:
             return stopped
+        deferred = _print_deferral(outcome)
         if outcome.record is not None and not outcome.settled:
             budget = client.config.wait_budget(timeout) if args.max_wait is None else args.max_wait
             if budget > 0:
                 outcome = client.task(task_id, max_wait_seconds=budget)
                 print_json(outcome.to_dict())
-        return exit_code_for(outcome.status)
+                if outcome.stale_selection:
+                    return stop_for_stale_selection(client, outcome, record)
+                deferred = _print_deferral(outcome)
+        return EXIT_SUCCEEDED if deferred else exit_code_for(outcome.status)
 
     def _print_delimiter(self, args: argparse.Namespace) -> int:
         others = [
@@ -393,19 +406,13 @@ def _learn(
 ) -> int | None:
     """Keep in the retry record what the answer established (a record: ``admitted``, or deleted
     once read settled; a refusal: ``refused`` with its code; an unknown outcome: ``pending``).
-    For ``stale_selection``, print the ``stopped`` line and return exit 7. A record that cannot
-    be updated is reported on standard error; the answer stands."""
+    For ``stale_selection``, a refusal or a record closed so, mark it ``stale_selection``,
+    print the ``stopped`` line and return exit 7. A record that cannot be updated is reported
+    on standard error; the answer stands."""
     task_id = record.task_id
+    if outcome.stale_selection:
+        return stop_for_stale_selection(client, outcome, record)
     error = outcome.error
-    if error is not None and error.code is ErrorCode.STALE_SELECTION:
-        stale = _current_selection(client, store.now())
-        marked: RetryRecord | None = None
-        try:
-            marked = store.mark_stale(task_id, stale)
-        except RetryStoreError as exc:
-            _warn(task_id, exc)
-        print_json((marked or record.stale_selection(stale)).stopped_line("stale_selection"))
-        return EXIT_STOPPED
     try:
         if outcome.record is not None:
             if outcome.settled:
@@ -415,25 +422,18 @@ def _learn(
         elif error is not None and outcome.status is TaskStatus.REJECTED:
             store.mark_refused(task_id, error.code)
     except RetryStoreError as exc:
-        _warn(task_id, exc)
+        warn_retry_record(task_id, exc)
     return None
 
 
-def _current_selection(client: SessionClient, at: datetime) -> StaleSelection:
-    """The selection after a ``stale_selection`` refusal (each part null when it cannot be
-    read)."""
-    snapshot = client.selection()
-    if isinstance(snapshot, ErrorDetail):
-        return StaleSelection.found(None, None, None, at)
-    session, revision = selection_fields(snapshot)
-    return StaleSelection.found(session, revision, snapshot.get("last_transition"), at)
-
-
-def _warn(task_id: str, problem: Exception) -> None:
-    print(
-        f"orbital-bridge: warning: the retry record of task {task_id} was not updated: {problem}",
-        file=sys.stderr,
-    )
+def _print_deferral(outcome: TaskOutcome) -> bool:
+    """Print the ``deferred`` line after a record that shows the task deferred for capacity
+    before its dispatch (plan R2 sections 6.6, 7.4; D18); whether it printed one."""
+    record = outcome.record
+    if record is None or record.deferred is None:
+        return False
+    print_json({"type": "deferred", "task_id": record.task_id, **record.deferred.to_dict()})
+    return True
 
 
 def _refuse_with(task_id: str, code: ErrorCode, message: str, exit_code: int) -> int:
