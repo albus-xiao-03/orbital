@@ -7,7 +7,7 @@ This file belongs to the `orbital-coordinator` skill. Its digest and size are re
 The table below is machine-readable.
 
 - `outcomes` says what to do after a command. Take the entries with the command you ran (`delegate --print-delimiter`, `propose --print-delimiter` and `reply --print-delimiter` for those forms; `delegate` for a resend too; `propose` for `propose create` and `propose switch`) and its exit status (`exit`). An entry that names a `code` applies when the last line printed with an `error` carries that `code`; for `skills check`, an entry that names a `result` applies when its last line prints that `result`. An entry that also names `after` applies only right after that outcome for the same task, request or reply, and is chosen over the same entry without `after`; in `after`, `delegate --resend` is a resend, `delegate` a submission without `--resend`, `propose` a request for a change of session, and `reply` a reply. When no such entry applies, the entry that names neither applies.
-- `states` says what a task record or a request means, wherever you read one: a task by its `status` and its `error`'s `code`, a request by its `state` (`superseded`: a request in `pending` whose `superseded_decision_ids` is not empty). The same rule picks the entry. When the last line a command printed holds a request (`request`), the request's entry here applies, whatever the exit status: `outcomes` names `propose` and its forms only for what they print without a request.
+- `states` says what a task record or a request means, wherever you read one: a task by its `status` and its `error`'s `code` (`deferred`: a task whose `deferred` is not null, which waits for capacity before it starts), a request by its `state` (`superseded`: a request in `pending` whose `superseded_decision_ids` is not empty). The same rule picks the entry. When the last line a command printed holds a request (`request`), the request's entry here applies, whatever the exit status: `outcomes` names `propose` and its forms only for what they print without a request. When that line is a `deferred` line, the entry of a deferred task applies.
 
 `next` is your next action:
 
@@ -138,20 +138,13 @@ The table below is machine-readable.
       "exit": 1,
       "code": "not_started",
       "next": "report",
-      "say": "Nothing was started for the task (`host_restarted` in the message: the host service restarted before the task started). Report it. Whether to submit the brief again is the user's call: never resubmit it by yourself."
+      "say": "Nothing was started for the task: `host_restarted` in the message means that the host service restarted before the task started, and `report_capacity` that the task waited for capacity longer than the host allows. Report it. Whether to submit the brief again is the user's call: never resubmit it by yourself."
     },
     {
       "command": "delegate",
       "exit": 3,
       "next": "report",
       "say": "The task ran out of time, as the Claude side confirmed: report it, and the result as the Result section of `SKILL.md` says."
-    },
-    {
-      "command": "delegate",
-      "exit": 5,
-      "code": "stale_selection",
-      "next": "stop_and_ask",
-      "say": "The task was taken in, then closed before it started because the selection had changed: nothing ran."
     },
     {
       "command": "delegate",
@@ -196,7 +189,7 @@ The table below is machine-readable.
       "exit": 5,
       "code": "server_busy",
       "next": "stop_and_report",
-      "say": "Claude's selected session is busy (the reason printed: `working`, `draining`, `activating` or `transition_pending`), so the task was not taken in and nothing runs for this brief. Work already running goes on, and a task you submitted earlier can still be read by its id. Never resubmit this brief by yourself, under this task id or another: tell the user it was not sent, and submit it again only when the user says so."
+      "say": "Claude's selected session is busy (the reason printed: `working`, `draining`, `activating` or `transition_pending`; or `report_capacity`: a task submitted earlier waits for capacity before it starts, and no new task is taken in until it has started or closed), so the task was not taken in and nothing runs for this brief. Work already running goes on, and a task you submitted earlier can still be read by its id. Never resubmit this brief by yourself, under this task id or another: tell the user it was not sent, and submit it again only when the user says so."
     },
     {
       "command": "delegate",
@@ -287,7 +280,7 @@ The table below is machine-readable.
       "exit": 7,
       "code": "stale_selection",
       "next": "stop_and_ask",
-      "say": "The selection changed after the user authorized this brief for it: nothing was sent to Claude, and nothing runs anywhere."
+      "say": "The selection changed after the user authorized this brief for it: the host service refused the task, or took it in and closed it before it started (a task that waited for capacity is closed so when it is released). Nothing was sent to Claude, and nothing runs anywhere."
     },
     {
       "command": "delegate",
@@ -313,7 +306,7 @@ The table below is machine-readable.
       "exit": 1,
       "code": "not_started",
       "next": "report",
-      "say": "Nothing was started for the task (`host_restarted` in the message: the host service restarted before the task started). Report it. Whether to submit the brief again is the user's call: never resubmit it by yourself."
+      "say": "Nothing was started for the task: `host_restarted` in the message means that the host service restarted before the task started, and `report_capacity` that the task waited for capacity longer than the host allows. Report it. Whether to submit the brief again is the user's call: never resubmit it by yourself."
     },
     {
       "command": "task",
@@ -326,7 +319,14 @@ The table below is machine-readable.
       "exit": 5,
       "code": "stale_selection",
       "next": "stop_and_ask",
-      "say": "The task was taken in, then closed before it started because the selection had changed: nothing ran."
+      "say": "The host service answered that the selection changed after the user authorized this task: nothing runs for this brief."
+    },
+    {
+      "command": "task",
+      "exit": 7,
+      "code": "stale_selection",
+      "next": "stop_and_ask",
+      "say": "The task was taken in, then closed before it started because the selection had changed (a task that waited for capacity is closed so when it is released): nothing ran, and nothing runs anywhere."
     },
     {
       "command": "task",
@@ -406,7 +406,7 @@ The table below is machine-readable.
       "command": "events",
       "exit": 0,
       "next": "continue",
-      "say": "The read ended: an event that needs you arrived, the task's events ended, or the wait did. Tell the user what the events say, then read on or read the task, as the Follow section says."
+      "say": "The read ended: an event that needs you arrived, the task's events ended, or the wait did. Tell the user what the events say, then read on or read the task, as the Follow section says. A `deadline_reached` event does not end the task: report no timeout before its `task_settled` and `termination`. When the summary lists `gaps`, the host service no longer holds those of the task's events, and the read went on past them: tell the user which are missing, as the Recovery section says."
     },
     {
       "command": "events",
@@ -432,6 +432,13 @@ The table below is machine-readable.
       "exit": 5,
       "next": "stop_and_report",
       "say": "The host service refused the read: report the code and message printed."
+    },
+    {
+      "command": "events",
+      "exit": 5,
+      "code": "cursor_expired",
+      "next": "stop_and_report",
+      "say": "The host service no longer holds the task's events after your cursor, and the read the client made again from the recovery cursor the host named was refused too: those events cannot be read now. Report it, with the message. The task's record still says how it ended: `orbital-bridge task TASK_ID` reads it."
     },
     {
       "command": "reply --print-delimiter",
@@ -790,6 +797,13 @@ The table below is machine-readable.
     },
     {
       "of": "task",
+      "status": "running",
+      "deferred": true,
+      "next": "follow_task",
+      "say": "The task waits for capacity before it starts: its `deferred` names what it waits for (`reason`: `report_capacity`, room for its reports beside the unfinished reports of the tasks in `waiting_on`; `store_physical`, room in the host service's store; `outbox_capacity`, room in the executor's outbox) and since when (`since`). Tell the user. It starts by itself once the capacity frees, or it is closed `not_started` (`report_capacity`) when it has waited longer than the host allows. Never resubmit it by yourself."
+    },
+    {
+      "of": "task",
       "status": "succeeded",
       "next": "report",
       "say": "Claude Code reported that it finished: report the result as the Result section of `SKILL.md` says. `succeeded` is not proof."
@@ -805,7 +819,7 @@ The table below is machine-readable.
       "status": "failed",
       "code": "not_started",
       "next": "report",
-      "say": "Nothing was started for the task (`host_restarted` in the message: the host service restarted before the task started). Report it. Whether to submit the brief again is the user's call: never resubmit it by yourself."
+      "say": "Nothing was started for the task: `host_restarted` in the message means that the host service restarted before the task started, and `report_capacity` that the task waited for capacity longer than the host allows. Report it. Whether to submit the brief again is the user's call: never resubmit it by yourself."
     },
     {
       "of": "task",
