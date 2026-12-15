@@ -2,8 +2,14 @@
 
 It prints the host's record of the task as one JSON object: its status, its response or error,
 its session and revision, its dispatch and its delivery. ``--max-wait`` waits for it to settle
-(default 0: one read); stopping waiting never cancels the task. A read that shows the task
-settled deletes its retry record, if ``delegate`` kept one here (plan R2 section 6.7).
+(default 0: one read); stopping waiting never cancels the task. A wait that ends while the task
+is deferred for capacity, before its dispatch, prints its record as last read, which shows the
+deferral (``deferred``, plan R2 section 6.6). A read that shows the task settled deletes its
+retry record, if ``delegate`` kept one here (plan R2 section 6.7), but for a task closed
+``stale_selection`` before it started, as a deferred task whose selection moved is at its
+release (plan R2 section 6.6, D13): its record is followed by the final ``stopped`` line, naming
+the selection it was authorized for and the current one, its retry record is marked so that no
+resend sends the brief again (``resend_stale``), and the command exits 7.
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ from orbital_core.bridges.cli.utils import (
     build_session_client,
     exit_code_for,
     print_json,
+    stop_for_stale_selection,
     usage_error,
 )
 from orbital_core.bridges.models.utils import is_task_id
@@ -55,4 +62,6 @@ class TaskCommand:
             return usage_error(str(exc))
         outcome = client.task(args.task_id, max_wait_seconds=args.max_wait)
         print_json(outcome.to_dict())
+        if outcome.record is not None and outcome.stale_selection:
+            return stop_for_stale_selection(client, outcome)
         return exit_code_for(outcome.status)
