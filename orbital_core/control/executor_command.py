@@ -6,8 +6,11 @@ epoch, the commands still unanswered, the executor's hello) and ``tasks``: every
 reports are still pending, then the most recently finished, each with the executor's counts as
 the host last read them beside the host's own, its reporting state and why, the final sequence
 by class, and the reports cut off or refused. A report the executor holds and the host has not
-ingested shows as received above ingested. ``--json`` prints the answer as the host gives it.
-Reading changes nothing.
+ingested shows as received above ingested. R2 (section 6.6): ``outbox`` is the executor
+outbox's free capacity as its last answer stated it, and ``grants`` the executor grants the
+host has not settled, by state, with whether they are reconciled since the last restart (until
+they are, nothing is dispatched). ``--json`` prints the answer as the host gives it. Reading
+changes nothing.
 """
 
 from __future__ import annotations
@@ -45,12 +48,47 @@ def run_executor(args: argparse.Namespace, context: CommandContext) -> int:
             f"  executor {version or '-'}, started {hello.get('started_at')}, test profile "
             f"{'on' if hello.get('test_profile') else 'off'}"
         )
+    for line in render_capacity(document):
+        context.say(line)
     tasks = [item for item in document.get("tasks") or [] if isinstance(item, Mapping)]
     context.say(f"  tasks: {len(tasks)} (reports pending first, then the latest finished)")
     for task in tasks:
         for line in render_task(task):
             context.say(line)
     return EXIT_SUCCEEDED
+
+
+def render_capacity(document: Mapping[str, Any]) -> list[str]:
+    """R2 (section 6.6): the outbox's free capacity as the executor last stated it, and the
+    executor grants the host has not settled, with whether they are reconciled."""
+    lines: list[str] = []
+    outbox = document.get("outbox")
+    if isinstance(outbox, Mapping):
+        free = outbox.get("free")
+        stated = f"stated at {outbox.get('at')}"
+        if outbox.get("epoch") != document.get("epoch"):
+            stated += " under an earlier executor epoch"
+        if isinstance(free, int) and not isinstance(free, bool):
+            lines.append(f"  outbox: {free // 1024} KiB free ({free} bytes), {stated}")
+        else:
+            lines.append(
+                "  outbox: free capacity unknown (the executor could not read its record), "
+                + stated
+            )
+    else:
+        lines.append("  outbox: no answer has stated its free capacity yet")
+    grants = document.get("grants")
+    if isinstance(grants, Mapping):
+        settled = (
+            "reconciled"
+            if grants.get("reconciled")
+            else "not reconciled since a restart: nothing is dispatched until they are"
+        )
+        lines.append(
+            f"  grants not settled: {grants.get('requested')} asked for, "
+            f"{grants.get('granted')} granted, {grants.get('cancelling')} to cancel; {settled}"
+        )
+    return lines
 
 
 def render_task(task: Mapping[str, Any]) -> list[str]:
