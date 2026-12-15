@@ -1,10 +1,18 @@
-"""The selection's working state, exactly one at a time (R1a section 6.2)."""
+"""The selection's working state, exactly one at a time (R1a section 6.2), and the reason
+a deferral for capacity gives it (R2 section 6.6)."""
 
 from __future__ import annotations
 
 from enum import StrEnum
 
 from orbital_core.bridges.models.error_code import ErrorCode
+
+REPORT_CAPACITY = "report_capacity"
+"""The reason of ``working``, ``transition_pending`` or ``activating`` while a task of the
+engagement waits before its dispatch, deferred for capacity (R2 section 6.6, D18), an approved
+first task included: a new task's ``server_busy`` names it, whichever capacity the deferred
+task waits for (its record's ``deferred`` names that; an approved first task's shows on its
+reservation until its record exists)."""
 
 
 class WorkingState(StrEnum):
@@ -22,6 +30,12 @@ class WorkingState(StrEnum):
                             (``server_busy``, reason ``transition_pending``)
     ``held``                a hold is open (``selection_held``)
     ======================  ========================================================
+
+    R2 (section 6.6): while a task of the engagement waits before its dispatch, deferred
+    for capacity, ``working``, ``transition_pending`` and ``activating`` give the reason
+    :data:`REPORT_CAPACITY` instead of their own. An approved first task waits so in
+    ``transition_pending``, before the authority to end A. A deferral changes only the
+    reason: the state stays one of R1a's, which every client reads.
     """
 
     UNBOUND = "unbound"
@@ -39,7 +53,10 @@ class WorkingState(StrEnum):
 
     @property
     def task_refusal(self) -> tuple[ErrorCode, str | None] | None:
-        """The code and reason a new task gets in this state, or ``None`` when admitted."""
+        """The code and reason a new task gets in this state, or ``None`` when admitted.
+
+        The reason is the state's own; the host gives a held selection its hold's kind and a
+        deferral for capacity :data:`REPORT_CAPACITY` instead."""
         match self:
             case WorkingState.IDLE:
                 return None
