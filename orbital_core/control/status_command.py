@@ -1,5 +1,7 @@
 """``orbital-control status``: the engagement, the selection, the working state, holds and the
-enforcement points, from the host's selection snapshot (plan R1a 7.2, 7.5, 7.6)."""
+enforcement points, from the host's selection snapshot (plan R1a 7.2, 7.5, 7.6). R2 (section
+6.6, D20): while the host store defers new tasks, its measurement, and below the free-space
+floor the processes holding its files open."""
 
 from __future__ import annotations
 
@@ -124,4 +126,34 @@ def render_snapshot(snapshot: Mapping[str, Any]) -> list[str]:
                 f"  {name} store: cannot be written since {_get(condition, 'since')} "
                 f"({_get(condition, 'detail')}); nothing is taken in or dispatched"
             )
+    lines.extend(_physical_lines(_get(snapshot, "enforcement", "host", "physical")))
+    return lines
+
+
+def _physical_lines(physical: Any) -> list[str]:
+    """R2 section 6.6 (D20): the host store as last measured, while it defers new tasks
+    (``store_physical``); below the free-space floor, what is still written and the processes
+    reported holding the store's files open."""
+    if not isinstance(physical, Mapping) or physical.get("admits") is not False:
+        return []
+    measured = physical.get("measured")
+    lines = [
+        f"  host store measured {_get(measured, 'at')}: {_get(measured, 'used_bytes')} bytes "
+        f"in use (limit {physical.get('limit_bytes')}), {_get(measured, 'volume_free_bytes')} "
+        f"bytes free on its volume (floor {physical.get('free_space_min_bytes')}); new tasks "
+        "are deferred (store_physical)"
+    ]
+    if physical.get("at_floor") is True:
+        lines.append(
+            "    below the free-space floor: only settlement, receipts and lifecycle events "
+            "are written"
+        )
+    pinned = physical.get("reader_pinned")
+    if isinstance(pinned, Mapping):
+        holders = [item for item in pinned.get("holders") or [] if isinstance(item, Mapping)]
+        names = ", ".join(f"{item.get('pid')} ({item.get('command') or '?'})" for item in holders)
+        lines.append(
+            f"    processes holding its files open since {pinned.get('since')}: "
+            f"{names or 'none found'}; end the reader that pins its log"
+        )
     return lines
