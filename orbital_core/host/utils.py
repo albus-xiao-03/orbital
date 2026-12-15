@@ -55,7 +55,9 @@ class AuthorityError(Exception):
 
     *reason* refines ``server_busy`` (``working``, ``draining``, ``transition_pending``, ...)
     and ``selection_held`` (the hold's kind); ``/v2/`` documents carry it, ``/v1/`` documents
-    never do.
+    never do. *detail* holds fields of the refusal's own that ``/v2/`` documents carry beside
+    it (R2 section 6.6: ``cursor_expired`` names ``earliest_retained_seq`` and
+    ``host_instance_id``, where the read resumes).
     """
 
     def __init__(
@@ -65,12 +67,34 @@ class AuthorityError(Exception):
         *,
         task_id: str | None = None,
         reason: str | None = None,
+        detail: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.task_id = task_id
         self.reason = reason
+        self.detail = dict(detail or {})
+
+    def extra(self) -> dict[str, Any] | None:
+        """What a ``/v2/`` error document carries beside ``error`` and ``task_id``: the
+        *detail*, and ``reason`` when set; ``None`` when there is nothing."""
+        extra = dict(self.detail)
+        if self.reason is not None:
+            extra["reason"] = self.reason
+        return extra or None
+
+
+def storage_refusal(exc: Exception, *, task_id: str | None = None) -> AuthorityError:
+    """The refusal of a request whose own write the host store could not make (R2 D20, K17):
+    the write rolled back whole, so nothing of it is recorded half-done. *exc* is the store's
+    failure (``authority_store.StorageUnavailableError``)."""
+    return AuthorityError(
+        ErrorCode.STORAGE_UNAVAILABLE,
+        f"The host's store failed while handling this request ({exc}); its write was rolled "
+        "back whole, so nothing of it is recorded half-done. Send the same request again later.",
+        task_id=task_id,
+    )
 
 
 class StoppingError(Exception):
@@ -86,7 +110,11 @@ class DispatchRun:
     """One dispatch as its dispatcher carries it (an ordinary task's, or a transition's first
     task). The prompt and both tokens live only here, from the commitment until the launcher
     answered ``start``; the host never stores a token. *refusal* keeps the reason a component
-    gave for not opening or not starting it, which a transition's closure is stated from."""
+    gave for not opening or not starting it, which a transition's closure is stated from.
+    *reservation_id* is the executor's grant its ``open_tools`` names (R2 sections 6.6 and 7.2):
+    set exactly when the dispatch reports. *launcher_deadline_at* is when the launcher closed the
+    dispatch's work at its deadline, kept until that ``deadline_reached`` is published (R2
+    section 6.1)."""
 
     task_id: str
     dispatch_id: str
@@ -107,6 +135,8 @@ class DispatchRun:
     leftovers_noted: bool = False
     refusal: str | None = None
     holds: set[str] = field(default_factory=set)
+    reservation_id: str | None = None
+    launcher_deadline_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
