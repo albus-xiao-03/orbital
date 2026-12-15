@@ -9,8 +9,9 @@ worker side answers the host's executor link only:
 - ``POST /x1/lease``: the host's lease; one naming an earlier epoch of the executor is refused
   ``409 epoch_superseded`` (fenced).
 - ``POST /x1/commands``: one command (``open_tools``, ``freeze_tools``, ``terminate_tools``,
-  ``close_tools``, ``deadline_prepare``, ``deadline_commit``, and R2's ``deliver_reply``),
-  idempotent by its id: ``{"receipt": ...}``.
+  ``close_tools``, ``deadline_prepare``, ``deadline_commit``, and R2's ``deliver_reply``,
+  ``reserve_capacity`` and ``cancel_reservation``), idempotent by its id:
+  ``{"receipt": ..., "outbox_free": ...}``, R2 adding the outbox's free capacity after it.
 - ``GET /x1/commands/<id>``: the receipt of a command (``404`` when none was received).
 - ``GET /x1/state?dispatch=&after=&limit=``: each dispatch's tool tree (commands started,
   running, ended and reaped; under the protected profile its cgroup's ``populated`` and
@@ -25,6 +26,8 @@ worker side answers the host's executor link only:
 - ``GET /x1/replies/<reply_id>`` (R2 section 7.2): the executor's own receipt for a reply,
   bound to the engagement, task, question, reply id, body digest and size, never its body;
   ``404 reply_not_found`` when no such reply is stored.
+- ``GET /x1/reservations/<reservation_id>`` (R2 sections 6.6, 7.2): the executor's record of
+  a capacity reservation, ``null`` when none is stored, and the outbox's free capacity.
 
 Every answer carries the executor's boot-clock time ``boot_ns``; every lease and command from
 the host carries its clock stamp, from which the executor keeps its time bound (D29). Every
@@ -46,6 +49,7 @@ from orbital_core.bridges.models.event_page import (
     MAX_PAGE_EVENTS,
     MAX_WAIT_SECONDS,
 )
+from orbital_core.bridges.models.executor_command import EXECUTOR_RESERVATIONS_PATH
 from orbital_core.bridges.models.reply_receipt import EXECUTOR_REPLIES_PATH
 from orbital_core.bridges.models.utils import format_time, is_task_id, is_uuid, utc_now
 from orbital_core.bridges.server.errors import ExecutorRefusalError
@@ -95,6 +99,8 @@ class ExecutorApi(Protocol):
     def progress_document(self, *, after: int, limit: int, wait: int) -> dict[str, Any]: ...
 
     def reply_receipt(self, reply_id: str) -> dict[str, Any]: ...
+
+    def reservation_document(self, reservation_id: str) -> dict[str, Any]: ...
 
 
 class ExecutorServing(Protocol):
@@ -190,6 +196,14 @@ class ExecutorRequestHandler(JsonRequestHandler):
                 raise RequestError(400, ErrorCode.INVALID_REQUEST, "The path needs one reply id.")
             self.require_method(request, "GET")
             return Reply(200, executor.reply_receipt(segments[0]))
+        segments = path_segments(path, EXECUTOR_RESERVATIONS_PATH + "/")
+        if segments is not None:
+            if len(segments) != 1 or not is_uuid(segments[0]):
+                raise RequestError(
+                    400, ErrorCode.INVALID_REQUEST, "The path needs one reservation id."
+                )
+            self.require_method(request, "GET")
+            return Reply(200, executor.reservation_document(segments[0]))
         raise self.unknown_route(request)
 
 
