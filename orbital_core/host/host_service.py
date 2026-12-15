@@ -13,15 +13,19 @@ R2 (section 6.2): the executor's two event streams are read by threads of their 
 from the executor's statement of its dispatch, on a thread of its own so that no executor read
 delays a lease. A reply whose forward the executor has not confirmed is followed by the
 forwarder, every second on a thread of its own as well (R2 section 6.3,
-:meth:`SessionAuthority.forward_replies`).
+:meth:`SessionAuthority.forward_replies`). The reports thread also attempts a passive
+checkpoint of the host store every few seconds and measures the store after it (R2 section
+6.6, D20, :meth:`SessionAuthority.checkpoint_store`).
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Mapping
 from datetime import timedelta
+from typing import Any
 
 from orbital_core.bridges.auth.shared_key import SharedKey
 from orbital_core.bridges.models.event_page import MAX_WAIT_SECONDS
@@ -41,6 +45,7 @@ from orbital_core.host.launcher_link import LauncherLink
 from orbital_core.host.operator_server import OperatorServer
 from orbital_core.host.progress_relay import ProgressRelay
 from orbital_core.host.recovery_reconciler import ReconcilingAuthority
+from orbital_core.host.report_capacity import CHECKPOINT_SECONDS, CapacitySizes, StoreMeter
 from orbital_core.host.session_authority import SessionAuthority
 from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkError
 
@@ -139,6 +144,11 @@ class HostService:
             relay=relay,
             clock_skew_seconds=config.clock_skew_seconds,
             retained_tasks=config.retained_tasks,
+            capacity=CapacitySizes.of(config.event_store_limit, config.event_bounds),
+            deferred_task_max_seconds=config.deferred_task_max_seconds,
+            meter=StoreMeter(
+                store, limit=config.store_physical_limit, floor=config.store_free_space_min
+            ),
         )
         self._authority = authority
         # R2 section 6.2: each stream's reader has a link client of its own (D29).
@@ -339,11 +349,41 @@ class HostService:
             authority.launcher_connected()
 
     def _reports_loop(self) -> None:
+        checkpoint_due = 0.0
         while not self._stopping.wait(UPKEEP_INTERVAL_SECONDS):
             try:
                 self._judge_reports()
             except Exception:  # the judgement keeps running; each failure is logged
                 self.log.exception("the judgement of task reports failed")
+            # R2 section 6.6: a task deferred too long closes even with no dispatch thread.
+            authority = self._authority
+            if authority is None:
+                continue
+            try:
+                authority.expire_deferrals()
+            except Exception:  # the sweep keeps running; each failure is logged
+                self.log.exception("the sweep of deferred tasks failed")
+            # R2 section 6.1: while a link is down, the host's clock observes the deadlines.
+            try:
+                authority.deadlines_by_host_clock()
+            except Exception:  # the sweep keeps running; each failure is logged
+                self.log.exception("the deadlines observed by the host's clock failed")
+            # R2 section 6.6: after a restart the executor's grants are reconciled by their ids
+            # before anything is dispatched; the grants no task uses are cancelled until
+            # answered.
+            try:
+                authority.reconcile_grants()
+                authority.send_cancellations()
+            except Exception:  # the sweep keeps running; each failure is logged
+                self.log.exception("the executor grants' reconciliation or cancellation failed")
+            # R2 section 6.6 (D20): a passive checkpoint of the store, then its measurement;
+            # below the free-space floor, the processes holding the store open are named.
+            if time.monotonic() >= checkpoint_due:
+                checkpoint_due = time.monotonic() + CHECKPOINT_SECONDS
+                try:
+                    authority.checkpoint_store()
+                except Exception:  # the checkpoints keep running; each failure is logged
+                    self.log.exception("the host store's checkpoint or measurement failed")
 
     def _replies_loop(self) -> None:
         while not self._stopping.wait(UPKEEP_INTERVAL_SECONDS):
@@ -358,7 +398,8 @@ class HostService:
     def _judge_reports(self) -> None:
         """R2 section 6.2: each stream the event log names, judged from the executor's
         statement of the task's dispatch (none while the executor link is down) and from
-        whether the state stream delivered in the last 30 s."""
+        whether the state stream delivered in the last 30 s. The statement also shows whether
+        the exec service began its deadline action (``deadline_reached``, section 6.1)."""
         authority = self._authority
         executor = self._executor
         state_stream = self._state_stream
@@ -369,7 +410,11 @@ class HostService:
         for chosen in events.streams_to_read():
             if self._stopping.is_set():
                 return
-            read = self._read_reports(executor, chosen.dispatch_id)
+            found, read = self._read_dispatch(executor, chosen.dispatch_id)
+            try:
+                authority.executor_deadline(chosen.task_id, found)
+            except Exception:  # the judgement goes on; each failure is logged
+                self.log.exception("the executor's deadline of task %s failed", chosen.task_id)
             events.judge(
                 chosen.task_id,
                 read,
@@ -378,17 +423,20 @@ class HostService:
             )
 
     @staticmethod
-    def _read_reports(executor: ExecutorLink, dispatch_id: str) -> DispatchReports:
-        """The executor's ``reports`` of one dispatch: unreachable, a dispatch it does not
-        hold, or the window, its counts and the final notice once written."""
+    def _read_dispatch(
+        executor: ExecutorLink, dispatch_id: str
+    ) -> tuple[dict[str, Any] | None, DispatchReports]:
+        """The executor's statement of one dispatch (``None`` when unreachable or not held)
+        and its ``reports``: unreachable, a dispatch it does not hold, or the window, its
+        counts and the final notice once written."""
         if not executor.up:
-            return DispatchReports(reachable=False)
+            return None, DispatchReports(reachable=False)
         try:
             found = executor.dispatch(dispatch_id)
         except LinkError:
-            return DispatchReports(reachable=False)
+            return None, DispatchReports(reachable=False)
         reports = None if found is None else found.get("reports")
-        return DispatchReports(
+        return found, DispatchReports(
             reachable=True,
             known=found is not None,
             reports=reports if isinstance(reports, Mapping) else None,
