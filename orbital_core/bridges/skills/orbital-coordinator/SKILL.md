@@ -162,13 +162,14 @@ When the task has settled, and you have followed its events to their end as the 
 
 - its `status` and Claude's `response`, and, for a task that did not succeed, its `error` code and message;
 - the denials, as denials: each tool in `executor_report.permission_denials` with its count. A denial is something Claude asked to do and was not allowed to do;
-- the hand-off evidence, from the task's `handoff` event: its `summary`, the `files` that hold the result, and its `checks` with their outcomes. It is the worker's own account, not proof;
-- the worker's statement about the objective, that event's `objective`: `met`, `unmet` with its `reason`, or `not_stated`. Without a `handoff` event the worker made no statement: say so;
+- the hand-off evidence, from the `handoff` event that the task's `worker_claims` names, its `handoff_event_id`: its `summary`, the `files` that hold the result, and its `checks` with their outcomes. It is the worker's own account, not proof;
+- the worker's statement about the objective, the task's `worker_claims.objective`: `met`, `unmet` with its `reason`, or `not_stated`. When `worker_claims` or its `handoff_event_id` is `null`, the worker sent no hand-off and made no statement: say so;
+- any `discrepancy`: the worker stated the objective met, and the task then failed or ran out of time. Report the task's `status` and `error` as its outcome, then the worker's claim as the `discrepancy` words it, a claim that the outcome contradicts. Never report the claim as the outcome;
 - the checks still open: what the brief's acceptance evidence asks for that the response and the hand-off evidence do not show, and each `worker_skill` label (`installed`, `selected`, `invoked`) that is not `verified`, reported as it is, never as a pass;
 - the termination state, when it is not `verified`, from the task's `termination` event or its record's `termination`: `unverified` means that ORBITAL could not confirm that every process of the task has ended, and `pending` that some process of it may still run;
-- when the task's `reports_state` is `incomplete`, that some of the worker's reports may be missing.
+- while the task's `reports_state` is `pending` or `incomplete`, that its `worker_claims` and any `discrepancy` are provisional, taken from the worker's reports received so far, and, when it is `incomplete`, that some of those reports may be missing. The task's `status` and `response` are final once it has settled.
 
-A run that `succeeded` with denials and without a `met` statement is an objective that may be unmet: report it as such. `succeeded` is Claude Code's own report that it finished, not proof that the work is done: judge the work by its acceptance evidence.
+A run that `succeeded` with denials and without a `met` statement is an objective that may be unmet: report it as such. With a `met` statement, report each denial as one the worker worked around. `succeeded` is Claude Code's own report that it finished, not proof that the work is done: judge the work by its acceptance evidence.
 
 ## Sessions
 
@@ -324,4 +325,4 @@ The user writes, in an ordinary message: "Use the orbital-coordinator skill: hav
    orbital-bridge task 7f3e9a12-4c6b-4d8e-9a1f-2b5c7d9e0f13
    ```
 
-   It exits 0: the task `succeeded`. Report it as the Result section says: Claude's response; the hand-off's summary, files and check, as the worker's own account; no denials; the worker's statement that the objective is met; and what is still open, such as a `worker_skill` label that is not `verified`. `succeeded` is Claude Code's own report, not proof that the tests pass.
+   It exits 0: the task `succeeded`; its `worker_claims` name that hand-off, with the `objective` `met`, and it shows no `discrepancy`. Report it as the Result section says: Claude's response; the hand-off's summary, files and check, as the worker's own account; no denials; the worker's statement that the objective is met; and what is still open, such as a `worker_skill` label that is not `verified`. `succeeded` is Claude Code's own report, not proof that the tests pass.
