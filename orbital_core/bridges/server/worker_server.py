@@ -58,6 +58,12 @@ SOCKET_MODE = 0o666
 """The socket's mode: the tool user connects; the user check, the capability and the anchor
 decide who may speak."""
 
+LISTEN_QUEUE = 64
+"""The connections the socket holds before it accepts them. The accept loop identifies each
+speaker before it accepts the next, and a helper's connect, which has a timeout, fails at once
+on a full queue instead of waiting: socketserver's default of 5 refused a burst of helper
+commands as unreachable."""
+
 ReportFacts = Callable[[str], Mapping[str, Any] | None]
 """The supervisor's facts of a dispatch for ``whoami``: task id, Claude session, selection
 revision, effective deadline and seconds left; ``None`` when this process does not know it."""
@@ -139,6 +145,7 @@ class WorkerServer(JsonServing, socketserver.ThreadingUnixStreamServer):
     """
 
     daemon_threads = True
+    request_queue_size = LISTEN_QUEUE
 
     def __init__(
         self,
