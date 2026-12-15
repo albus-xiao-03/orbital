@@ -55,11 +55,12 @@ def _ranges(value: object, what: str) -> tuple[tuple[int, int], ...]:
 class EventPage:
     """The events after a cursor, at most ``limit``, in ``seq`` order, and where the stream is.
 
-    * ``next_after``: the cursor for the next read, the last returned ``seq``, or the read's
-      own cursor when nothing was returned.
-    * ``earliest_retained_seq``, ``latest_seq``: the task's sequence range at the host.
-    * ``gaps``: missing ``seq`` ranges after the cursor (pruned progress; none before
-      Phase 7's retention prunes anything).
+    * ``next_after``: the cursor for the next read, the last returned ``seq``; when nothing
+      was returned, the read's own cursor, moved past the gaps that follow it.
+    * ``earliest_retained_seq``, ``latest_seq``: the task's sequence range at the host; a read
+      from below ``earliest_retained_seq`` - 1 is ``410 cursor_expired`` (section 6.6).
+    * ``gaps``: the ``seq`` ranges between the read's cursor and ``next_after`` that the host
+      no longer holds: events its retention deleted, or pruned on their arrival (section 6.6).
     * ``task_status``, ``settled``, ``reports_state``: the task's outcome and reporting state,
       apart (section 6.2).
     * ``actionable``: the ids of the returned events whose kind is actionable (D7).
