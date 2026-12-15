@@ -334,9 +334,11 @@ MIGRATION_2: Sequence[str] = (
     # The capacity ledger (D18): a task's reservation is live from its intake until its stream
     # is final or it closes unused; bytes count toward the logical capacity while it is held.
     # grant_state is the executor's grant for it, reconciled by reservation id after a restart.
+    # task_id references no record: an approved first task is taken in by its decision (R1a
+    # event 1), and its reservation recorded then, before its record exists (event 2b).
     """CREATE TABLE capacity_reservations (
         reservation_id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES tasks (task_id),
+        task_id TEXT NOT NULL,
         engagement_id TEXT,
         is_live INTEGER NOT NULL CHECK (is_live IN (0, 1)),
         is_held INTEGER NOT NULL CHECK (is_held IN (0, 1)),
