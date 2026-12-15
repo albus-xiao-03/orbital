@@ -67,7 +67,13 @@ from orbital_core.bridges.models.selection_transition import (
 )
 from orbital_core.bridges.models.session_request import SessionRequest
 from orbital_core.bridges.models.session_state import SessionState
-from orbital_core.bridges.models.task_record import TaskOrigin, TaskRecord, TerminationState
+from orbital_core.bridges.models.task_record import (
+    DeferralReason,
+    TaskDeferral,
+    TaskOrigin,
+    TaskRecord,
+    TerminationState,
+)
 from orbital_core.bridges.models.task_status import TaskStatus
 from orbital_core.bridges.models.transition_event import TransitionClosure, TransitionEvent
 from orbital_core.bridges.models.utils import (
@@ -90,6 +96,12 @@ from orbital_core.host.launcher_link import (
     LauncherLink,
     grant_skill_fields,
     intake_worker_skill,
+)
+from orbital_core.host.report_capacity import (
+    GRANT_POLL_SECONDS,
+    CapacityLedger,
+    GrantState,
+    GrantStep,
 )
 from orbital_core.host.utils import (
     COMMAND_BUDGET_SECONDS,
@@ -170,6 +182,8 @@ class TransitionCoordinator:
     _dispatch_lock: threading.Lock
     _dispatchers: dict[str, threading.Thread]
     _closing: threading.Event
+    # R2 (section 6.6): the capacity ledger, where X's first task holds its reservation.
+    _capacity: CapacityLedger
     # Called with X and no lock held right before 2a's transaction (fixtures: IT-13c (a)).
     before_authority: Callable[[SelectionTransition], None]
 
@@ -232,6 +246,16 @@ class TransitionCoordinator:
         def _close_before_dispatch(
             self, task: TaskRecord, code: ErrorCode, message: str, now: datetime
         ) -> TaskRecord: ...
+
+        def _obtain_grant(
+            self, task_id: str, engagement_id: str
+        ) -> tuple[GrantStep, str | None]: ...
+
+        def reconcile_grants(self) -> bool: ...
+
+        def _grants_reconciled(self) -> bool: ...
+
+        def _store_admits(self) -> bool: ...
 
         def open_hold(
             self,
@@ -335,7 +359,11 @@ class TransitionCoordinator:
 
     def _await_authority(self, transition_id: str) -> None:
         """Wait for A's quiescence, then record the authority (2a), or close X when its
-        approval expires or its cutoff comes within m first."""
+        approval expires or its cutoff comes within m first. R2 (section 6.6): X also waits
+        for its first task's reservation, which an approved first task's admission holds
+        before 2a, its signed cutoff running, for the store as measured to admit it (D20),
+        and, when its dispatch reports, for the executor's grant of it (section 7.2), asked for
+        outside the lock."""
         while True:
             self._check_closing()
             with self._lock:
@@ -350,7 +378,11 @@ class TransitionCoordinator:
                         self._close_open(transition, ended[0], now, ended[1])
                     return
                 quiet = self._host_quiescent(transition)
-            if quiet:
+                held = self._first_capacity(transition, now)
+                granted = held and self._first_granted(transition)
+            if held and not granted:
+                granted = self._first_grant(transition_id, at_dispatch=False)
+            if quiet and granted:
                 facts = self._launcher_facts(transition, source=True)
                 if facts is not None:
                     self.before_authority(transition)
@@ -360,7 +392,8 @@ class TransitionCoordinator:
 
     def _authorize(self, transition_id: str, facts: LauncherFacts) -> bool:
         """2a's transaction, under the lock: ``True`` once X holds the authority or closed,
-        ``False`` when A stopped being quiescent meanwhile (the driver waits again)."""
+        ``False`` when A stopped being quiescent meanwhile, or X's first task no longer holds
+        its reservation or the executor's grant of it (the driver waits again)."""
         with self._lock:
             transition = self._store.transition(transition_id)
             if transition is None or not is_waiting(transition):
@@ -369,6 +402,8 @@ class TransitionCoordinator:
                 return False
             decision = self._decision_of(transition)
             now = self._now()
+            if not self._first_capacity(transition, now) or not self._first_granted(transition):
+                return False
             problem = self._authority_problem(transition, decision, facts, now)
             with self._store.transaction():
                 if problem is not None:
@@ -546,6 +581,152 @@ class TransitionCoordinator:
         if self._slot is not None or self._open_holds(eid):
             return False
         return not any(task.dispatch_state.is_dispatched for task in self._store.open_tasks(eid))
+
+    def _first_capacity(
+        self, transition: SelectionTransition, now: datetime, *, measured: bool = True
+    ) -> bool:
+        """Under the lock, R2 section 6.6: whether X's first task holds its host reservation
+        and, *measured*, whether the store as measured now admits it (D20). Your decision took
+        the task in (event 1), recording its reservation, and its activation is admitted as a
+        delegation is: X waits before the authority to end A (2a) until the reservation is
+        held and the store admits it, its signed cutoff running, and 2a and 2b check it again;
+        2b counts only the reservation, since A is being ended by then. The reservation is
+        taken here, in a transaction of its own, once the check passes; until then, and while
+        the store does not admit the task (``store_physical``), the deferral is noted on the
+        reservation, and in the timeline whenever its reason changes. A held reservation passes
+        even while an ``outbox_capacity`` deferral is noted: that one is the executor grant's
+        to end (:meth:`_first_grant`)."""
+        task_id = transition.first_task_id
+        row = self._capacity.reservation(task_id)
+        noted = None if row is None else self._capacity.deferral(task_id)
+        if (
+            row is None
+            or not row.is_held
+            or (noted is not None and noted.reason is DeferralReason.REPORT_CAPACITY)
+        ):
+            with self._store.transaction():
+                if row is None:
+                    # X was decided before the ledger kept reservations.
+                    self._capacity.open(task_id, transition.engagement_id, now, held=False)
+                check = self._capacity.hold(task_id, now)
+                if check is not None and not check.fits:
+                    self._first_deferred(
+                        transition, DeferralReason.REPORT_CAPACITY, check.holders, now
+                    )
+                    return False
+                if measured and not self._store_admits():
+                    self._first_deferred(transition, DeferralReason.STORE_PHYSICAL, (), now)
+                    return False
+                self._capacity.mark(task_id, None)
+                return True
+        if not measured or self._store_admits():
+            if noted is not None and noted.reason is DeferralReason.STORE_PHYSICAL:
+                with self._store.transaction():
+                    self._capacity.mark(task_id, None)
+            return True
+        with self._store.transaction():
+            self._first_deferred(transition, DeferralReason.STORE_PHYSICAL, (), now)
+        return False
+
+    def _first_deferred(
+        self,
+        transition: SelectionTransition,
+        reason: DeferralReason,
+        waiting_on: tuple[str, ...],
+        now: datetime,
+    ) -> None:
+        """In the caller's transaction, note X's first task deferred for capacity (*reason*),
+        waiting on the tasks *waiting_on*, on its reservation, since its record does not exist
+        yet: ``since`` kept from when the deferral began, and the timeline's
+        ``transition_deferred`` whenever its reason changes."""
+        task_id = transition.first_task_id
+        noted = self._capacity.deferral(task_id)
+        deferral = TaskDeferral(reason, waiting_on, now if noted is None else noted.since)
+        self._capacity.mark(task_id, deferral)
+        if noted is None or noted.reason is not deferral.reason:
+            self._store.record(
+                "transition_deferred",
+                now,
+                epoch=self._epoch.value,
+                subject=transition.transition_id,
+                detail={
+                    "first_task_id": task_id,
+                    "waiting_for": deferral.reason.value,
+                    "waiting_on": list(deferral.waiting_on),
+                },
+            )
+
+    def _first_granted(self, transition: SelectionTransition) -> bool:
+        """Under the lock, R2 section 7.2: whether X's first task holds the executor's grant
+        for its reservation, which its dispatch needs when it reports: whenever the launcher
+        reports a worker skill, since B's first task reports at its default. After a restart,
+        reporting or not, not before the executor's grants are reconciled by their ids (R2
+        section 6.6): nothing is dispatched until then."""
+        if not self._grants_reconciled():
+            return False
+        if self._launcher.worker_skill is None:
+            return True
+        row = self._capacity.reservation(transition.first_task_id)
+        return row is not None and GrantState(row.grant_state) is GrantState.GRANTED
+
+    def _first_grant(self, transition_id: str, *, at_dispatch: bool) -> bool:
+        """Outside the lock, R2 sections 6.6 and 7.2: ask the executor's grant for X's first
+        task's held reservation, as a delegation's is asked for (:meth:`_obtain_grant`), while
+        X waits for 2a or, *at_dispatch*, for 2b's record. Whether it is granted. An outbox
+        without room notes the first task deferred (``outbox_capacity``) on its reservation,
+        its signed cutoff running, and waits until the ledger changes or
+        :data:`GRANT_POLL_SECONDS` pass. A grant that cannot be had closes X ``failed`` with
+        the executor's reason. After a restart the executor's grants are reconciled first
+        (:meth:`reconcile_grants`); a first task that needs no grant then counts as granted."""
+        seen = self._capacity.version
+        if not self.reconcile_grants():
+            return False  # the caller waits before asking again
+        with self._lock:
+            transition = self._store.transition(transition_id)
+            if not _grant_awaited(transition, at_dispatch=at_dispatch):
+                return False
+            if self._first_granted(transition):
+                return True  # granted already, or none needed
+            task_id = transition.first_task_id
+            engagement_id = transition.engagement_id
+        step, reason = self._obtain_grant(task_id, engagement_id)
+        if step is GrantStep.RETRY:
+            return False
+        with self._lock:
+            transition = self._store.transition(transition_id)
+            if not _grant_awaited(transition, at_dispatch=at_dispatch):
+                return False
+            now = self._now()
+            with self._store.transaction():
+                if step is GrantStep.GRANTED:
+                    self._capacity.mark(task_id, None)
+                    return True
+                if step is GrantStep.FAILED:
+                    LOG.warning(
+                        "transition %s: the executor did not grant its first task's report "
+                        "capacity reservation (%s)",
+                        transition_id,
+                        reason,
+                    )
+                    changes = {"delivery": DeliveryOutcome.NOT_RELEASED} if at_dispatch else {}
+                    closing = reason or GrantStep.FAILED.value
+                    self._close_open(transition, TransitionClosure.FAILED, now, closing, **changes)
+                    return False
+                holders = self._capacity.grant_holders(task_id)
+                self._first_deferred(transition, DeferralReason.OUTBOX_CAPACITY, holders, now)
+        self._capacity.wait(seen, GRANT_POLL_SECONDS)
+        return False
+
+    def _attempt(self, task_id: str) -> tuple[str, str | None]:
+        """Under the lock, R2 section 7.2: the dispatch id for *task_id*'s dispatch, its live
+        reservation's dispatch attempt, to which the executor's grant is bound, and the
+        reservation's id; a new id and none for a task without a live reservation (taken in
+        before the ledger kept reservations)."""
+        row = self._capacity.reservation(task_id)
+        attempt = None if row is None else row.document.get("dispatch_attempt")
+        if row is None or not isinstance(attempt, str):
+            return new_id(), None
+        return attempt, row.reservation_id
 
     def _launcher_facts(
         self, transition: SelectionTransition, *, source: bool
@@ -854,9 +1035,12 @@ class TransitionCoordinator:
     def _activate(self, transition_id: str) -> None:
         """2b: with A's exits confirmed, its rechecks (the approval's expiry, the cutoff more
         than m ahead, the target, the first task id unused), then B's first task recorded and
-        dispatched, in the session authority's stages."""
+        dispatched, in the session authority's stages. R2 (sections 6.6 and 7.2): its
+        reservation and the executor's grant of it are checked again, and a grant lost
+        meanwhile is asked for again, outside the lock."""
         while True:
             self._check_closing()
+            ask_grant = False
             found = self._store.transition(transition_id)
             if not _at_dispatch(found):
                 return
@@ -878,9 +1062,15 @@ class TransitionCoordinator:
                             delivery=DeliveryOutcome.NOT_RELEASED,
                         )
                     return
-                if facts is not None:
-                    run = self._record_activation(transition, decision, now)
-                    break
+                # R2 (section 6.6): the first task's reservation and grant are checked again;
+                # the store is not measured again, since its admission was decided before 2a.
+                if facts is not None and self._first_capacity(transition, now, measured=False):
+                    if self._first_granted(transition):
+                        run = self._record_activation(transition, decision, now)
+                        break
+                    ask_grant = True
+            if ask_grant:
+                self._first_grant(transition_id, at_dispatch=True)
             self._sleep(DISPATCH_POLL_SECONDS)
         self._run_activation(transition_id, run)
 
@@ -925,7 +1115,8 @@ class TransitionCoordinator:
             None if transition.request_id is None else self._store.request(transition.request_id)
         )
         data = encode_text(brief)
-        dispatch_id = new_id()
+        # R2 (section 7.2): the dispatch id is the reservation's dispatch attempt.
+        dispatch_id, reservation_id = self._attempt(first.task_id)
         deadline = first.execution_cutoff_at
         exec_token = secrets.token_urlsafe(TOKEN_BYTES)
         control_token = secrets.token_urlsafe(TOKEN_BYTES)
@@ -1009,6 +1200,7 @@ class TransitionCoordinator:
             control_token,
             exec_digest=grant.exec_token_sha256,
             control_digest=token_digest(control_token),
+            reservation_id=reservation_id if grant.worker_reports is True else None,
         )
 
     def _run_activation(self, transition_id: str, run: DispatchRun) -> None:
@@ -1855,6 +2047,16 @@ def _at_dispatch(transition: SelectionTransition | None) -> TypeGuard[SelectionT
         and transition.event is TransitionEvent.SOURCE_ENDED
         and transition.dispatch_id is None
     )
+
+
+def _grant_awaited(
+    transition: SelectionTransition | None, *, at_dispatch: bool
+) -> TypeGuard[SelectionTransition]:
+    """``True`` while X still waits where its first task's grant is asked for: before 2a, or,
+    *at_dispatch*, before 2b's record (R2 section 7.2)."""
+    if at_dispatch:
+        return _at_dispatch(transition)
+    return transition is not None and is_waiting(transition)
 
 
 def _first_task(decision: OperatorDecision) -> FirstTask:
