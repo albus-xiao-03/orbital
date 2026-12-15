@@ -54,9 +54,10 @@ from orbital_core.bridges.utils import (
     decode_base64,
     path_segments,
 )
+from orbital_core.host.authority_store import StorageUnavailableError
 from orbital_core.host.decision_verifier import MAX_DOCUMENT_BYTES
 from orbital_core.host.session_authority import SessionAuthority
-from orbital_core.host.utils import AuthorityError, unix_peer_uid
+from orbital_core.host.utils import AuthorityError, storage_refusal, unix_peer_uid
 
 if TYPE_CHECKING:
     from orbital_core.host.operator_server import OperatorServer
@@ -89,8 +90,12 @@ class OperatorRequestHandler(JsonRequestHandler):
         try:
             return self._route(request)
         except AuthorityError as exc:
-            extra = {"reason": exc.reason} if exc.reason is not None else None
-            raise RequestError.of(exc.code, exc.message, task_id=exc.task_id, extra=extra) from None
+            raise RequestError.of(
+                exc.code, exc.message, task_id=exc.task_id, extra=exc.extra()
+            ) from None
+        except StorageUnavailableError as exc:
+            refused = storage_refusal(exc)
+            raise RequestError.of(refused.code, refused.message) from None
 
     def _route(self, request: Request) -> Reply:
         path = request.path
@@ -176,7 +181,7 @@ class OperatorRequestHandler(JsonRequestHandler):
         task = path_segments(path, V2_TASKS_PATH + "/")
         if task is not None and len(task) == 1:
             self.require_method(request, "GET")
-            return Reply(200, authority.task_read(_id(task[0], "task")).to_dict())
+            return Reply(200, authority.task_document(_id(task[0], "task")))
         if task is not None and len(task) == 2 and task[1] == TASK_EVENTS:
             self.require_method(request, "GET")
             return Reply(200, self._events(request, _id(task[0], "task")))
