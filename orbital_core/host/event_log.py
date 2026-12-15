@@ -10,17 +10,24 @@ event_id_conflict``. A worker event ingested once its task has settled, or once 
 
 **Lifecycle events.** :meth:`EventLog.install` makes the log the store's task observer, so a
 task's ``task_accepted`` (its first write), ``skill_evidence`` (its worker skill labels
-recorded or changed) and ``task_settled`` (its status final) are stored with the write that
-implies them, whichever path writes it. ``session_verified`` follows the launcher's ``init``
-record, once per task (:meth:`EventLog.append_once`).
+recorded or changed), ``task_deferred`` (its record's deferral for capacity begun, or its
+reason changed), ``task_settled`` (its status final) and ``termination`` (its termination
+established, ``verified`` or ``unverified``, as the record states it) are stored with the write
+that implies them, whichever path writes it. ``session_verified`` follows the launcher's
+``init`` record, once per task (:meth:`EventLog.append_once`); ``deadline_reached`` is stored
+once per deadline, by whichever observer sees it first (:meth:`EventLog.append_unless`).
 
 **Ingestion.** :meth:`EventLog.ingest` takes one page of an executor stream (the control
 events on ``/x1/state``, the milestones on ``/x1/progress``). Each event is appended with the
 executor's ``received_at`` and ``executor_seq``, and the stream's cursor advances in the same
-transaction. The cursor is the executor instance's and epoch's: a changed one restarts it at
-0, and idempotent appends absorb the repeats. Each task stream an exchange delivered to keeps
-its clock offset. A ``skill_loaded`` event that is not late becomes the task's worker
-statement, beside the launcher's labels and changing none of them (section 6.4).
+transaction. The cursor is the executor store's (its ``instance_id``): another store's stream
+is read from 0, while a new epoch of the same store (the executor restarted) keeps it, unless
+the epoch began (``epoch_start_seq``) below the cursor: the store was restored from a copy, and
+is read on from where the epoch began. Every event it wrote since is above that, and none the
+host has deleted comes back as new (its outbox keeps every row). No stream is judged from the
+cursor alone: each task's is judged on its own (section 6.2). Each task stream an exchange
+delivered to keeps its clock offset. A ``skill_loaded`` event that is not late becomes the
+task's worker statement, beside the launcher's labels and changing none of them (section 6.4).
 
 **Questions and replies** (section 6.3). A ``question`` stored for the first time becomes its
 row: ``open``, holding one of its task's question shares unless it is late. It is ``answered``
@@ -38,9 +45,33 @@ level the executor established at the executor's time of it.
 **reports_state** (section 6.2 step 5). A stream is ``pending`` from its first event.
 :meth:`EventLog.judge` applies the step with what the executor states of the task's dispatch;
 a task with nothing to report is ``complete`` when it settles. ``complete`` and
-``incomplete`` are final.
+``incomplete`` are final, and the transaction that makes a stream final releases its task's
+reservation in the capacity ledger (section 6.6, D18; :mod:`orbital_core.host.report_capacity`).
 
-**Reads.** :meth:`EventLog.page` reads a task's events after a cursor in one consistent read;
+**Retention** (section 6.6, D16). An event is stored only when it fits the task events'
+logical capacity (:meth:`CapacityLedger.shortfall <orbital_core.host.report_capacity.
+CapacityLedger.shortfall>`). When it does not, reclamation frees room in the transaction that
+would store it, in order and until it fits: the progress events of settled tasks and the late
+events are deleted, oldest first, and their sequences kept as gaps of their streams; the
+control events of settled tasks whose stream is final are reduced to summaries in their
+records, which count nothing; the acknowledged question and reply pairs of the tasks holding a
+reservation are compacted, their summaries charged to it and the reply's body cleared (its row
+keeps the receipt and what binds it). A progress or late event that still does not fit is
+pruned on its arrival: its ``seq`` is assigned and kept as a gap. A control event that still
+does not fit is refused ``storage_unavailable`` and recorded as ``event_store_full`` in the
+timeline. From 90 % of the payload budget, each commit that ingests events is followed by the
+first step, until the usage is below 90 %. A compacted event is stored as its summary and served
+rebuilt from its row: its sequence, ids and kind unchanged, each text field ``null``, a
+compacted reply with its receipt. When R1a D15's pruning reduces a task's record to its
+tombstone, its events go too once its stream is final: they are deleted, its replies' bodies
+cleared (their rows keep the receipts and what binds them), and its stream's
+``earliest_retained_seq`` passes its ``latest_seq``; an event the executor relays for it later
+is passed over.
+
+**Reads.** :meth:`EventLog.page` reads a task's events after a cursor in one consistent read.
+A page lists as ``gaps`` the sequences within its span that the host no longer holds, and an
+empty page moves its cursor past those that follow it; a cursor below the task's retained
+events is ``410 cursor_expired`` (:class:`EventCursorExpiredError`), naming where to resume.
 :meth:`EventLog.read` waits up to ``wait`` seconds (D7) on the log's condition, holding no read
 across the wait (D20). It returns at once when an actionable event is among the events, when
 the page is full, or when the task has settled and nothing more is pending. Readers are woken
@@ -55,9 +86,10 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 from orbital_core.bridges.models.delivery_outcome import DeliveryOutcome
@@ -79,7 +111,12 @@ from orbital_core.bridges.models.reply_receipt import (
     ReplyRequest,
 )
 from orbital_core.bridges.models.skill_installation import WORKER_SKILL
-from orbital_core.bridges.models.task_event import PayloadTooLargeError, TaskEvent, content_sha256
+from orbital_core.bridges.models.task_event import (
+    PAYLOAD_FIELDS,
+    PayloadTooLargeError,
+    TaskEvent,
+    content_sha256,
+)
 from orbital_core.bridges.models.task_record import (
     EventSummary,
     ReportsState,
@@ -88,18 +125,28 @@ from orbital_core.bridges.models.task_record import (
     TerminationState,
     WorkerStatement,
 )
-from orbital_core.bridges.models.utils import format_time, new_id, parse_time, utc_now
+from orbital_core.bridges.models.utils import (
+    canonical_json,
+    format_time,
+    new_id,
+    optional_time,
+    parse_time,
+    sha256_hex,
+    utc_now,
+)
 from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode
 from orbital_core.bridges.reports.report_outbox import OutboxEvent
 from orbital_core.host.authority_store import (
     AuthorityStore,
     EventRow,
+    EventSize,
     EventStreamRow,
     QuestionRow,
     ReplyRow,
     StorageUnavailableError,
     StreamCursor,
 )
+from orbital_core.host.report_capacity import SUMMARIES, CapacityLedger
 
 LOG = logging.getLogger(__name__)
 
@@ -119,6 +166,26 @@ EXECUTOR_TABLE_FINISHED = 50
 COUNTS_FINAL = "counts_final"
 """The stream document's mark that the executor's counts were read after the task's termination
 was verified (:meth:`EventLog.judge`): they can no longer change, and no read follows."""
+
+RECLAIM_BATCH = 64
+"""Reclamation reads its candidates this many at a time (section 6.6)."""
+
+PRUNE_MARK_PERCENT = 90
+"""Section 6.6: from this share of the payload budget, each commit that ingests events is
+followed by reclamation's first step, until the logical usage is below it."""
+
+TOMBSTONED = "tombstoned_at"
+"""The stream document's mark that its task's events were deleted with its record's tombstone
+(R1a D15, R2 section 6.6), and when."""
+
+EXECUTOR_STREAM_RESTORED = "executor_stream_restored"
+"""The timeline record of an executor store restored from a copy (R2 L427): a new epoch of the
+same store began below what the host had ingested from it. The stream, the store, the epoch,
+the host's cursor and the epoch's start, where the reading resumes."""
+
+EVENT_STORE_FULL = "event_store_full"
+"""The timeline record of a control event refused because it did not fit even after
+reclamation (section 6.6): ids and sizes, for the operator; never shown to a client."""
 
 QUESTION_OPEN = "open"
 QUESTION_ANSWERED = "answered"
@@ -140,7 +207,13 @@ _CONFLICT = "the executor holds this reply id bound to other fields"
 # The causes the host's own messages name in parentheses (``not_started (host_restarted)``,
 # ``... (extension_not_propagated)``), which ``task_settled`` gives as its reason.
 _NAMED_CAUSES = frozenset(
-    {"host_restarted", "launcher_unreachable", "executor_unreachable", "extension_not_propagated"}
+    {
+        "host_restarted",
+        "launcher_unreachable",
+        "executor_unreachable",
+        "extension_not_propagated",
+        "report_capacity",
+    }
 )
 _CAUSE = re.compile(r"\(([a-z_]+)\)")
 # A dispatch the executor acknowledged opening: from here on it must know the dispatch.
@@ -158,6 +231,19 @@ class EventCursorError(ValueError):
     """A read's cursor is past the task's latest event (``400 invalid_request``)."""
 
 
+class EventCursorExpiredError(Exception):
+    """A read's cursor is below the events the host retains for the task: they were deleted
+    with its record's tombstone (R2 section 6.6, R1a D15; ``410 cursor_expired``). The read
+    resumes from *earliest_retained_seq* - 1, at the host *host_instance_id*."""
+
+    code = ErrorCode.CURSOR_EXPIRED
+
+    def __init__(self, message: str, *, earliest_retained_seq: int, host_instance_id: str) -> None:
+        super().__init__(message)
+        self.earliest_retained_seq = earliest_retained_seq
+        self.host_instance_id = host_instance_id
+
+
 class ReplyConflictError(Exception):
     """The reply id is bound to another engagement, task, question or body: by an event of that
     id, or by the executor's receipt (``409 reply_id_conflict``, D19)."""
@@ -167,10 +253,13 @@ class ReplyConflictError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class Appended:
-    """What an append stored, or found stored: the event, and whether this call stored it."""
+    """What an append stored, or found stored: the event, and whether this call stored it. A
+    *pruned* event was given its ``seq`` and pruned on its arrival (section 6.6): a progress or
+    late event without room, kept only as a gap of its stream, so nothing follows from it."""
 
     event: TaskEvent
     created: bool
+    pruned: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +366,19 @@ def settled_payload(task: TaskRecord) -> dict[str, Any]:
     }
 
 
+def termination_payload(task: TaskRecord, now: datetime) -> dict[str, Any]:
+    """``termination``'s payload (section 6.1), as *task*'s record states it: the state, when
+    it was established (*now* where the record keeps no time, as for ``unverified``), the
+    leftovers ended, and ``sides`` (R3's, ``null`` in R2)."""
+    termination = task.termination
+    return {
+        "state": termination.state.value,
+        "at": format_time(termination.at or now),
+        "leftovers_ended": termination.leftovers_ended,
+        "sides": None if termination.sides is None else dict(termination.sides),
+    }
+
+
 def _evidence(label: SkillLabel | None) -> str:
     if label is SkillLabel.VERIFIED:
         return "verified"
@@ -296,7 +398,11 @@ def _new_document() -> dict[str, Any]:
     """A stream's own counts (section 6.2), kept in its row's document.
 
     * ``bytes``: the events' logical bytes by where they are charged: each part of the control
-      reserve, ``progress``, and ``late`` (reclaimable, like progress);
+      reserve, ``summaries`` (compacted pairs, section 6.6), ``progress``, and ``late``
+      (reclaimable, like progress);
+    * once retention has acted on the stream (section 6.6): ``gaps``, the sequences no longer
+      stored, as ascending, disjoint ``[first, last]`` ranges; the counts ``pruned`` (deleted by
+      reclamation), ``pruned_on_arrival``, ``reduced`` and ``compacted_pairs``;
     * ``progress_events``; ``ingested``: the events the executor delivered, by class;
     * ``late``: events ingested while ``reports_state`` was ``incomplete``;
     * the executor's counts as last read: ``received`` by class, ``refused_reports``,
@@ -365,6 +471,148 @@ def _count(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+def _never() -> bool:
+    return False
+
+
+def _pruned_on_arrival(document: Mapping[str, Any], event: TaskEvent) -> dict[str, Any]:
+    """*document* with *event* pruned on its arrival (section 6.6): counted as it arrived,
+    none of its bytes stored, its ``seq`` a gap, and counted in ``pruned_on_arrival``."""
+    counted = _with_gaps(_counted(document, event, None, 0), (event.seq,))
+    counted["pruned_on_arrival"] = _count(counted.get("pruned_on_arrival")) + 1
+    return counted
+
+
+def _with_gaps(document: Mapping[str, Any], seqs: Iterable[int]) -> dict[str, Any]:
+    """*document* with *seqs* among its stream's ``gaps``: ascending, disjoint, merged
+    ``[first, last]`` ranges (section 6.6)."""
+    added = [(seq, seq) for seq in seqs]
+    copied = dict(document)
+    if not added:
+        return copied
+    ranges = [(int(first), int(last)) for first, last in document.get("gaps") or ()]
+    merged: list[list[int]] = []
+    for first, last in sorted(ranges + added):
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], last)
+        else:
+            merged.append([first, last])
+    copied["gaps"] = merged
+    return copied
+
+
+def _ranges(value: object) -> list[tuple[int, int]]:
+    """A stream document's ``gaps`` as ``(first, last)`` pairs, ascending."""
+    if not isinstance(value, list):
+        return []
+    found: list[tuple[int, int]] = []
+    for item in value:
+        if isinstance(item, list) and len(item) == 2:
+            first, last = item
+            if isinstance(first, int) and isinstance(last, int):
+                found.append((first, last))
+    return sorted(found)
+
+
+def _past_gaps(after: int, ranges: Sequence[tuple[int, int]]) -> int:
+    """Where an empty page's cursor moves (section 6.6): past the gaps that follow *after*."""
+    cursor = after
+    for first, last in ranges:
+        if first <= cursor + 1 <= last:
+            cursor = last
+    return cursor
+
+
+def _gaps_within(
+    ranges: Sequence[tuple[int, int]], after: int, next_after: int
+) -> tuple[tuple[int, int], ...]:
+    """The gaps a page shows: *ranges* within (*after*, *next_after*], clipped to them."""
+    return tuple(
+        (max(first, after + 1), min(last, next_after))
+        for first, last in ranges
+        if last > after and first <= next_after
+    )
+
+
+def _bucket(row: EventRow) -> str:
+    """Where *row*'s logical bytes are counted in its stream's document (``bytes``)."""
+    if row.late:
+        return "late"
+    if row.compacted:
+        return SUMMARIES
+    return row.part if row.part is not None else EventClass.PROGRESS.value
+
+
+def _document_bytes(document: Mapping[str, Any]) -> int:
+    return len(canonical_json(document))
+
+
+def _summary_document(event: TaskEvent, body_bytes: int | None) -> dict[str, Any]:
+    """A compacted event's stored document (sections 6.1, 6.6): what its envelope holds that
+    its row's columns do not, and its payload's summary: each text field ``null``, the kind's
+    other fields kept, and the digest and size of what it said. A reply keeps its own body's
+    digest, its size from its row (*body_bytes*); any other kind, its payload's canonical
+    JSON's."""
+    fields = PAYLOAD_FIELDS[event.kind]
+    payload: dict[str, Any] = {
+        name: None if spec.text else event.payload[name] for name, spec in fields.items()
+    }
+    if event.kind is EventKind.REPLY:
+        body = event.payload.get("body")
+        if body_bytes is None:
+            body_bytes = len(body.encode("utf-8")) if isinstance(body, str) else 0
+        payload["body_bytes"] = body_bytes
+    else:
+        canonical = canonical_json(dict(event.payload))
+        payload["body_sha256"] = sha256_hex(canonical)
+        payload["body_bytes"] = len(canonical)
+    return {
+        "at": format_time(event.at),
+        "received_at": optional_time(event.received_at),
+        "claude_session_id": event.claude_session_id,
+        "selection_revision": event.selection_revision,
+        "payload": payload,
+    }
+
+
+def _stored_event(row: EventRow, reply: ReplyRow | None = None) -> TaskEvent:
+    """*row*'s event as it is served: its envelope as stored, or for a compacted event (section
+    6.6), rebuilt from its row's columns and its summary; a compacted reply shows its receipt
+    from *reply*, its row, when given."""
+    if not row.compacted:
+        return TaskEvent.from_dict(row.document)
+    document = row.document
+    payload = dict(document["payload"])
+    if reply is not None:
+        payload["receipt"] = _compact_receipt(reply)
+    received = document.get("received_at")
+    return TaskEvent(
+        task_id=row.task_id,
+        event_id=row.event_id,
+        kind=EventKind(row.kind),
+        seq=row.seq,
+        at=parse_time(document["at"], "summary.at"),
+        payload=payload,
+        received_at=None if received is None else parse_time(received, "summary.received_at"),
+        executor_seq=row.executor_seq,
+        claude_session_id=document.get("claude_session_id"),
+        selection_revision=document.get("selection_revision"),
+        late=row.late,
+        compacted=True,
+    )
+
+
+def _compact_receipt(reply: ReplyRow) -> dict[str, Any]:
+    """What a compacted reply's summary shows of its receipt (section 6.6): its level, when
+    each level was reached, and its served count."""
+    receipt = ReplyReceipt.from_dict(reply.document)
+    return {
+        "level": receipt.level.value,
+        "levels": {level.value: record.get("at") for level, record in receipt.levels.items()},
+        "served_count": receipt.served_count,
+    }
+
+
 class EventLog:
     """Every task's events and streams on the authority store; see the module's text."""
 
@@ -375,8 +623,16 @@ class EventLog:
         host_instance_id: str,
         clock: Callable[[], datetime] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
+        capacity: CapacityLedger | None = None,
+        floor: Callable[[], bool] | None = None,
     ) -> None:
+        """*capacity* bounds what the events hold (section 6.6); without it, nothing is
+        reclaimed. *floor* tells whether the host store's volume is below its free-space floor:
+        progress and late events are then pruned on arrival, and nothing is reduced or
+        compacted."""
         self._store = store
+        self._capacity = capacity
+        self._floor = floor or _never
         self._instance_id = host_instance_id
         self._clock = clock
         self._monotonic = monotonic
@@ -430,7 +686,7 @@ class EventLog:
                     raise EventConflictError(
                         f"Event {chosen} is stored for another task or with another content."
                     )
-                return Appended(TaskEvent.from_dict(found.document), created=False)
+                return Appended(self._stored(found), created=False)
             stream = store.event_stream(task.task_id) or self._new_stream(task)
             incomplete = stream.reports_state == ReportsState.INCOMPLETE.value
             late = kind.origin is EventOrigin.WORKER and (task.is_settled or incomplete)
@@ -455,31 +711,284 @@ class EventLog:
                     f"a {kind.value} event is at most {max_bytes} bytes as stored, envelope "
                     f"included; this one would be {size}"
                 )
-            store.insert_event(
-                EventRow(
-                    task_id=task.task_id,
-                    seq=event.seq,
-                    event_id=chosen,
-                    kind=kind.value,
-                    event_class=kind.event_class.value,
-                    part=None if part is None else part.value,
-                    executor_seq=executor_seq,
-                    ingested_at=now,
-                    late=late,
-                    compacted=False,
-                    content_sha256=digest,
-                    logical_bytes=size,
-                    document=event.to_dict(),
+            fits = self._make_room(task.task_id, event, part, size)
+            # Reclamation may have rewritten this task's stream (its gaps and counts).
+            stream = store.event_stream(task.task_id) or stream
+            if fits:
+                store.insert_event(
+                    EventRow(
+                        task_id=task.task_id,
+                        seq=event.seq,
+                        event_id=chosen,
+                        kind=kind.value,
+                        event_class=kind.event_class.value,
+                        part=None if part is None else part.value,
+                        executor_seq=executor_seq,
+                        ingested_at=now,
+                        late=late,
+                        compacted=False,
+                        content_sha256=digest,
+                        logical_bytes=size,
+                        document=event.to_dict(),
+                    )
                 )
-            )
-            document = _counted(stream.document, event, part, size)
+                document = _counted(stream.document, event, part, size)
+            else:
+                document = _pruned_on_arrival(stream.document, event)
             if incomplete and kind.origin.relayed:
                 document["late"] = _count(document.get("late")) + 1
             store.put_event_stream(
                 replace(stream, latest_seq=event.seq, updated_at=now, document=document)
             )
             store.after_commit(self._wake)
-        return Appended(event, created=True)
+        return Appended(event, created=True, pruned=not fits)
+
+    # --- retention (section 6.6, D16) -----------------------------------------------------
+
+    def _make_room(
+        self, task_id: str, event: TaskEvent, part: ReservePart | None, size: int
+    ) -> bool:
+        """Whether *event* (*size* logical bytes, drawing on *part*) fits, once reclamation has
+        freed what it needs in this transaction (see the module's text). ``False`` for a
+        progress or late event still without room, or arriving while the store's volume is
+        below its free-space floor, which is pruned on its arrival; a control event still
+        without room is refused with :class:`StorageUnavailableError`, and
+        ``event_store_full`` is recorded once the transaction has rolled back. Below the floor
+        only deletion makes room: reduction and compaction pause."""
+        floor = self._floor()
+        prunable = part is None
+        if prunable and floor:
+            return False
+        ledger = self._capacity
+        if ledger is None:
+            return True
+        missing = ledger.shortfall(task_id, size, part)
+        if missing == 0:
+            return True
+        missing -= self._delete_reclaimable(missing)
+        if missing > 0 and not floor:
+            missing -= self._reduce_settled(missing)
+        if missing > 0 and not floor:
+            missing = self._compact_pairs(ledger, task_id, size, part)
+        if missing <= 0:
+            return True
+        if prunable:
+            return False
+        store = self._store
+        stored = store.event_bytes()
+        store.after_rollback(partial(self._record_full, task_id, event.kind, size, missing, stored))
+        raise StorageUnavailableError(
+            f"the task events have no room for a {event.kind.value} event of task {task_id} "
+            f"({size} bytes, {missing} more needed)"
+        )
+
+    def _delete_reclaimable(self, wanted: int) -> int:
+        """Reclamation's first step: delete the progress events of settled tasks and the late
+        events, oldest first, until *wanted* bytes are freed or none is left; each task's
+        deleted sequences become gaps of its stream. The bytes freed."""
+        store = self._store
+        freed = 0
+        while freed < wanted:
+            batch = store.prunable_events(RECLAIM_BATCH)
+            if not batch:
+                break
+            chosen: list[EventSize] = []
+            planned = freed
+            for item in batch:
+                chosen.append(item)
+                planned += item.logical_bytes
+                if planned >= wanted:
+                    break
+            freed += store.delete_events([item.ingest_seq for item in chosen])
+            by_task: dict[str, list[EventSize]] = {}
+            for item in chosen:
+                by_task.setdefault(item.task_id, []).append(item)
+            for task_id, items in by_task.items():
+                removed: dict[str, int] = {}
+                for item in items:
+                    bucket = "late" if item.late else "progress"
+                    removed[bucket] = removed.get(bucket, 0) + item.logical_bytes
+                self._note_stream(
+                    task_id,
+                    removed=removed,
+                    gaps=[item.seq for item in items],
+                    counts={"pruned": len(items)},
+                )
+        if freed:
+            store.after_commit(self._wake)
+        return freed
+
+    def _reduce_settled(self, wanted: int) -> int:
+        """Reclamation's second step: reduce the control events of settled tasks whose stream
+        is final to summaries in their records, which count 0 bytes, oldest first, until
+        *wanted* bytes are freed or none is left; a reply's body is cleared with its event. The
+        bytes freed."""
+        store = self._store
+        freed = 0
+        while freed < wanted:
+            rows = store.reducible_events(RECLAIM_BATCH)
+            if not rows:
+                break
+            chosen: list[EventRow] = []
+            for row in rows:
+                chosen.append(row)
+                freed += row.logical_bytes
+                if freed >= wanted:
+                    break
+            replies = store.replies_of(
+                [row.event_id for row in chosen if row.kind == EventKind.REPLY.value]
+            )
+            removed: dict[str, dict[str, int]] = {}
+            for row in chosen:
+                if row.compacted:
+                    document = row.document
+                else:
+                    reply = replies.get(row.event_id)
+                    body_bytes = None if reply is None else reply.body_bytes
+                    document = _summary_document(_stored_event(row), body_bytes)
+                store.compact_event(row, document, 0)
+                if row.kind == EventKind.REPLY.value:
+                    store.clear_reply_body(row.event_id)
+                buckets = removed.setdefault(row.task_id, {})
+                buckets[_bucket(row)] = buckets.get(_bucket(row), 0) + row.logical_bytes
+            for task_id, buckets in removed.items():
+                count = sum(1 for row in chosen if row.task_id == task_id)
+                self._note_stream(task_id, removed=buckets, counts={"reduced": count})
+        if freed:
+            store.after_commit(self._wake)
+        return freed
+
+    def _compact_pairs(
+        self, ledger: CapacityLedger, task_id: str, size: int, part: ReservePart | None
+    ) -> int:
+        """Reclamation's third step: compact acknowledged question and reply pairs, oldest
+        first, of the tasks holding a reservation whose charged events pass R (the event's own
+        task counted with the event), until the event fits or none is left (section 6.6, D16).
+        Never an unanswered question, a pair not acknowledged, ``reply_used``, blockers,
+        hand-offs, receipts or lifecycle events. What is still missing."""
+        after = 0
+        while True:
+            missing = ledger.shortfall(task_id, size, part)
+            if missing == 0:
+                return 0
+            limit = ledger.sizes.reservation
+            charged = size if part is not None else 0
+            over = [
+                held
+                for held, used in ledger.held_use().items()
+                if used + (charged if held == task_id else 0) > limit
+            ]
+            found = self._next_pair(over, after) if over else None
+            if found is None:
+                return missing
+            after, reply = found
+            self._compact_pair(reply)
+
+    def _next_pair(self, task_ids: Sequence[str], after: int) -> tuple[int, ReplyRow] | None:
+        """The oldest reply of *task_ids* after the key *after* whose receipt has
+        ``acknowledged`` and whose pair is not compacted yet, with its key; ``None`` when none
+        is left. A reply ``used`` without ``acknowledged`` is passed over."""
+        store = self._store
+        while True:
+            rows = store.acknowledged_replies(task_ids, after, RECLAIM_BATCH)
+            if not rows:
+                return None
+            for key, reply in rows:
+                if ReplyReceipt.from_dict(reply.document).has(ReceiptLevel.ACKNOWLEDGED):
+                    return key, reply
+            after = rows[-1][0]
+
+    def _compact_pair(self, reply: ReplyRow) -> None:
+        """Compact *reply*'s question and reply events, whichever the host holds uncompacted,
+        to their summaries, charged to the task's ``summaries``; clear the reply's body. Its
+        row keeps its receipt and what binds it (D19)."""
+        store = self._store
+        removed: dict[str, int] = {}
+        added: dict[str, int] = {}
+        for event_id, body_bytes in (
+            (reply.question_event_id, None),
+            (reply.event_id, reply.body_bytes),
+        ):
+            row = store.event(event_id)
+            if row is None or row.compacted or row.task_id != reply.task_id:
+                continue
+            document = _summary_document(_stored_event(row), body_bytes)
+            summary = _document_bytes(document)
+            store.compact_event(row, document, summary)
+            removed[_bucket(row)] = removed.get(_bucket(row), 0) + row.logical_bytes
+            target = "late" if row.late else SUMMARIES
+            added[target] = added.get(target, 0) + summary
+        store.clear_reply_body(reply.reply_id)
+        self._note_stream(
+            reply.task_id, removed=removed, added=added, counts={"compacted_pairs": 1}
+        )
+        store.after_commit(self._wake)
+
+    def _note_stream(
+        self,
+        task_id: str,
+        *,
+        removed: Mapping[str, int],
+        added: Mapping[str, int] | None = None,
+        gaps: Iterable[int] = (),
+        counts: Mapping[str, int] | None = None,
+    ) -> None:
+        """Keep *task_id*'s stream document in step with what retention did to its events: the
+        bytes *removed* from and *added* to its buckets, new *gaps*, and its *counts*."""
+        store = self._store
+        stream = store.event_stream(task_id)
+        if stream is None:
+            return
+        document = _with_gaps(stream.document, gaps)
+        charged = dict(document.get("bytes") or {})
+        for bucket, size in removed.items():
+            charged[bucket] = max(0, _count(charged.get(bucket)) - size)
+        for bucket, size in (added or {}).items():
+            charged[bucket] = _count(charged.get(bucket)) + size
+        document["bytes"] = charged
+        for name, number in (counts or {}).items():
+            document[name] = _count(document.get(name)) + number
+        store.put_event_stream(replace(stream, document=document))
+
+    def _prune_above_mark(self) -> None:
+        """Section 6.6: from :data:`PRUNE_MARK_PERCENT` of the payload budget, after a commit
+        that ingested events, reclamation's first step runs until the logical usage is below
+        it; not at the floor, where nothing is written that can wait."""
+        ledger = self._capacity
+        if ledger is None or self._floor():
+            return
+        mark = ledger.sizes.budget * PRUNE_MARK_PERCENT // 100
+        store = self._store
+        try:
+            with store.transaction():
+                stored = store.event_bytes()
+                if stored >= mark:
+                    self._delete_reclaimable(stored - mark + 1)
+        except StorageUnavailableError as exc:
+            LOG.warning("settled progress above the pruning mark was not pruned: %s", exc)
+
+    def _record_full(
+        self, task_id: str, kind: EventKind, size: int, missing: int, stored: int
+    ) -> None:
+        """Record ``event_store_full`` for a control event refused for want of room, once its
+        transaction has rolled back (section 6.6): ids and sizes only."""
+        store = self._store
+        with store.transaction():
+            store.record(
+                EVENT_STORE_FULL,
+                self._clock(),
+                epoch=store.current_epoch(),
+                subject=task_id,
+                detail={"kind": kind.value, "bytes": size, "missing": missing, "stored": stored},
+            )
+
+    def _stored(self, row: EventRow) -> TaskEvent:
+        """*row*'s event as it is served (:func:`_stored_event`), a compacted reply's with its
+        receipt."""
+        reply = None
+        if row.compacted and row.kind == EventKind.REPLY.value:
+            reply = self._store.reply(row.event_id)
+        return _stored_event(row, reply)
 
     def append_once(
         self, task: TaskRecord, kind: EventKind, payload: Mapping[str, Any]
@@ -491,6 +1000,32 @@ class EventLog:
                 return None
             return self.append(task, kind, payload)
 
+    def append_unless(
+        self,
+        task: TaskRecord,
+        kind: EventKind,
+        payload: Mapping[str, Any],
+        *,
+        same: tuple[str, ...],
+    ) -> Appended | None:
+        """Append a host event of *kind* unless *task* already has one whose payload agrees
+        with *payload* on the fields *same* (section 6.1: one ``deadline_reached`` per
+        deadline, one ``termination`` per state). ``None`` when it had, or when the task's
+        events went with its record (its tombstone, R1a D15). A summary keeps every field
+        that is not text, so a reduced event still counts."""
+        store = self._store
+        with store.transaction():
+            stream = store.event_stream(task.task_id)
+            if stream is not None and stream.document.get(TOMBSTONED) is not None:
+                return None
+            for row in store.events_of(task.task_id, (kind.value,)):
+                found = row.document.get("payload")
+                if isinstance(found, Mapping) and all(
+                    found.get(name) == payload.get(name) for name in same
+                ):
+                    return None
+            return self.append(task, kind, payload)
+
     def observe_task(self, previous: TaskRecord | None, task: TaskRecord) -> None:
         """The store's task observer, inside the transaction that stores *task*: the lifecycle
         events the write implies (section 6.1), in this order."""
@@ -499,6 +1034,14 @@ class EventLog:
         labels = _labels(task)
         if labels is not None and (previous is None or _labels(previous) != labels):
             self.append(task, EventKind.SKILL_EVIDENCE, evidence_payload(task))
+        deferred = task.deferred
+        if deferred is not None and (
+            previous is None
+            or previous.deferred is None
+            or previous.deferred.reason is not deferred.reason
+        ):
+            # Section 6.6: a deferral for capacity begun, or its reason changed.
+            self.append(task, EventKind.TASK_DEFERRED, deferred.to_dict())
         if task.is_settled and (previous is None or not previous.is_settled):
             self.append(task, EventKind.TASK_SETTLED, settled_payload(task))
             for question in self._store.questions_holding(task.task_id):
@@ -506,6 +1049,21 @@ class EventLog:
                 self._store.update_question(replace(question, holds_share=False))
             if not reports_expected(task):
                 self._finish(task.task_id, ReportsState.COMPLETE, None, NOTHING_REPORTED)
+        termination = task.termination
+        if termination.state is not TerminationState.PENDING and (
+            previous is None or previous.termination.state is not termination.state
+        ):
+            # Section 6.1: whether every process of the task ended, as its record states it;
+            # never implied by the settlement or by the reporting cutoff.
+            self.append_unless(
+                task,
+                EventKind.TERMINATION,
+                termination_payload(task, self._clock()),
+                same=("state",),
+            )
+        if task.response_pruned and (previous is None or not previous.response_pruned):
+            # R1a D15's tombstone: the events go too, once the stream is final.
+            self._tombstone(task.task_id)
 
     def _new_stream(self, task: TaskRecord) -> EventStreamRow:
         return EventStreamRow(
@@ -555,13 +1113,48 @@ class EventLog:
         now = self._clock()
         clock = _clock(page.get("executor_time"), sent_ns, received_ns, now)
         store = self._store
+        start = page.get("epoch_start_seq")
         with store.transaction():
             found = store.stream_cursor(stream.value)
-            if found is not None and (found.instance_id, found.epoch) != (instance_id, epoch):
-                # Another executor instance or epoch: read its stream from the start.
+            if found is not None and found.instance_id != instance_id:
+                # Another executor store: its stream is read from the start. Each task stream
+                # the earlier store left unfinished is judged on its own (section 6.2).
                 store.put_stream_cursor(StreamCursor(stream.value, instance_id, epoch, 0, now))
                 return 0
+            # The same store, its epoch new after a restart or not: the cursor holds, unless
+            # the new epoch began below it.
             after = 0 if found is None else found.last_executor_seq
+            if (
+                found is not None
+                and found.epoch != epoch
+                and isinstance(start, int)
+                and not isinstance(start, bool)
+                and 0 <= start < after
+            ):
+                # The store restored from a copy: read on from where its epoch began, below
+                # every event it wrote since; this page, read above the cursor, is read again.
+                store.put_stream_cursor(StreamCursor(stream.value, instance_id, epoch, start, now))
+                store.record(
+                    EXECUTOR_STREAM_RESTORED,
+                    now,
+                    epoch=store.current_epoch(),
+                    detail={
+                        "stream": stream.value,
+                        "instance_id": instance_id,
+                        "executor_epoch": epoch,
+                        "ingested": after,
+                        "epoch_start_seq": start,
+                    },
+                )
+                LOG.warning(
+                    "the executor's %s stream began its epoch at sequence %d, below the %d the "
+                    "host ingested from the same store (restored from a copy): read on from %d",
+                    stream.value,
+                    start,
+                    after,
+                    start,
+                )
+                return start
             last = after
             delivered: set[str] = set()
             for event in events:
@@ -574,6 +1167,8 @@ class EventLog:
                 for task_id in sorted(delivered):
                     self._note_clock(task_id, clock)
             store.put_stream_cursor(StreamCursor(stream.value, instance_id, epoch, last, now))
+        if last > after:
+            self._prune_above_mark()
         return last
 
     def _ingest_one(self, event: OutboxEvent) -> bool:
@@ -582,6 +1177,15 @@ class EventLog:
         if task is None:
             LOG.warning(
                 "event %s names task %s, which the host does not hold; passed over",
+                event.event_id,
+                event.task_id,
+            )
+            return False
+        stream = store.event_stream(event.task_id)
+        if stream is not None and stream.document.get(TOMBSTONED) is not None:
+            LOG.info(
+                "event %s of task %s arrived after the task's events were pruned with its "
+                "record; passed over",
                 event.event_id,
                 event.task_id,
             )
@@ -602,6 +1206,9 @@ class EventLog:
                 event.task_id,
             )
             return False
+        if appended.pruned:
+            # Pruned on its arrival (section 6.6): a gap of its stream, nothing more.
+            return True
         if appended.created and event.kind is EventKind.SKILL_LOADED and not appended.event.late:
             self._record_statement(task, appended.event)
         if appended.created and event.kind is EventKind.QUESTION:
@@ -874,7 +1481,7 @@ class EventLog:
             receipt = _with_executor_receipt(receipt, executor, now)
             kinds = tuple(kind.value for kind in RECEIPT_EVENT_KINDS)
             for stored in store.events_of(task.task_id, kinds):
-                event = TaskEvent.from_dict(stored.document)
+                event = self._stored(stored)
                 if event.payload.get("reply_id") == request.reply_id:
                     receipt = _with_event(receipt, event, now)
             store.insert_reply(
@@ -1063,6 +1670,8 @@ class EventLog:
                     )
                 )
                 store.after_commit(self._wake)
+                if state.value != stream.reports_state:
+                    self._release(task_id, state)
             return state
 
     def _decide(
@@ -1103,7 +1712,10 @@ class EventLog:
     def _caught_up(self, final: Mapping[str, Any]) -> bool:
         """Whether both cursors are at or past the final notice's sequences: each class is
         served in ``executor_seq`` order without gaps, so every event of the class up to the
-        cursor has been ingested."""
+        cursor has been ingested. A store restored from a copy moves the cursor down to where
+        its new epoch began (:meth:`ingest`), below every event it has written since; the
+        windows it closed at its start state ``executor_restarted`` in their final notices,
+        judged before this is asked."""
         for stream, key in (
             (EventClass.CONTROL, "control_seq"),
             (EventClass.PROGRESS, "progress_seq"),
@@ -1134,13 +1746,51 @@ class EventLog:
                 )
             )
             store.after_commit(self._wake)
+            self._release(task_id, state)
+
+    def _release(self, task_id: str, state: ReportsState) -> None:
+        """*task_id*'s stream became final (*state*) in this transaction: its reservation in
+        the capacity ledger is released with it (section 6.6, D18), and a record pruned while
+        the stream was pending has its tombstone completed (:meth:`_tombstone`)."""
+        if state is ReportsState.PENDING:
+            return
+        if self._capacity is not None:
+            self._capacity.release(task_id, self._clock(), state.value)
+        task = self._store.task(task_id)
+        if task is not None and task.response_pruned:
+            self._tombstone(task_id)
+
+    def _tombstone(self, task_id: str) -> None:
+        """R1a D15's tombstone for *task_id*'s events (R2 section 6.6), in the transaction that
+        prunes its record or makes its stream final, whichever is later: its events are
+        deleted and its replies' bodies cleared (their rows keep their receipts and what binds
+        them), and its stream's ``earliest_retained_seq`` passes its ``latest_seq``, so that a
+        read from before it is ``410 cursor_expired``. A stream still pending keeps its
+        events; one already tombstoned is left as it is."""
+        store = self._store
+        stream = store.event_stream(task_id)
+        if stream is None or stream.reports_state == ReportsState.PENDING.value:
+            return
+        if stream.document.get(TOMBSTONED) is not None:
+            return
+        store.delete_task_events(task_id)
+        document = {key: value for key, value in stream.document.items() if key != "gaps"}
+        document["bytes"] = {}
+        document[TOMBSTONED] = format_time(self._clock())
+        store.put_event_stream(
+            replace(stream, earliest_retained_seq=stream.latest_seq + 1, document=document)
+        )
+        store.after_commit(self._wake)
 
     # --- reads ----------------------------------------------------------------------------
 
     def page(self, task_id: str, after: int, limit: int) -> EventPage | None:
         """*task_id*'s events after *after* (at most *limit*) and where its stream is, read
-        together (section 7.1); ``None`` for a task the host does not hold. Raises
-        :class:`EventCursorError` for a cursor past the task's latest event."""
+        together (section 7.1); ``None`` for a task the host does not hold. Its ``gaps`` are
+        the sequences within (*after*, ``next_after``] the host no longer holds, and an empty
+        page's ``next_after`` is past those that follow *after* (section 6.6). Raises
+        :class:`EventCursorError` for a cursor past the task's latest event, and
+        :class:`EventCursorExpiredError` for one below ``earliest_retained_seq`` - 1."""
         store = self._store
         with store.reading():
             task = store.task(task_id)
@@ -1148,20 +1798,37 @@ class EventLog:
                 return None
             stream = store.event_stream(task_id)
             rows = store.events_after(task_id, after, limit)
+            replies = store.replies_of(
+                [
+                    row.event_id
+                    for row in rows
+                    if row.compacted and row.kind == EventKind.REPLY.value
+                ]
+            )
         latest = 0 if stream is None else stream.latest_seq
         if after > latest:
             raise EventCursorError(
                 f"The cursor {after} is past task {task_id}'s latest event ({latest})."
             )
-        events = tuple(TaskEvent.from_dict(row.document) for row in rows)
+        earliest = 1 if stream is None else stream.earliest_retained_seq
+        if after < earliest - 1:
+            raise EventCursorExpiredError(
+                f"Task {task_id}'s events before {earliest} were pruned with its record; read "
+                f"on from {earliest - 1}.",
+                earliest_retained_seq=earliest,
+                host_instance_id=self._instance_id,
+            )
+        events = tuple(_stored_event(row, replies.get(row.event_id)) for row in rows)
+        ranges = _ranges(None if stream is None else stream.document.get("gaps"))
+        next_after = events[-1].seq if events else _past_gaps(after, ranges)
         return EventPage(
             task_id=task_id,
             host_instance_id=self._instance_id,
             events=events,
-            next_after=events[-1].seq if events else after,
-            earliest_retained_seq=1 if stream is None else stream.earliest_retained_seq,
+            next_after=next_after,
+            earliest_retained_seq=earliest,
             latest_seq=latest,
-            gaps=(),
+            gaps=_gaps_within(ranges, after, next_after),
             task_status=task.status,
             settled=task.is_settled,
             reports_state=_reports_state(task, stream),
