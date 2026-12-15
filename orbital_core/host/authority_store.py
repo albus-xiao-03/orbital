@@ -18,7 +18,9 @@ path that stores a task stores the lifecycle events it implies with it; and
 :meth:`AuthorityStore.after_commit` runs a callback once the transaction has committed, since a
 reader woken earlier could not yet see what it waits for. A task's questions and the replies to
 them (R2 section 6.3) are rows of their own beside its events, keyed by the question's event id
-and by the reply id; a reply's receipt is its row's document.
+and by the reply id; a reply's receipt is its row's document. A settled task's outcome is frozen
+(R2 section 6.5): :meth:`AuthorityStore.put_task` refuses a record that would change it
+(:data:`FROZEN_AT_SETTLEMENT`), except R1a D15's tombstone.
 
 R2 section 6.6 (D16, D20). The store keeps the total of its events' logical bytes in
 ``store_meta`` (``event_bytes``): every accessor that stores, deletes, compacts or reduces an
@@ -96,7 +98,36 @@ class StorageUnavailableError(Exception):
 
 class StoreIntegrityError(Exception):
     """A write would break one of the store's own rules (a second open engagement, a reused
-    sequence number, ...); the transaction was rolled back."""
+    sequence number, a settled task's outcome changed, ...); the transaction was rolled back."""
+
+
+FROZEN_AT_SETTLEMENT = (
+    "status",
+    "response",
+    "error",
+    "outcome_class",
+    "executor_report",
+    "settled_at",
+    "response_pruned",
+)
+"""What a settled task's record keeps as it settled (R2 section 6.5; R1's meanings): only R1a
+D15's tombstone drops its response, once."""
+
+
+def _check_settled(previous: TaskRecord, task: TaskRecord) -> None:
+    """Refuse *task* when it changes what *previous* settled with (:data:`FROZEN_AT_SETTLEMENT`).
+    The tombstone of R1a D15 (``response_pruned`` set, the response dropped) is the one change
+    allowed; nothing ever sets ``response_pruned`` back."""
+    pruning = task.response_pruned and not previous.response_pruned
+    expected = previous.tombstone() if pruning else previous
+    changed = [
+        name for name in FROZEN_AT_SETTLEMENT if getattr(task, name) != getattr(expected, name)
+    ]
+    if changed:
+        raise StoreIntegrityError(
+            f"task {task.task_id} settled {previous.status.value}: its outcome is frozen at "
+            f"settlement (R2 section 6.5), and this write would change {', '.join(changed)}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1187,9 +1218,16 @@ class AuthorityStore:
         observer, when one is installed, is then called in the same transaction with the task's
         previous record (``None`` for a new task) and this one. A follow-up's ``follow_up_of``
         is written with the new task and never changed (R2 section 6.3); ``deferred_since`` is
-        the start of the task's deferral for capacity while it lasts (R2 section 6.6)."""
+        the start of the task's deferral for capacity while it lasts (R2 section 6.6). A
+        settled task's outcome is frozen (R2 section 6.5): a record that changes its
+        ``status``, ``response``, ``error``, ``outcome_class``, ``executor_report`` or
+        ``settled_at`` is refused with :class:`StoreIntegrityError` before anything is written,
+        whatever the worker reported; the one change allowed is R1a D15's tombstone, which
+        drops the response (:meth:`TaskRecord.tombstone`)."""
         observer = self._task_observer
-        previous = None if observer is None else self.task(task.task_id)
+        previous = self.task(task.task_id)
+        if previous is not None and previous.is_settled:
+            _check_settled(previous, task)
         self._execute(
             "INSERT INTO tasks (task_id, engagement_id, origin, payload_sha256, status, "
             "dispatch_state, accepted_at, settled_at, response_pruned, prompt, follow_up_of, "
