@@ -917,8 +917,9 @@ class SessionAuthority(TransitionCoordinator):
 
     def task_read(self, task_id: str) -> TaskRecord:
         """A task as a v2 read shows it (R2 sections 6.2 and 6.5): its stamped record with its
-        events summary and the executor's refusal count, read together, computed then and never
-        stored; or ``unknown_task``."""
+        events summary, the executor's refusal count, the worker's claims (``null`` for a task
+        never dispatched) and the discrepancy between a ``met`` claim and a failed or timed-out
+        outcome, read together, computed then and never stored; or ``unknown_task``."""
         with self._store.reading():
             return self._events.with_events(self.task(task_id))
 
@@ -5851,7 +5852,9 @@ class SessionAuthority(TransitionCoordinator):
         """Section 8.2 steps 5 and 7: R1's success rule on the final ``result``, which must
         report the target session, as the launcher states the outcome; the delivery as its
         record establishes it. The executor report and the worker skill's labels (R2 section
-        6.5) are written in the same transaction, and never changed afterwards."""
+        6.5) are written in the same transaction, and never changed afterwards: the store
+        refuses any later write that would change the settled outcome
+        (:meth:`AuthorityStore.put_task`), whatever the worker reported."""
         if outcome is None:
             # An ended dispatch without its outcome: the record is not intact, so the outcome
             # is unknown (section 8.6's last case), never ``not_started``.
