@@ -7,7 +7,7 @@ description: Coordinate work delegated from Codex to Claude Code through ORBITAL
 
 ORBITAL skill identity: revision `{{ORBITAL_SKILL_REVISION}}`, install id `{{ORBITAL_SKILL_INSTALL_ID}}`.
 
-With this skill you hand a task to Claude Code through ORBITAL: you write a brief, submit it once to the session the user selected, follow Claude's progress, answer its questions, and report what came back. For independent work, or to go back to an earlier session, you ask the user to decide a change of session first. `reference.md`, beside this file, maps every outcome of the commands below to your next action. Follow it. No outcome there makes you submit a brief or ask for a change of session: only the user's request does, once.
+With this skill you hand a task to Claude Code through ORBITAL: you write a brief, submit it once to the session the user selected, follow Claude's progress, answer its questions, and report what came back. For independent work, or to go back to an earlier session, you ask the user to decide a change of session first. After a disconnect, an interruption or a restart of ORBITAL's host service, the Recovery section says how to go on, and the Example section walks through one task from the user's request to its result. `reference.md`, beside this file, maps every outcome of the commands below to your next action. Follow it. No outcome there makes you submit a brief or ask for a change of session: only the user's request does, once.
 
 ## Activation
 
@@ -102,11 +102,13 @@ While Claude works on a task, follow its events: what Claude reports as it works
    orbital-bridge events TASK_ID --after NEXT_AFTER --follow --max-wait 25
    ```
 
-   NEXT_AFTER is 0 the first time. It prints a line of type `event` for each event it read, in order, then a last line of type `summary`: the task's `task_status`; whether it has `settled`; its `reports_state`, `pending` while the worker's reports may still arrive, then `complete` or `incomplete`; `next_after`; and `actionable`, the events that need you.
+   NEXT_AFTER is 0 the first time. It prints a line of type `event` for each event it read, in order, then a last line of type `summary`: the task's `task_status`; whether it has `settled`; its `reports_state`, `pending` while the worker's reports may still arrive, then `complete` or `incomplete`; `next_after`; `actionable`, the events that need you; `gaps`, ranges of the task's events that the host service no longer holds, which the Recovery section explains; and `host_instance_id`, which changes when the host service restarts.
 
 2. Tell the user what the events say, as they come: each `milestone` briefly, by its `activity`, `summary`, the paths `changed`, the `checks` with their outcomes and the `next` step; each `blocker` at once, with what blocks Claude (`blocked_by`) and its next step; each `question` at once, with what Claude asks (`question`), the answers it offers (`options`) and why it asks (`context`), then answer it as the Questions section says before you read on. Keep the task's `handoff` event for the result. ORBITAL's own events (`task_accepted`, `session_verified`, `skill_evidence`, `task_settled`) and the worker's `skill_loaded` need no word of their own: the result covers them.
 
    The events that follow a reply you sent need no word of their own either (`reply`, `reply_forwarded`, `reply_served`, `reply_acknowledged`, `reply_redelivery_refused`): its receipt covers them. Tell the user at once of a `reply_not_delivered`: that reply never reached Claude, for the `reason` it gives. A `reply_used` is Claude's own statement that it used a reply: tell it briefly, by its `summary`.
+
+   Tell the user at once of a `task_deferred` too: the task waits for capacity before it starts, by its `reason`: `report_capacity`, room for its reports beside the unfinished reports of the tasks in `waiting_on`; `store_physical`, room in the host service's store; `outbox_capacity`, room in the executor's outbox for its reports. It starts by itself once that capacity frees. A `deadline_reached` means that the task's deadline passed, not that the task has ended: tell the user briefly, and report no timeout before the task's `task_settled` and `termination` have come; if its events end without a `termination`, report the termination state its record shows. A `termination` says whether every process of the task has ended (its `state`): keep it for the result. An event whose `compacted` is true is a question or a reply that ORBITAL compacted to save room, once Claude's side had acknowledged the reply: its text fields are `null`, and it keeps its ids, its digest (`body_sha256`, `body_bytes`) and, for a reply, its receipt. What you sent is in this conversation.
 
 3. Look the outcome up in `reference.md`: a read that ended normally (exit 0) continues here. Run the command again, with the summary's `next_after` as NEXT_AFTER, while the task has not settled, while its `reports_state` is `pending`, or when the run printed an event: a run returns at once when nothing more will come. Otherwise the task's events have ended: read the task with `orbital-bridge task TASK_ID`, and look its outcome up in `reference.md`.
 
@@ -163,6 +165,7 @@ When the task has settled, and you have followed its events to their end as the 
 - the hand-off evidence, from the task's `handoff` event: its `summary`, the `files` that hold the result, and its `checks` with their outcomes. It is the worker's own account, not proof;
 - the worker's statement about the objective, that event's `objective`: `met`, `unmet` with its `reason`, or `not_stated`. Without a `handoff` event the worker made no statement: say so;
 - the checks still open: what the brief's acceptance evidence asks for that the response and the hand-off evidence do not show, and each `worker_skill` label (`installed`, `selected`, `invoked`) that is not `verified`, reported as it is, never as a pass;
+- the termination state, when it is not `verified`, from the task's `termination` event or its record's `termination`: `unverified` means that ORBITAL could not confirm that every process of the task has ended, and `pending` that some process of it may still run;
 - when the task's `reports_state` is `incomplete`, that some of the worker's reports may be missing.
 
 A run that `succeeded` with denials and without a `met` statement is an objective that may be unmet: report it as such. `succeeded` is Claude Code's own report that it finished, not proof that the work is done: judge the work by its acceptance evidence.
@@ -223,3 +226,102 @@ If the user tells you to drop a request that is still `pending` or `approved`, w
 ```
 orbital-bridge propose withdraw REQUEST_ID
 ```
+
+## Recovery
+
+A command can lose its connection to ORBITAL, your work can be interrupted, and ORBITAL's host service can restart. None of these ends a task, and none of them is a reason to submit anything again. After any of them:
+
+1. Keep what you were given: the task id, the last summary's `next_after`, and a reply's reply id. Never take new ones for the same work, and never write a new brief.
+2. Read the selection with `orbital-bridge selection` before any new work: it may have changed meanwhile.
+3. Go on where you were, as the section you were following says: read the task with `orbital-bridge task TASK_ID`; its events with `orbital-bridge events TASK_ID --after NEXT_AFTER --follow --max-wait 25`, from the last `next_after` you kept; a reply's receipt with `orbital-bridge receipt TASK_ID REPLY_ID --wait-for acknowledged`. Look each outcome up in `reference.md`.
+
+What the reads can show:
+
+- An unknown outcome (exit 4), or a task in `communication_error`, means that what happened is not known, not that it failed: report it as unknown.
+- A summary's `gaps` are ranges of the task's events that the host service no longer holds: removed under its storage limits, or with the task's record long after the task settled. When your cursor was in such a range, the read went on from the recovery cursor the host service named. Tell the user which events are missing, and never take a gap for nothing having happened.
+- A changed `host_instance_id`, from one summary to the next or in the note a read prints, means that the host service restarted. The task's events are kept, and the reads go on from the same cursor. A task that had not started yet when it restarted is closed `not_started` (`host_restarted`).
+- Summarize the task's evidence only once its `reports_state` is `complete`; when it is `incomplete`, report that some of the worker's reports may be missing.
+
+## Example
+
+One task, from the user's request to its result. The ids, the delimiters and the texts below are made up: yours are the ones your commands print, and the user's own words.
+
+The user writes, in an ordinary message: "Use the orbital-coordinator skill: have Claude make the date parser in /srv/app accept ISO week dates such as 2026-W50-3, on the branch main, without new dependencies. The tests must pass."
+
+1. Activation: the check prints the result `match`, and the selection names the session `b2d4f6a8-1c3e-4f5a-8b7c-9d0e1f2a3b4c` at revision 3, its working state `idle`. Tell the user both.
+
+2. Write the brief from the request, then get a delimiter and a task id for it:
+
+   ```
+   orbital-bridge delegate --print-delimiter
+   ```
+
+   It prints `{"delimiter": "ORBITAL_BRIEF_4f1c9e2a7b3d58e6a0c2f9b1d7e3a5c8", "task_id": "7f3e9a12-4c6b-4d8e-9a1f-2b5c7d9e0f13", "session_id": "b2d4f6a8-1c3e-4f5a-8b7c-9d0e1f2a3b4c", "revision": 3}`. Submit the brief once:
+
+   ```
+   orbital-bridge delegate --task-id 7f3e9a12-4c6b-4d8e-9a1f-2b5c7d9e0f13 --session b2d4f6a8-1c3e-4f5a-8b7c-9d0e1f2a3b4c --revision 3 --max-wait 0 --skill-revision {{ORBITAL_SKILL_REVISION}} --skill-install-id {{ORBITAL_SKILL_INSTALL_ID}} - --heredoc <<'ORBITAL_BRIEF_4f1c9e2a7b3d58e6a0c2f9b1d7e3a5c8'
+   Use the orbital:orbital-worker skill: this task is delegated to you through ORBITAL.
+
+   ## Requested outcome
+
+   The date parser accepts ISO week dates such as 2026-W50-3, and every form it accepts now.
+
+   ## Workspace
+
+   /srv/app, on the branch main: src/app/dates.py and tests/test_dates.py.
+
+   ## Constraints
+
+   No new dependency. The parser's public functions keep their signatures.
+
+   ## Acceptance evidence
+
+   `pytest -q tests/test_dates.py` passes, with tests for week dates.
+   ORBITAL_BRIEF_4f1c9e2a7b3d58e6a0c2f9b1d7e3a5c8
+   ```
+
+   Its first line is `{"task_id": "7f3e9a12-4c6b-4d8e-9a1f-2b5c7d9e0f13"}`, and it exits 6: Claude works on the task. Tell the user the task id.
+
+3. Follow the task:
+
+   ```
+   orbital-bridge events 7f3e9a12-4c6b-4d8e-9a1f-2b5c7d9e0f13 --after 0 --follow --max-wait 25
+   ```
+
+   It prints ORBITAL's first events and the worker's `skill_loaded`, which need no word of their own; a `milestone`, with the `activity` `tests` and the `summary` `Week-date tests written; three fail as expected.`; then a `question`, which needs you: `Should week 53 be accepted in a year that has only 52 weeks?`, with the `options` `reject it` and `read it as week 1 of the next year`. Its summary's `next_after` is 6. Tell the user of the milestone briefly, and of the question at once.
+
+4. The brief does not decide this, so ask the user, who answers: "Reject it." Get a delimiter and a reply id:
+
+   ```
+   orbital-bridge reply --print-delimiter
+   ```
+
+   It prints `{"delimiter": "ORBITAL_BRIEF_9d2b6f0a4e8c13b7f5a9d1c3e7b0f2a6", "reply_id": "a1c3e5f7-9b2d-4f6a-8c1e-3a5c7e9b1d3f"}`. Send the reply once, with the question's `event_id`:
+
+   ```
+   orbital-bridge reply 7f3e9a12-4c6b-4d8e-9a1f-2b5c7d9e0f13 --question e5a7c9b1-3d5f-4a7c-9e1b-3d5f7a9c1e3b --reply-id a1c3e5f7-9b2d-4f6a-8c1e-3a5c7e9b1d3f - --heredoc <<'ORBITAL_BRIEF_9d2b6f0a4e8c13b7f5a9d1c3e7b0f2a6'
+   Reject week 53 in a year that has only 52 weeks, with the parser's usual ValueError.
+   ORBITAL_BRIEF_9d2b6f0a4e8c13b7f5a9d1c3e7b0f2a6
+   ```
+
+   It exits 0: the host service holds the reply. Check that Claude's side received it:
+
+   ```
+   orbital-bridge receipt 7f3e9a12-4c6b-4d8e-9a1f-2b5c7d9e0f13 a1c3e5f7-9b2d-4f6a-8c1e-3a5c7e9b1d3f --wait-for acknowledged
+   ```
+
+   Its `level` is `acknowledged`: tell the user that Claude received the answer.
+
+5. Read on, each time from the last summary's `next_after`, until the task's events have ended:
+
+   ```
+   orbital-bridge events 7f3e9a12-4c6b-4d8e-9a1f-2b5c7d9e0f13 --after 6 --follow --max-wait 25
+   ```
+
+   The runs print the reply's own events, which its receipt covers; the worker's `reply_used`; its `handoff`, with a `summary`, the `files` `src/app/dates.py` and `tests/test_dates.py`, the check `pytest -q tests/test_dates.py` `passed`, and the `objective` `met`; then `task_settled`, and a `termination` whose `state` is `verified`. The last summary shows the task settled and its `reports_state` `complete`, and the run after it returns at once with no event. Read the task:
+
+   ```
+   orbital-bridge task 7f3e9a12-4c6b-4d8e-9a1f-2b5c7d9e0f13
+   ```
+
+   It exits 0: the task `succeeded`. Report it as the Result section says: Claude's response; the hand-off's summary, files and check, as the worker's own account; no denials; the worker's statement that the objective is met; and what is still open, such as a `worker_skill` label that is not `verified`. `succeeded` is Claude Code's own report, not proof that the tests pass.
