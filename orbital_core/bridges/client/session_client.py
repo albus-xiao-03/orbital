@@ -20,9 +20,9 @@ The methods never raise for task, request, reply or communication outcomes; they
 ``ValueError`` only for invalid arguments. A transient failure is retried with R1's backoff; a
 submission is resent unchanged, which is safe: the host answers an identical resubmission with
 the record it holds (``200``), and the same reply sent again with its receipt, whatever
-happened to the first copy. ``events`` and ``receipt`` are each one exchange, so that their
-callers pace their reads: ``follow_events`` and ``wait_receipt`` retry a transient failure each
-second.
+happened to the first copy. ``events`` and ``receipt`` are each one exchange (``events`` two
+after an expired cursor), so that their callers pace their reads: ``follow_events`` and
+``wait_receipt`` retry a transient failure each second.
 
 With a retry store (plan R2 section 6.7), a read that shows a task settled deletes the task's
 retry record ("settled and read"); ``delegate``'s own wait reads through :meth:`task` too.
@@ -34,7 +34,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from orbital_core.bridges.client.client_config import ClientConfig
@@ -57,6 +57,7 @@ from orbital_core.bridges.client.utils.session_client import (
     read_document,
     receipt_read,
     record_outcome,
+    recovery_cursor,
     reply_outcome,
     request_outcome,
 )
@@ -113,10 +114,14 @@ class EventFollow:
 
     * ``page``: the last page read, ``None`` when no read succeeded;
     * ``next_after``: the cursor to read on from;
-    * ``actionable``, ``gaps``: the actionable event ids and the gaps of every page read;
+    * ``actionable``, ``gaps``: the actionable event ids and the gaps of every page read (an
+      expired cursor's range among them, :meth:`SessionClient.events`);
     * ``error``: the failure that ended it, a refusal or the transient failure of its last read
       when its time ran out; ``None`` when it ended on its condition, on its stream's end or
-      on its time after a read.
+      on its time after a read;
+    * ``host_instances``: the host service's instances its reads met, in order: more than one
+      when the host restarted meanwhile, its events kept and the read gone on from its cursor
+      (plan R2 section 6.6).
     """
 
     task_id: str
@@ -125,6 +130,7 @@ class EventFollow:
     actionable: tuple[str, ...]
     gaps: tuple[tuple[int, int], ...]
     error: ErrorDetail | None
+    host_instances: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,7 +220,12 @@ class SessionClient:
 
     def task(self, task_id: str, *, max_wait_seconds: float = 0.0) -> TaskOutcome:
         """``GET /v2/tasks/<id>``, waiting up to *max_wait_seconds* for it to settle (``0``
-        reads once). Stopping waiting never cancels the task."""
+        reads once). Stopping waiting never cancels the task. A wait that ends while the task
+        is deferred for capacity, before its dispatch, returns its record as last read, which
+        shows the deferral (plan R2 section 6.6, D18), rather than ``wait_deadline_reached``.
+        A record read settled deletes the task's retry record, but for one closed
+        ``stale_selection``: the CLI marks that one, so that no resend sends the brief again
+        (plan R2 sections 6.6, 6.7)."""
         if not is_task_id(task_id):
             raise ValueError("task_id must be a canonical, lowercase UUID version 4")
         if (
@@ -247,13 +258,15 @@ class SessionClient:
                 if problem is not None:
                     return TaskOutcome(task_id, error=problem)
             outcome = record_outcome(task_id, *reply, GET_RECORD_STATUSES)
-            if outcome.record is not None and outcome.settled:
+            if outcome.record is not None and outcome.settled and not outcome.stale_selection:
                 self._forget(task_id)
             if outcome.settled or budget == 0:
                 return outcome
             last_running = utc_now_text()
             remaining = deadline - self._clock()
             if remaining <= 0:
+                if outcome.record is not None and outcome.record.deferred is not None:
+                    return outcome
                 return TaskOutcome.failure(
                     task_id,
                     ErrorCode.WAIT_DEADLINE_REACHED,
@@ -275,8 +288,15 @@ class SessionClient:
         actionable, the page is full or the settled task has nothing more to report.
 
         The wait goes in whole seconds, at most 25 (D7) and at most the request timeout less
-        :data:`EVENTS_TIMEOUT_MARGIN_SECONDS`. One exchange: a transient failure is returned,
-        not retried, since the caller paces its reads."""
+        :data:`EVENTS_TIMEOUT_MARGIN_SECONDS`. One exchange (two after an expired cursor,
+        below): a transient failure is returned, not retried, since the caller paces its reads.
+
+        A cursor whose events the host no longer holds (``410 cursor_expired``: the task's
+        record was reduced to its tombstone, and its events with it) is read again once, at
+        once, from the recovery cursor the answer names (``earliest_retained_seq`` - 1), and
+        the expired range, ``[after + 1, earliest_retained_seq - 1]``, comes first among that
+        page's ``gaps`` (plan R2 section 6.6: the client reads from there and reports the
+        gap). A second ``cursor_expired`` is returned as the error."""
         if not is_task_id(task_id):
             raise ValueError("task_id must be a canonical, lowercase UUID version 4")
         _check_cursor(after)
@@ -287,13 +307,40 @@ class SessionClient:
         ):
             raise ValueError(f"limit must be an integer from 1 to {MAX_PAGE_EVENTS}")
         whole = self._whole_wait(wait)
+        reply = self._read_events(task_id, after, limit, whole)
+        if isinstance(reply, ErrorDetail):
+            return reply
+        recovery = recovery_cursor(*reply, task_id)
+        if recovery is None:
+            return self._event_page(task_id, after, *reply)
+        if recovery <= after:
+            return ErrorDetail(
+                ErrorCode.INVALID_RESPONSE,
+                f"The bridge's cursor_expired names the recovery cursor {recovery}, not past "
+                f"the read of task {task_id} after {after}.",
+            )
+        reply = self._read_events(task_id, recovery, limit, whole)
+        if isinstance(reply, ErrorDetail):
+            return reply
+        page = self._event_page(task_id, recovery, *reply)
+        if isinstance(page, ErrorDetail):
+            return page
+        return replace(page, gaps=_merged([(after + 1, recovery), *page.gaps]))
+
+    def _read_events(
+        self, task_id: str, after: int, limit: int, whole: int
+    ) -> tuple[int, bytes] | ErrorDetail:
+        """One exchange of :meth:`events`: the read of *task_id*'s events after *after*."""
         path = join_path(V2_TASKS_PATH, task_id, TASK_EVENTS)
         query = f"?after={after}&limit={limit}&wait={whole}"
         # A deadline already reached: _exchange returns a transient failure as it is.
-        reply = self._exchange("GET", path + query, deadline=self._clock())
-        if isinstance(reply, ErrorDetail):
-            return reply
-        status, body = reply
+        return self._exchange("GET", path + query, deadline=self._clock())
+
+    def _event_page(
+        self, task_id: str, after: int, status: int, body: bytes
+    ) -> EventPage | ErrorDetail:
+        """The page of a **verified** answer to the read of *task_id*'s events after *after*,
+        checked against that read, or the answer's error."""
         if status == 404:
             problem = self.capabilities(EVENTS_V1)
             if problem is not None:
@@ -333,7 +380,11 @@ class SessionClient:
         Each read waits for what is left of the time, at most 25 s. A read that brings nothing,
         or fails, is not repeated within :data:`FOLLOW_PAUSE_SECONDS`. A transient failure (one
         R1 retries) is retried within the time; any other ends it at once. Stopping never
-        changes the task."""
+        changes the task.
+
+        A page from another host service instance than the last (``host_instance_id``) means
+        the host restarted: its events are kept, so the read goes on from its cursor, and the
+        result names each instance met (plan R2 section 6.6)."""
         if not is_task_id(task_id):
             raise ValueError("task_id must be a canonical, lowercase UUID version 4")
         _check_cursor(after)
@@ -342,6 +393,7 @@ class SessionClient:
         last: EventPage | None = None
         actionable: list[str] = []
         gaps: list[tuple[int, int]] = []
+        instances: list[str] = []
         error: ErrorDetail | None = None
         while True:
             began = self._clock()
@@ -357,6 +409,8 @@ class SessionClient:
                 error = None
                 last = found
                 cursor = found.next_after
+                if not instances or instances[-1] != found.host_instance_id:
+                    instances.append(found.host_instance_id)
                 actionable.extend(found.actionable)
                 gaps.extend(found.gaps)
                 brought = bool(found.events)
@@ -377,6 +431,7 @@ class SessionClient:
             actionable=tuple(actionable),
             gaps=_merged(gaps),
             error=error,
+            host_instances=tuple(instances),
         )
 
     def reply(self, task_id: str, request: ReplyRequest) -> ReplyOutcome:
