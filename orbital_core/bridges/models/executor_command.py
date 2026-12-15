@@ -1,10 +1,12 @@
-"""Commands the host sends to the executor on ``/x1/`` (R1a section 7.4), and R2's
-``deliver_reply`` payload (R2 section 7.2)."""
+"""Commands the host sends to the executor on ``/x1/`` (R1a section 7.4), and R2's payloads:
+``deliver_reply``'s, and the capacity reservation that ``reserve_capacity`` and
+``cancel_reservation`` carry, with the executor's record of it (R2 sections 6.6 and 7.2)."""
 
 from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, ClassVar, Self
 
@@ -14,6 +16,7 @@ from orbital_core.bridges.models.task_event import check_event_id
 from orbital_core.bridges.models.utils import (
     check_non_negative_int,
     check_uuid,
+    format_time,
     is_epoch,
     is_sha256,
     is_task_id,
@@ -21,6 +24,7 @@ from orbital_core.bridges.models.utils import (
     read_int,
     read_object,
     read_str,
+    read_time,
     read_uuid,
     require_exact_keys,
     require_object,
@@ -28,7 +32,9 @@ from orbital_core.bridges.models.utils import (
 
 
 class ExecutorCommandKind(StrEnum):
-    """The executor's commands, idempotent by command id; R2 adds ``deliver_reply``.
+    """The executor's commands, idempotent by command id; R2 adds ``deliver_reply``,
+    ``reserve_capacity`` and ``cancel_reservation`` (sections 6.6 and 7.2), the last two also
+    idempotent by their reservation id.
 
     ``deadline_prepare`` and ``deadline_commit`` are the host's copies of an extension's two
     messages (section 6.6, D30: "the host sends the same over the executor link"), idempotent
@@ -41,6 +47,8 @@ class ExecutorCommandKind(StrEnum):
     DEADLINE_PREPARE = "deadline_prepare"
     DEADLINE_COMMIT = "deadline_commit"
     DELIVER_REPLY = "deliver_reply"
+    RESERVE_CAPACITY = "reserve_capacity"
+    CANCEL_RESERVATION = "cancel_reservation"
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,3 +235,182 @@ class DeliverReply:
         if payload.digest != (document["body_sha256"], document["body_bytes"]):
             raise ValueError(f"{what}: the body is not the one recorded")
         return payload
+
+
+EXECUTOR_RESERVATIONS_PATH = "/x1/reservations"
+"""The executor's record of a reservation, ``GET /x1/reservations/<reservation_id>`` (R2
+sections 6.6 and 7.2): ``{"boot_ns", "reservation", "outbox_free"}``, the reservation ``null``
+when the executor stores none by that id."""
+
+
+class ReservationState(StrEnum):
+    """An executor reservation's state (R2 sections 6.6 and 7.2, D18).
+
+    * ``granted``: the reserve fitted the outbox, and the reservation was persisted before the
+      answer;
+    * ``bound``: ``open_tools`` named it for its dispatch; it stays held until the task's stream
+      is delivered;
+    * ``released``: the host's state read has passed the task's final notice, so the stream is
+      delivered and its reserve is free again;
+    * ``cancelled``: ``cancel_reservation`` cancelled it, or recorded it cancelled before any
+      grant (a tombstone), so a later ``reserve_capacity`` for it is refused by its id.
+
+    Only ``granted`` and ``bound`` hold outbox capacity."""
+
+    GRANTED = "granted"
+    BOUND = "bound"
+    RELEASED = "released"
+    CANCELLED = "cancelled"
+
+    @property
+    def holds_capacity(self) -> bool:
+        """Whether a reservation in this state holds its reserve."""
+        return self in (ReservationState.GRANTED, ReservationState.BOUND)
+
+
+class ReservationRefusal(StrEnum):
+    """Why the executor refused ``reserve_capacity``, ``cancel_reservation`` or the reservation
+    ``open_tools`` names (R2 sections 6.6 and 7.2): the reason of its ``refused`` receipt.
+
+    * ``outbox_capacity``: the reserve does not fit beside the progress share and the live
+      reservations; nothing is stored, so the same reservation may be asked for again;
+    * ``reservation_cancelled``: the reservation was cancelled, and is never granted after that;
+    * ``reservation_conflict``: the reservation id is stored with other bound fields;
+    * ``reservation_bound``: a cancellation of a reservation its dispatch has bound: it stays
+      held until its stream is delivered;
+    * ``reservation_missing``: ``open_tools`` names no granted reservation of its task and
+      dispatch.
+    """
+
+    OUTBOX_CAPACITY = "outbox_capacity"
+    RESERVATION_CANCELLED = "reservation_cancelled"
+    RESERVATION_CONFLICT = "reservation_conflict"
+    RESERVATION_BOUND = "reservation_bound"
+    RESERVATION_MISSING = "reservation_missing"
+
+
+@dataclass(frozen=True, slots=True)
+class CapacityReservation:
+    """A reservation's bound fields (R2 sections 6.6 and 7.2, D18), the payload of both
+    ``reserve_capacity`` and ``cancel_reservation``.
+
+    The executor's reservation of a task's control reserve is bound to the engagement, the
+    task, the dispatch attempt (the dispatch id the host's commitment will use), the host's
+    authorization epoch and the reserve's size (``bytes`` on the wire). It is idempotent by its
+    id: a request naming the id with other fields is a conflict, never a match. A cancellation
+    carries the same fields, so a reservation cancelled before its grant arrived is stored
+    whole."""
+
+    reservation_id: str
+    engagement_id: str
+    task_id: str
+    dispatch_attempt: str
+    authority_epoch: str
+    size: int
+
+    KEYS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "reservation_id",
+            "engagement_id",
+            "task_id",
+            "dispatch_attempt",
+            "authority_epoch",
+            "bytes",
+        }
+    )
+
+    def __post_init__(self) -> None:
+        what = "reservation"
+        check_uuid(self.reservation_id, f"{what}.reservation_id")
+        check_uuid(self.engagement_id, f"{what}.engagement_id")
+        check_uuid(self.task_id, f"{what}.task_id")
+        check_uuid(self.dispatch_attempt, f"{what}.dispatch_attempt")
+        if not is_epoch(self.authority_epoch):
+            raise ValueError(f"{what}.authority_epoch must be an authorization epoch")
+        size = self.size
+        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+            raise ValueError(f"{what}.bytes must be a positive integer")
+
+    def to_dict(self) -> dict[str, Any]:
+        """The payload as sent."""
+        return {
+            "reservation_id": self.reservation_id,
+            "engagement_id": self.engagement_id,
+            "task_id": self.task_id,
+            "dispatch_attempt": self.dispatch_attempt,
+            "authority_epoch": self.authority_epoch,
+            "bytes": self.size,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object, what: str = "reservation") -> Self:
+        """Strictly parse the payload."""
+        document = require_object(value, what)
+        require_exact_keys(document, cls.KEYS, what)
+        return cls(
+            reservation_id=read_uuid(document, "reservation_id", what),
+            engagement_id=read_uuid(document, "engagement_id", what),
+            task_id=read_uuid(document, "task_id", what),
+            dispatch_attempt=read_uuid(document, "dispatch_attempt", what),
+            authority_epoch=read_str(document, "authority_epoch", what),
+            size=read_int(document, "bytes", what),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutorReservation:
+    """The executor's record of a reservation (R2 section 7.2): its bound fields, its state, the
+    dispatch that bound it, and its times. It is ``GET /x1/reservations/<id>``'s answer and the
+    detail of a reservation command's receipt. A bound or released reservation names its
+    dispatch, which is its dispatch attempt; a granted or cancelled one names none."""
+
+    reservation: CapacityReservation
+    state: ReservationState
+    dispatch_id: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    KEYS: ClassVar[frozenset[str]] = frozenset(
+        {"reservation", "state", "dispatch_id", "created_at", "updated_at"}
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reservation, CapacityReservation):
+            raise ValueError("reservation must be a CapacityReservation")
+        if not isinstance(self.state, ReservationState):
+            raise ValueError("state must be a ReservationState")
+        if self.state in (ReservationState.BOUND, ReservationState.RELEASED):
+            if self.dispatch_id != self.reservation.dispatch_attempt:
+                raise ValueError("a bound reservation names its dispatch attempt as its dispatch")
+        elif self.dispatch_id is not None:
+            raise ValueError("only a bound or released reservation names a dispatch")
+        if self.updated_at < self.created_at:
+            raise ValueError("a reservation is not updated before it was created")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Wire form."""
+        return {
+            "reservation": self.reservation.to_dict(),
+            "state": self.state.value,
+            "dispatch_id": self.dispatch_id,
+            "created_at": format_time(self.created_at),
+            "updated_at": format_time(self.updated_at),
+        }
+
+    @classmethod
+    def from_dict(cls, value: object, what: str = "executor_reservation") -> Self:
+        """Strictly parse the wire form."""
+        document = require_object(value, what)
+        require_exact_keys(document, cls.KEYS, what)
+        dispatch_id = document["dispatch_id"]
+        if dispatch_id is not None:
+            dispatch_id = read_uuid(document, "dispatch_id", what)
+        return cls(
+            CapacityReservation.from_dict(
+                read_object(document, "reservation", what), f"{what}.reservation"
+            ),
+            read_enum(document, "state", ReservationState, what),
+            dispatch_id,
+            read_time(document, "created_at", what),
+            read_time(document, "updated_at", what),
+        )
