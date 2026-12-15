@@ -8,7 +8,8 @@ commands. Its window goes ``open`` → ``closing`` → ``closed``:
 * **open:** reports are admitted, each taking a drain ticket;
 * **closing:** the reporting cutoff has passed: the root ended (the launcher's
   ``root_ended``, or the host's ``close_tools``), the effective deadline was reached, or
-  the time bound was lost. New reports are refused (``capability_expired``). Tickets
+  the time bound was lost (the dispatch's tools frozen for it, or no bound for longer
+  than m: R1a section 6.6). New reports are refused (``capability_expired``). Tickets
   already taken have :data:`DRAIN_SECONDS` to be stored;
 * **closed:** the drain has ended. The final notice is written: each class's last
   ``executor_seq`` and the ``cut_off`` count (section 6.2 step 4).
@@ -21,7 +22,9 @@ commits after the final notice.
 The executor's supervisor closes windows (:meth:`CapabilityRegistry.close`) and judges
 the deadline. Its cutoff hook is also asked at each admission instant, outside this
 registry's lock, so a report is never admitted past the deadline between two rounds of
-its watch.
+its watch, nor while the deadline cannot be judged: a time bound that is gone but not
+yet lost (:class:`TimeBoundUnavailableError`) closes nothing, since the host's next
+exchange may restore it, and what needed the judgment is refused for now or waits.
 
 Each report on the worker socket is judged in this order; the methods name the steps:
 
@@ -34,12 +37,15 @@ Each report on the worker socket is judged in this order; the methods name the s
    whatever the window and the speaker, since a retry creates nothing; stored with other
    content or for another task, ``409 event_id_conflict``;
 5. the window: the cutoff hook first, then the window must be ``open``, else
-   ``401 capability_expired``, counted late as well. It comes before the speaker, so a
+   ``401 capability_expired``, counted late as well; while the hook cannot judge the
+   deadline, ``503 time_bound_unavailable``, the window left open, and the same request
+   may be sent again. It comes before the speaker, so a
    report from a process the root left behind (section 6.2, "Slot release"), which no
    anchor names once its command ended, is refused as late, not as another dispatch's;
 6. the speaker: no anchor, or an anchor of another dispatch: ``403 wrong_turn``;
 7. admitted, at the admission instant (the request complete, its speaker attributed): the
-   cutoff hook again, then a drain ticket, which only an ``open`` window gives (else
+   cutoff hook again (``503 time_bound_unavailable`` as at step 5), then a drain ticket,
+   which only an ``open`` window gives (else
    ``capability_expired``, counted late); then the report is validated: its kind and
    payload (``400``), its size (``413``), the rate, the quotas and the control reserve's
    part (``429``);
@@ -67,6 +73,16 @@ Questions and replies (sections 6.3, 6.6, 7.2, 7.3):
 The document also keeps the store identity (``instance_id``) and the executor's epoch at
 issue, which make the store's history since the task's ``open_tools`` continuous, the
 questions asked, and the questions and replies holding a share.
+
+Capacity reservations (sections 6.6, 7.2; D18): before a reporting task's dispatch, the host
+reserves its control reserve in the outbox (``reserve_capacity``), and it cancels a
+reservation its task will not use (``cancel_reservation``). Each is judged and stored in one
+transaction before its answer; a refusal stores nothing. The outbox's free capacity is its
+limit less the progress share and each live reservation's reserve
+(:meth:`CapabilityRegistry.outbox_free`). ``open_tools`` binds the reservation to its dispatch
+in the transaction that issues the capability, so a bound reservation always has a window
+whose final notice ends its stream; once the host's control cursor has passed that notice's
+sequence, the reservation is released (:meth:`CapabilityRegistry.release_delivered`).
 """
 
 from __future__ import annotations
@@ -75,7 +91,8 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
 from typing import Any, Self
@@ -83,7 +100,14 @@ from typing import Any, Self
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.event_class import EventClass, ReservePart
 from orbital_core.bridges.models.event_kind import EventKind
-from orbital_core.bridges.models.executor_command import DeliverReply, DeliveryRefusal
+from orbital_core.bridges.models.executor_command import (
+    CapacityReservation,
+    DeliverReply,
+    DeliveryRefusal,
+    ExecutorReservation,
+    ReservationRefusal,
+    ReservationState,
+)
 from orbital_core.bridges.models.launcher_command import ReceiptState
 from orbital_core.bridges.models.reply_receipt import REPLY_EVENT_LIMIT, ReplyAck, ReplyFetch
 from orbital_core.bridges.models.task_event import (
@@ -106,6 +130,7 @@ from orbital_core.bridges.reports.report_outbox import (
     ReportConflictError,
     ReportOutbox,
     ReportStoreError,
+    ReservationStore,
     StoredReply,
     StoredReport,
 )
@@ -180,6 +205,13 @@ class CloseReason(StrEnum):
     CLOSED = "closed"
     TIME_BOUND_LOST = "time_bound_lost"
     EXECUTOR_RESTARTED = "executor_restarted"
+
+
+class TimeBoundUnavailableError(Exception):
+    """The cutoff hook cannot judge the deadline now: the executor's time bound is gone but
+    not yet lost, so the host's next measured exchange may still restore it (R1a section
+    6.6). The window stays as it is; what needed the judgment is refused for now
+    (``time_bound_unavailable``), or waits."""
 
 
 class _TicketState(Enum):
@@ -264,6 +296,36 @@ class Delivery:
         return cls(ReceiptState.REFUSED, reason, dict(detail or {}))
 
 
+@dataclass(frozen=True, slots=True)
+class ReservationOutcome:
+    """The executor's answer to ``reserve_capacity`` or ``cancel_reservation`` (sections 6.6,
+    7.2): ``applied`` with the reservation as stored, or ``refused`` with its
+    :class:`ReservationRefusal` and what it found."""
+
+    state: ReceiptState
+    reason: ReservationRefusal | None = None
+    detail: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def applied(cls, reservation: ExecutorReservation) -> Self:
+        return cls(ReceiptState.APPLIED, None, {"reservation": reservation.to_dict()})
+
+    @classmethod
+    def refused(cls, reason: ReservationRefusal, detail: Mapping[str, Any]) -> Self:
+        return cls(ReceiptState.REFUSED, reason, dict(detail))
+
+
+def _bindable(stored: ExecutorReservation | None, task_id: str, dispatch_id: str) -> bool:
+    """Whether ``open_tools`` of *dispatch_id* for *task_id* may bind *stored*: granted to the
+    task, for this very dispatch attempt."""
+    return (
+        stored is not None
+        and stored.state is ReservationState.GRANTED
+        and stored.reservation.task_id == task_id
+        and stored.reservation.dispatch_attempt == dispatch_id
+    )
+
+
 def _receipt(event_id: str, executor_seq: int) -> dict[str, Any]:
     return {"event_id": event_id, "received": True, "executor_seq": executor_seq}
 
@@ -341,10 +403,10 @@ def _same_content(stored: StoredReport, request: ReportRequest) -> bool:
 
 
 class CapabilityRegistry:
-    """Capabilities, windows and admission over a :class:`ReportOutbox`, and the replies
-    beside it. *instance_id* and *epoch* are the executor's store identity and epoch, which
-    each capability records at issue. Thread-safe; call :meth:`startup` once before serving,
-    then :meth:`start` the drain thread."""
+    """Capabilities, windows and admission over a :class:`ReportOutbox`, and the replies and
+    capacity reservations beside it. *instance_id* and *epoch* are the executor's store
+    identity and epoch, which each capability records at issue. Thread-safe; call
+    :meth:`startup` once before serving, then :meth:`start` the drain thread."""
 
     def __init__(
         self,
@@ -360,6 +422,7 @@ class CapabilityRegistry:
     ) -> None:
         self._outbox = outbox
         self._replies = ReplyStore(outbox, clock=monotonic)
+        self._reservations = ReservationStore(outbox.store)
         self._instance_id = instance_id
         self._epoch = epoch
         self._cutoff = cutoff
@@ -412,10 +475,20 @@ class CapabilityRegistry:
 
     # --- capabilities -----------------------------------------------------------------
 
-    def issue(self, dispatch_id: str, task_id: str) -> str | None:
+    def issue(
+        self,
+        dispatch_id: str,
+        task_id: str,
+        *,
+        reservation_id: str | None = None,
+        command_id: str | None = None,
+    ) -> str | None:
         """The dispatch's capability, issued and persisted on first call (before
-        ``open_tools`` is receipted). ``None`` when an earlier executor process issued it:
-        that token is gone and its window was closed at startup."""
+        ``open_tools`` is receipted), with the capacity reservation *reservation_id* bound to
+        the dispatch in the same transaction, by the ``open_tools`` command *command_id*
+        (section 6.6). ``None`` when an earlier executor process issued it: that token is
+        gone and its window was closed at startup. :class:`ReportConflictError` when the
+        reservation is not granted to the task for this dispatch: then nothing is issued."""
         with self._issuing:
             with self._lock:
                 existing = self._by_dispatch.get(dispatch_id)
@@ -447,6 +520,8 @@ class CapabilityRegistry:
                         ),
                     ),
                 )
+                if reservation_id is not None:
+                    self._bind(reservation_id, dispatch_id, task_id, command_id, opened_at)
             capability = Capability(dispatch_id, task_id, digest, CapabilityState.OPEN, token)
             with self._lock:
                 self._by_dispatch[dispatch_id] = capability
@@ -594,8 +669,12 @@ class CapabilityRegistry:
     ) -> tuple[Ticket, datetime] | Admission:
         """Steps 5 to 7: the window (the cutoff hook first), the speaker, then, at the
         admission instant, the cutoff hook again and a drain ticket, which only an open
-        window gives. The ticket and the admission instant, or the refusal."""
-        self._judge_cutoff(capability)
+        window gives. The ticket and the admission instant, or the refusal: while the hook
+        cannot judge the deadline, ``time_bound_unavailable`` (:meth:`_unjudged`)."""
+        try:
+            self._judge_cutoff(capability)
+        except TimeBoundUnavailableError:
+            return self._unjudged(capability)
         if self.state(capability) is not CapabilityState.OPEN:
             return self._refuse(
                 capability,
@@ -609,7 +688,10 @@ class CapabilityRegistry:
                 ErrorCode.WRONG_TURN,
                 "the speaker is not a command of the capability's dispatch",
             )
-        self._judge_cutoff(capability)
+        try:
+            self._judge_cutoff(capability)
+        except TimeBoundUnavailableError:
+            return self._unjudged(capability)
         admitted_at = self._now()
         ticket = self._admit(capability)
         if ticket is None:
@@ -625,12 +707,24 @@ class CapabilityRegistry:
         """Steps 5 and 7: the cutoff hook (the effective deadline reached, or the time
         bound lost, closes the window), before the window is judged and again at the
         admission instant. Called outside this registry's lock: the hook takes the
-        supervisor's."""
+        supervisor's. The hook's :class:`TimeBoundUnavailableError` passes through, nothing
+        closed."""
         if self._cutoff is None or self.state(capability) is not CapabilityState.OPEN:
             return
         reason = self._cutoff(capability.dispatch_id)
         if reason is not None:
             self.close(capability.dispatch_id, reason)
+
+    def _unjudged(self, capability: Capability) -> Admission:
+        """A request whose window the cutoff hook cannot judge now (the time bound gone,
+        not yet lost): refused and counted, not late, the window left open; the same request
+        may be sent again."""
+        return self._refuse(
+            capability,
+            ErrorCode.TIME_BOUND_UNAVAILABLE,
+            "the executor has no time bound now, so the reporting cutoff cannot be judged; "
+            "send it again",
+        )
 
     def _retry(
         self, capability: Capability, stored: StoredReport, request: ReportRequest
@@ -857,7 +951,9 @@ class CapabilityRegistry:
         5. otherwise admission has closed: ``admission_closed``, and ``reply_not_delivered``
            written: the reply was never stored and never can be.
 
-        Raises :class:`ReportStoreError` when the record fails: then nothing was applied."""
+        Raises :class:`ReportStoreError` when the record fails, and
+        :class:`TimeBoundUnavailableError` while the window is open but its cutoff cannot be
+        judged (the time bound gone, not yet lost): then nothing was applied."""
         sha256, size = reply.digest
         bound = (
             reply.engagement_id,
@@ -1043,8 +1139,11 @@ class CapabilityRegistry:
                 self._settle(holding)
 
     def _open(self, capability: Capability) -> bool:
-        """Whether the window is still open, the cutoff hook asked first (outside the lock)."""
-        self._judge_cutoff(capability)
+        """Whether the window is still open, the cutoff hook asked first (outside the lock).
+        While the hook cannot judge the deadline, the window is as it was: a waiting fetch
+        goes on waiting, and the hook is asked again at its next check."""
+        with suppress(TimeBoundUnavailableError):
+            self._judge_cutoff(capability)
         return self.state(capability) is CapabilityState.OPEN
 
     def _serve(self, ticket: Ticket, reply_id: str) -> StoredReply:
@@ -1132,6 +1231,175 @@ class CapabilityRegistry:
                     raise _CutOffError
                 return Admission(202, receipt=_acknowledgement(acknowledged))
         return self._refuse_admitted(ticket, *refusal, cut_off=_REQUEST_CUT_OFF)
+
+    # --- capacity reservations (sections 6.6, 7.2; D18) ------------------------------
+
+    @property
+    def reservations(self) -> ReservationStore:
+        """The executor's reservations, for their reads (``GET /x1/reservations/<id>``)."""
+        return self._reservations
+
+    def outbox_free(self) -> int:
+        """The outbox's free capacity (section 6.6): its limit less the progress share and the
+        reserve of each live reservation (``granted``, ``bound``). Each is counted at its
+        recorded ``bytes``, and at least at this executor's own control reserve, which its
+        task's part quotas let it write; never below zero."""
+        held = self._reservations.live_bytes(self._bounds.control_reserve)
+        return max(0, self._bounds.outbox_limit - OUTBOX_PROGRESS_SHARE - held)
+
+    def reserve(self, command_id: str, reservation: CapacityReservation) -> ReservationOutcome:
+        """``reserve_capacity`` (sections 6.6, 7.2), judged and stored in one transaction, in
+        order:
+
+        1. the reservation id stored with other bound fields: ``reservation_conflict``;
+        2. stored ``cancelled``: ``reservation_cancelled``, since a cancelled reservation is
+           never granted;
+        3. stored otherwise: ``applied`` with the reservation as stored, the same grant (a
+           ``bound`` or ``released`` one says how far its dispatch went);
+        4. its reserve (its ``bytes``, at least this executor's control reserve) fits the free
+           capacity: stored ``granted`` by *command_id*, and ``applied``;
+        5. otherwise ``outbox_capacity``, with the free capacity and the reserve needed;
+           nothing is stored, so the same reservation may be asked for again.
+
+        Raises :class:`ReportStoreError` when the record fails: then nothing was stored."""
+        needed = max(reservation.size, self._bounds.control_reserve)
+        now = self._now()
+        with self._store.transaction():
+            stored = self._reservations.find(reservation.reservation_id)
+            if stored is not None:
+                if stored.reservation != reservation:
+                    return ReservationOutcome.refused(
+                        ReservationRefusal.RESERVATION_CONFLICT, {"reservation": stored.to_dict()}
+                    )
+                if stored.state is ReservationState.CANCELLED:
+                    return ReservationOutcome.refused(
+                        ReservationRefusal.RESERVATION_CANCELLED,
+                        {"reservation": stored.to_dict()},
+                    )
+                return ReservationOutcome.applied(stored)
+            free = self.outbox_free()
+            if needed > free:
+                return ReservationOutcome.refused(
+                    ReservationRefusal.OUTBOX_CAPACITY, {"outbox_free": free, "needed": needed}
+                )
+            granted = ExecutorReservation(reservation, ReservationState.GRANTED, None, now, now)
+            self._reservations.insert(granted, command_id)
+        return ReservationOutcome.applied(granted)
+
+    def cancel_reservation(
+        self, command_id: str, reservation: CapacityReservation
+    ) -> ReservationOutcome:
+        """``cancel_reservation`` (sections 6.6, 7.2), judged and stored in one transaction, in
+        order:
+
+        1. not stored: stored ``cancelled`` by *command_id* (a tombstone), so a
+           ``reserve_capacity`` arriving later is refused; ``applied``;
+        2. stored with other bound fields: ``reservation_conflict``;
+        3. stored ``bound``: ``reservation_bound``, since its dispatch opened: it stays held
+           until its task's stream is delivered;
+        4. stored ``granted``: now ``cancelled`` by *command_id*, its reserve free again;
+           ``applied``;
+        5. stored ``cancelled`` or ``released``: ``applied``, as it is.
+
+        Raises :class:`ReportStoreError` when the record fails: then nothing was stored."""
+        now = self._now()
+        with self._store.transaction():
+            stored = self._reservations.find(reservation.reservation_id)
+            if stored is None:
+                tombstone = ExecutorReservation(
+                    reservation, ReservationState.CANCELLED, None, now, now
+                )
+                self._reservations.insert(tombstone, command_id)
+                return ReservationOutcome.applied(tombstone)
+            if stored.reservation != reservation:
+                return ReservationOutcome.refused(
+                    ReservationRefusal.RESERVATION_CONFLICT, {"reservation": stored.to_dict()}
+                )
+            if stored.state is ReservationState.BOUND:
+                return ReservationOutcome.refused(
+                    ReservationRefusal.RESERVATION_BOUND, {"reservation": stored.to_dict()}
+                )
+            if stored.state is not ReservationState.GRANTED:
+                return ReservationOutcome.applied(stored)
+            cancelled = replace(
+                stored, state=ReservationState.CANCELLED, updated_at=max(now, stored.updated_at)
+            )
+            self._reservations.change(cancelled, command_id)
+        return ReservationOutcome.applied(cancelled)
+
+    def bindable(
+        self, reservation_id: str, task_id: str, dispatch_id: str
+    ) -> tuple[bool, ExecutorReservation | None]:
+        """Whether ``open_tools`` of *dispatch_id* for *task_id* may bind the reservation
+        (section 7.2): granted to the task, its dispatch attempt this very dispatch; and the
+        reservation as stored, ``None`` when unknown."""
+        stored = self._reservations.find(reservation_id)
+        return _bindable(stored, task_id, dispatch_id), stored
+
+    def _bind(
+        self,
+        reservation_id: str,
+        dispatch_id: str,
+        task_id: str,
+        command_id: str | None,
+        at: datetime,
+    ) -> None:
+        """In the capability's transaction: the reservation bound to its dispatch."""
+        stored = self._reservations.find(reservation_id)
+        if stored is None or not _bindable(stored, task_id, dispatch_id):
+            raise ReportConflictError(
+                f"reservation {reservation_id} is not granted to dispatch {dispatch_id}"
+            )
+        self._reservations.change(
+            replace(
+                stored,
+                state=ReservationState.BOUND,
+                dispatch_id=dispatch_id,
+                updated_at=max(at, stored.updated_at),
+            ),
+            command_id,
+        )
+
+    def release_delivered(self, after: int) -> list[str]:
+        """Release each bound reservation whose stream the host has read (section 6.6): its
+        dispatch's window closed with its final notice, and the host's control cursor
+        *after* at or past the notice's control sequence, so every control event of the
+        task is ingested and the notice is served with this read. Persisted before the read
+        answers; returns the reservation ids released."""
+        rows = self._store.query(
+            "SELECT r.reservation_id, c.document FROM reservations r "
+            "JOIN capabilities c ON c.dispatch_id = r.dispatch_attempt "
+            "WHERE r.state = ? AND c.state = 'closed'",
+            (ReservationState.BOUND.value,),
+        )
+        due: list[str] = []
+        for reservation_id, text in rows:
+            try:
+                document = decode_canonical_json(str(text).encode("utf-8"), "a capability")
+                control_seq = int(document["final"]["control_seq"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ReportStoreError(f"a closed capability cannot be read ({exc})") from None
+            if control_seq <= after:
+                due.append(str(reservation_id))
+        if not due:
+            return []
+        released: list[str] = []
+        now = self._now()
+        with self._store.transaction():
+            for reservation_id in due:
+                stored = self._reservations.find(reservation_id)
+                if stored is None or stored.state is not ReservationState.BOUND:
+                    continue  # released meanwhile by another read
+                self._reservations.change(
+                    replace(
+                        stored,
+                        state=ReservationState.RELEASED,
+                        updated_at=max(now, stored.updated_at),
+                    ),
+                    None,
+                )
+                released.append(reservation_id)
+        return released
 
     # --- tickets ----------------------------------------------------------------------
 
@@ -1225,7 +1493,10 @@ class CapabilityRegistry:
         reason: CloseReason,
         closed_at: datetime,
     ) -> None:
-        """Write the window closed with its final notice (section 6.2 step 4)."""
+        """Write the window closed with its final notice (section 6.2 step 4). Once the write
+        commits, a control read waiting meanwhile answers (:meth:`ReportOutbox.notice`): the
+        host's cursor may be past the notice's control sequence already, and its next read
+        then releases the window's reservation (section 6.6) without waiting for an event."""
         document["final"] = {
             "control_seq": document["last_seq"]["control"],
             "progress_seq": document["last_seq"]["progress"],
@@ -1239,6 +1510,7 @@ class CapabilityRegistry:
                 "WHERE dispatch_id = ?",
                 (format_time(closed_at), self._text(document), dispatch_id),
             )
+            self._store.after_commit(self._outbox.notice)
 
     # --- the capability document ------------------------------------------------------
 
