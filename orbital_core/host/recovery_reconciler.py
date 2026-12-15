@@ -433,7 +433,7 @@ class ReconcilingAuthority(SessionAuthority):
             "gate_refused", since=self._started_at
         )
         summary["launcher"]["store"] = self._launcher.store_condition
-        summary["host"] = {"store": self._store.condition()}
+        summary.setdefault("host", {})["store"] = self._store.condition()
         return summary
 
     def _executor_summary(self) -> dict[str, Any]:
