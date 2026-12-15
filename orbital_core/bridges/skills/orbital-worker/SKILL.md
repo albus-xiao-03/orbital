@@ -93,7 +93,7 @@ When the work is done, or cannot go further, send one hand-off before your final
 orbital-report handoff --summary SUMMARY --file PATH --check NAME=OUTCOME --objective-met
 ```
 
-Summarize what you did; name the files that hold the result, one `--file` for each, and the checks you ran with their outcomes, one `--check` for each. Then state the objective: `--objective-met` only when the brief's requested outcome is achieved and its acceptance evidence shows it; otherwise, in its place, `--objective-unmet REASON`, with the reason, for example a tool you were denied. Your statement does not decide the task's outcome: ORBITAL's launcher records Claude Code's own result, and that result decides it.
+Summarize what you did; name the files that hold the result, one `--file` for each, and the checks you ran with their outcomes, one `--check` for each. Then state the objective: `--objective-met` only when the brief's requested outcome is achieved and its acceptance evidence shows it; otherwise, in its place, `--objective-unmet REASON`, with the reason, for example a tool you were denied. Your statement is advisory: Claude Code's own result, as ORBITAL's launcher records it, decides the task's outcome. If you state the objective met and the run then fails or runs out of time, the coordinator is shown both, your claim and the failure, as a discrepancy. To correct a hand-off, send another: the latest is your statement, and an earlier `--objective-met` stays on record.
 
 ## Sessions
 
