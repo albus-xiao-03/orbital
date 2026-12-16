@@ -96,7 +96,11 @@ from orbital_core.bridges.server.request_handler import ExecutorLinkServer
 from orbital_core.bridges.server.scope_lock import LockHeldError, ScopeLock
 from orbital_core.bridges.server.server_config import ServerConfig
 from orbital_core.bridges.server.task_registry import TaskRegistry
-from orbital_core.bridges.server.task_supervisor import ClockSample, TaskSupervisor
+from orbital_core.bridges.server.task_supervisor import (
+    LIVE_STATES,
+    ClockSample,
+    TaskSupervisor,
+)
 from orbital_core.bridges.server.tool_tree import ToolTrees
 from orbital_core.bridges.server.utils import (
     EXECUTOR_SERVICE,
@@ -282,6 +286,8 @@ class BridgeServer:
             instance_id=registry.instance_id,
             epoch=self.epoch,
             cutoff=self._report_cutoff,
+            key_texts=config.key_texts,
+            token_digests=self._live_token_digests,
         )
         self._reports = reports
         try:
@@ -428,7 +434,12 @@ class BridgeServer:
         try:
             worker_server = WorkerServer(
                 socket_path,
-                WorkerService(reports, attribution, supervisor.report_facts),
+                WorkerService(
+                    reports,
+                    attribution,
+                    supervisor.report_facts,
+                    max_waiters=config.report_bounds.max_waiters,
+                ),
                 attribution,
                 allowed_uids={user.uid, os.geteuid()},
                 log=self.log,
@@ -613,6 +624,22 @@ class BridgeServer:
         :class:`TimeBoundUnavailableError` while the deadline cannot be judged."""
         supervisor = self._supervisor
         return None if supervisor is None else supervisor.report_cutoff(dispatch_id)
+
+    def _live_token_digests(self) -> list[str]:
+        """The capability registry's credential guard's hook (R2 section 6.6): the exec and
+        exec control token digests of the live dispatches, as ``open_tools`` recorded them.
+        Raises :class:`ReportStoreError` when the record cannot be read, so the report
+        waiting for them is refused whole (``503``)."""
+        registry = self._registry
+        if registry is None:
+            return []
+        try:
+            rows = registry.dispatches(states=LIVE_STATES)
+        except ExecutorStoreError as exc:
+            raise ReportStoreError(str(exc)) from None
+        return [
+            digest for row in rows for digest in (row.exec_token_sha256, row.control_token_sha256)
+        ]
 
     # --- /x1/hello and lease ---------------------------------------------------------------------
 
