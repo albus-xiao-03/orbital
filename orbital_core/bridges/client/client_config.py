@@ -6,6 +6,9 @@ coordinator credential from ``ORBITAL_BRIDGE_CREDENTIAL_PATH`` (default
 ``~/.config/orbital/coordinator.credential``) and send ``ORBITAL_CODEX_THREAD_ID`` as the thread
 hint, which never authenticates (D9). Both use ``ORBITAL_BRIDGE_URL`` and the same timeout,
 retry and size settings.
+
+Beside the key, the settings keep its text as it was read (plan R2 section 6.7): the
+Codex-side commands refuse to send a brief, a purpose or a reply that contains it.
 """
 
 from __future__ import annotations
@@ -13,14 +16,14 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Self
 from urllib.parse import urlsplit
 
 from orbital_core.bridges.auth.shared_key import SharedKey
 from orbital_core.bridges.models.utils import is_uuid
-from orbital_core.bridges.utils import env_float, env_int, env_text
+from orbital_core.bridges.utils import credential_texts, env_float, env_int, env_text
 
 KEY_VARIABLE = "ORBITAL_BRIDGE_KEY"
 CREDENTIAL_VARIABLE = "ORBITAL_BRIDGE_CREDENTIAL_PATH"
@@ -38,7 +41,8 @@ class ClientConfig:
     ``max_wait_seconds`` is the client's own waiting budget and is never sent (``None`` means
     the execution timeout plus :attr:`WAIT_GRACE_SECONDS`). ``thread_hint`` is the Codex
     thread a v2 request names (a canonical UUID, or ``None``); ``key_source`` names where the
-    key came from, for messages.
+    key came from, for messages, and ``key_text`` is the key's text as it was read (``""``:
+    not known), which never appears in ``repr`` (plan R2 section 6.7).
     """
 
     key: SharedKey
@@ -52,6 +56,7 @@ class ClientConfig:
     use_env_proxy: bool = True
     thread_hint: str | None = None
     key_source: str = KEY_VARIABLE
+    key_text: str = field(default="", repr=False, compare=False)
 
     WAIT_GRACE_SECONDS: ClassVar[float] = 60.0
 
@@ -110,6 +115,12 @@ class ClientConfig:
             raise ValueError("use_env_proxy must be a bool")
         if self.thread_hint is not None and not is_uuid(self.thread_hint):
             raise ValueError(f"the thread hint {self.thread_hint!r} is not a canonical UUID")
+        if not isinstance(self.key_text, str):
+            raise ValueError("key_text must be a string")
+        try:
+            credential_texts(self.key.secret, self.key_text)
+        except ValueError:
+            raise ValueError("key_text must be the key's text") from None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
@@ -122,7 +133,7 @@ class ClientConfig:
             key = SharedKey.from_text(key_text)
         except ValueError as exc:
             raise ValueError(f"{KEY_VARIABLE} is invalid: {exc}") from None
-        return cls(key=key, **_settings(source))
+        return cls(key=key, key_text=key_text, **_settings(source))
 
     @classmethod
     def from_session_env(cls, env: Mapping[str, str] | None = None) -> Self:
@@ -141,7 +152,8 @@ class ClientConfig:
         if len(raw) > MAX_CREDENTIAL_BYTES:
             raise ValueError(f"the coordinator credential {path} is not a credential file")
         try:
-            key = SharedKey.from_text(raw.decode("ascii").strip())
+            text = raw.decode("ascii").strip()
+            key = SharedKey.from_text(text)
         except (UnicodeDecodeError, ValueError) as exc:
             raise ValueError(f"the coordinator credential in {path} is invalid: {exc}") from None
         thread = source.get(THREAD_VARIABLE, "").strip() or None
@@ -149,10 +161,18 @@ class ClientConfig:
             raise ValueError(f"{THREAD_VARIABLE} is not a canonical UUID")
         return cls(
             key=key,
+            key_text=text,
             thread_hint=thread,
             key_source=f"the coordinator credential ({path})",
             **_settings(source),
         )
+
+    @property
+    def key_texts(self) -> tuple[str, ...]:
+        """The texts of the key this client holds, which the Codex-side commands refuse to
+        send in a brief, a purpose or a reply (plan R2 section 6.7): as it was read, and its
+        bytes' own base64url form."""
+        return credential_texts(self.key.secret, self.key_text)
 
     def wait_budget(self, execution_timeout_seconds: int | None = None) -> float:
         """The default waiting budget: ``max_wait_seconds``, or the execution timeout plus 60 s."""
