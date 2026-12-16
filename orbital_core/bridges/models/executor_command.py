@@ -137,7 +137,10 @@ class DeliveryRefusal(StrEnum):
       served; it writes ``reply_redelivery_refused``, recorded beside the levels;
     * ``reply_id_conflict``: the reply id is stored with other bound fields;
     * ``question_answered``: the executor holds another reply to the question (one reply per
-      question, D9), which the host can only have forgotten by a restore of its records.
+      question, D9), which the host can only have forgotten by a restore of its records;
+    * ``payload_contains_credential``: the body carries a credential the executor holds (a
+      live worker capability, its key, a live exec token: section 6.6); nothing is written,
+      and the reply is never served.
     """
 
     ADMISSION_CLOSED = "admission_closed"
@@ -145,6 +148,7 @@ class DeliveryRefusal(StrEnum):
     REDELIVERY_REFUSED = "reply_redelivery_refused"
     REPLY_ID_CONFLICT = "reply_id_conflict"
     QUESTION_ANSWERED = "question_answered"
+    PAYLOAD_CONTAINS_CREDENTIAL = "payload_contains_credential"
 
 
 @dataclass(frozen=True, slots=True)
