@@ -96,10 +96,6 @@ class RelayConfig:
     def proxy_dir(self) -> Path:
         return self.state_dir / "proxy"
 
-    @property
-    def app_server_log_path(self) -> Path:
-        return self.state_dir / "app-server.log"
-
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Self:
         """Build the settings from the environment; raises ``ValueError`` with the variable."""
