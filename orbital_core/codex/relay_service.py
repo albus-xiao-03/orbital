@@ -61,9 +61,7 @@ class RelayService:
         self._lock = ExclusiveLock(config.lock_path, "relay")
         self._store: RelayStore | None = None
         self._ledger: AttestationLedger | None = None
-        self._app_server = AppServerProcess(
-            config.codex_bin, log_path=config.app_server_log_path, environment=environment
-        )
+        self._app_server = AppServerProcess(config.codex_bin, environment=environment)
         self._link = AppServerLink(
             config.codex_thread_id, self._on_notification, on_closed=self._on_link_closed
         )
