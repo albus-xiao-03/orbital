@@ -43,6 +43,10 @@ R2 adds (its sections 6.4, 6.6 and 12):
   ``ORBITAL_EVENT_MAX_WAITERS`` and ``ORBITAL_EXECUTOR_OUTBOX_LIMIT``: the reporting bounds, each an
   integer within its range (:class:`~orbital_core.bridges.reports.utils.ReportBounds`).
 
+The executor key's text stays in this process's memory with the key (R2 sections 6.6,
+6.7): the worker socket refuses a report, and the executor a reply, that carries it
+(``payload_contains_credential``).
+
 The test profile is set only by ``serve --test-profile``, never from the environment or the
 host link: under it the executor serves dispatches where the worker profile does not hold, and
 its ``hello`` says so.
@@ -60,6 +64,7 @@ from orbital_core.bridges.auth.shared_key import SharedKey
 from orbital_core.bridges.models.time_bound import DEFAULT_DRIFT_PPM, NS_PER_SECOND
 from orbital_core.bridges.reports.utils import ReportBounds
 from orbital_core.bridges.utils import (
+    credential_texts,
     env_float,
     env_int,
     env_path,
@@ -110,6 +115,8 @@ class ServerConfig:
     # R2: the worker socket (None: <state>/worker.sock) and the reporting bounds.
     worker_socket: Path | None = None
     report_bounds: ReportBounds = field(default_factory=ReportBounds)
+    # R2 section 6.6: the key's text as ORBITAL_EXECUTOR_KEY held it ("": not known).
+    key_text: str = field(default="", repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, SharedKey):
@@ -140,6 +147,12 @@ class ServerConfig:
             raise ValueError("worker_socket must be an absolute path")
         if not isinstance(self.report_bounds, ReportBounds):
             raise ValueError("report_bounds must be a ReportBounds")
+        if not isinstance(self.key_text, str):
+            raise ValueError("key_text must be a string")
+        try:
+            credential_texts(self.key.secret, self.key_text)
+        except ValueError:
+            raise ValueError("key_text must be the key's text") from None
         if not self.leftover_grace_seconds >= 0:
             raise ValueError("the leftover grace cannot be negative")
         if self.freeze_margin_ns < 0:
@@ -149,6 +162,13 @@ class ServerConfig:
         for name in ("max_request_bytes", "socket_timeout_seconds", "clock_skew_seconds"):
             if not getattr(self, name) > 0:
                 raise ValueError(f"{name} must be positive")
+
+    @property
+    def key_texts(self) -> tuple[str, ...]:
+        """The executor key's texts, which the executor's credential guard refuses reports
+        and replies for carrying (R2 sections 6.6, 6.7): as the environment held it, and
+        its bytes' own base64url form."""
+        return credential_texts(self.key.secret, self.key_text)
 
     # --- the executor's files --------------------------------------------------------------
 
@@ -229,6 +249,7 @@ class ServerConfig:
             tool_home=tool_home,
             worker_socket=worker_socket,
             report_bounds=report_bounds,
+            key_text=key_text,
         )
 
 
