@@ -10,6 +10,11 @@ retry record, if ``delegate`` kept one here (plan R2 section 6.7), but for a tas
 release (plan R2 section 6.6, D13): its record is followed by the final ``stopped`` line, naming
 the selection it was authorized for and the current one, its retry record is marked so that no
 resend sends the brief again (``resend_stale``), and the command exits 7.
+
+A task the host refused for carrying a credential it holds reads, for 24 hours, as that
+refusal (``payload_contains_credential``, with its receipt's time and payload digest): the
+read marks the task's retry record refused, unless a refusal or a changed selection is marked
+already, and the command exits 5 (plan R2 section 6.7).
 """
 
 from __future__ import annotations
