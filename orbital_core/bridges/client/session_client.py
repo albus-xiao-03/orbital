@@ -26,6 +26,12 @@ after an expired cursor), so that their callers pace their reads: ``follow_event
 
 With a retry store (plan R2 section 6.7), a read that shows a task settled deletes the task's
 retry record ("settled and read"); ``delegate``'s own wait reads through :meth:`task` too.
+
+No brief, proposal or reply that contains the coordinator credential this client holds is
+sent (:meth:`SessionClient.credential_refusal`, plan R2 section 6.7). A task or a request the
+host refused for carrying a credential it holds reads, for 24 hours, as that refusal (its
+receipt); a task read so marks its retry record refused, unless a refusal or a changed
+selection is marked already.
 """
 
 from __future__ import annotations
@@ -58,6 +64,7 @@ from orbital_core.bridges.client.utils.session_client import (
     receipt_read,
     record_outcome,
     recovery_cursor,
+    refusal_receipt,
     reply_outcome,
     request_outcome,
 )
@@ -81,6 +88,7 @@ from orbital_core.bridges.models.reply_receipt import TASK_REPLIES, ReplyReceipt
 from orbital_core.bridges.models.request_state import RequestState
 from orbital_core.bridges.models.task_record import ReportsState
 from orbital_core.bridges.models.utils import is_task_id
+from orbital_core.bridges.reports.utils import CredentialGuard
 from orbital_core.bridges.utils import (
     CAPABILITIES_PATH,
     SELECTION_PATH,
@@ -192,11 +200,29 @@ class SessionClient:
             self._offered = offered
         return missing_capability(self._offered, needed, self._config.url)
 
+    def credential_refusal(self, what: str, *texts: str) -> ErrorDetail | None:
+        """``payload_contains_credential`` when one of *texts* (*what*'s: a brief, a
+        proposal's brief and purpose, a reply) contains the coordinator credential this
+        client holds, judged before anything is written or sent (plan R2 section 6.7);
+        ``None`` otherwise. The host checks every credential it holds again, and keeps a
+        receipt of a brief or proposal it refuses."""
+        guard = CredentialGuard(texts=self._config.key_texts)
+        if not any(guard.found_in(text) for text in texts):
+            return None
+        return ErrorDetail(
+            ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL,
+            f"The {what} contains the coordinator credential this client holds; nothing was "
+            "written or sent. Remove the credential and send it again.",
+        )
+
     def delegate(self, submission: Mapping[str, Any]) -> TaskOutcome:
         """``POST /v2/tasks`` with *submission* (the request body, ``task_id`` included)."""
         task_id = submission.get("task_id")
         if not isinstance(task_id, str) or not is_task_id(task_id):
             raise ValueError("task_id must be a canonical, lowercase UUID version 4")
+        refused = self.credential_refusal("brief", *_texts(submission, "prompt"))
+        if refused is not None:
+            return TaskOutcome(task_id, error=refused)
         problem = self.capabilities(*R2_CAPABILITIES)
         if problem is not None:
             return TaskOutcome(task_id, error=problem)
@@ -225,7 +251,10 @@ class SessionClient:
         shows the deferral (plan R2 section 6.6, D18), rather than ``wait_deadline_reached``.
         A record read settled deletes the task's retry record, but for one closed
         ``stale_selection``: the CLI marks that one, so that no resend sends the brief again
-        (plan R2 sections 6.6, 6.7)."""
+        (plan R2 sections 6.6, 6.7). A task the host refused for carrying a credential it
+        holds reads, for 24 hours, as that refusal (its receipt), which marks the task's
+        retry record refused, unless a refusal or a changed selection is marked already
+        (plan R2 section 6.7)."""
         if not is_task_id(task_id):
             raise ValueError("task_id must be a canonical, lowercase UUID version 4")
         if (
@@ -257,6 +286,11 @@ class SessionClient:
                 problem = self.capabilities()
                 if problem is not None:
                     return TaskOutcome(task_id, error=problem)
+            refused = refusal_receipt(*reply, "task_id", task_id, f"task {task_id}")
+            if refused is not None:
+                if refused.code is ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL:
+                    self._learn_refusal(task_id, refused.code)
+                return TaskOutcome(task_id, error=refused)
             outcome = record_outcome(task_id, *reply, GET_RECORD_STATUSES)
             if outcome.record is not None and outcome.settled and not outcome.stale_selection:
                 self._forget(task_id)
@@ -442,6 +476,9 @@ class SessionClient:
         if not is_task_id(task_id):
             raise ValueError("task_id must be a canonical, lowercase UUID version 4")
         reply_id = request.reply_id
+        refused = self.credential_refusal("reply", request.body)
+        if refused is not None:
+            return ReplyOutcome(reply_id, error=refused)
         problem = self.capabilities(REPLIES_V1)
         if problem is not None:
             return ReplyOutcome(reply_id, error=problem)
@@ -603,6 +640,9 @@ class SessionClient:
         """``POST /v2/session-requests`` with *submission* (the request body, ``request_id``
         included)."""
         request_id = _request_id(submission.get("request_id"))
+        refused = self.credential_refusal("proposal", *_texts(submission, "brief", "purpose"))
+        if refused is not None:
+            return RequestOutcome(request_id, error=refused)
         problem = self.capabilities()
         if problem is not None:
             return RequestOutcome(request_id, error=problem)
@@ -626,7 +666,9 @@ class SessionClient:
 
     def request(self, request_id: str) -> RequestOutcome:
         """``GET /v2/session-requests/<id>``: the request's state and, once it is decided, the
-        decision (an approval's signed cutoff and approval expiry)."""
+        decision (an approval's signed cutoff and approval expiry). A request the host
+        refused for carrying a credential it holds reads, for 24 hours, as that refusal (its
+        receipt; plan R2 section 6.7)."""
         path = join_path(SESSION_REQUESTS_PATH, _request_id(request_id))
         reply = self._exchange("GET", path, deadline=None)
         if isinstance(reply, ErrorDetail):
@@ -640,6 +682,9 @@ class SessionClient:
             problem = self.capabilities()
             if problem is not None:
                 return RequestOutcome(request_id, error=problem)
+        refused = refusal_receipt(*reply, "request_id", request_id, f"request {request_id}")
+        if refused is not None:
+            return RequestOutcome(request_id, error=refused)
         return request_outcome(request_id, *reply, GET_RECORD_STATUSES)
 
     def follow(
@@ -689,6 +734,17 @@ class SessionClient:
         except RetryStoreError as exc:
             _LOG.warning("the retry record of task %s was kept: %s", task_id, exc)
 
+    def _learn_refusal(self, task_id: str, code: ErrorCode) -> None:
+        """Mark the retry record of a task the host refused, as its receipt read showed
+        (plan R2 section 6.7), unless a refusal or a changed selection is marked already. The
+        read stands whatever happens: a store that cannot be used is logged."""
+        if self._retries is None:
+            return
+        try:
+            self._retries.learn_refusal(task_id, code)
+        except RetryStoreError as exc:
+            _LOG.warning("the retry record of task %s was not marked refused: %s", task_id, exc)
+
     def _whole_wait(self, wait: float) -> int:
         """The host's wait for a read, as sent: whole seconds, at most 25 (D7) and at most the
         request timeout less :data:`EVENTS_TIMEOUT_MARGIN_SECONDS`."""
@@ -733,6 +789,11 @@ def _request_id(value: object) -> str:
     if not isinstance(value, str) or not is_task_id(value):
         raise ValueError("request_id must be a canonical, lowercase UUID version 4")
     return value
+
+
+def _texts(submission: Mapping[str, Any], *keys: str) -> list[str]:
+    """The text values of *submission*'s *keys*, which the credential check reads."""
+    return [value for key in keys if isinstance(value := submission.get(key), str)]
 
 
 def _check_cursor(after: int) -> None:
