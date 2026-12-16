@@ -1,7 +1,8 @@
 """Helpers of SessionClient: the outcomes of tasks, requests and replies to a worker's
 questions, the mapping of verified ``/v2/`` answers (with the recovery cursor of an expired
-events cursor), the capability check, the here-document delimiter and the brief's bytes with
-their newline mode (plan R1a sections 7.2, 7.5; plan R2 sections 6.3, 6.6, 6.7, 7.1)."""
+events cursor, and the host's refusal receipts), the capability check, the here-document
+delimiter and the brief's bytes with their newline mode (plan R1a sections 7.2, 7.5; plan R2
+sections 6.3, 6.6, 6.7, 7.1)."""
 
 from __future__ import annotations
 
@@ -21,6 +22,12 @@ from orbital_core.bridges.models.request_state import RequestState
 from orbital_core.bridges.models.task_event import TaskEvent
 from orbital_core.bridges.models.task_record import TaskRecord
 from orbital_core.bridges.models.task_status import TaskStatus
+from orbital_core.bridges.models.utils import (
+    is_sha256,
+    parse_time,
+    read_str,
+    require_exact_keys,
+)
 from orbital_core.bridges.utils import SERVICE_NAME, decode_json_object
 
 API_VERSION = 2
@@ -291,6 +298,53 @@ def request_outcome(
         return RequestOutcome.failure(request_id, ErrorCode.INVALID_RESPONSE, found)
     detail, reason = found
     return RequestOutcome(request_id, error=detail, reason=reason)
+
+
+REFUSAL_RECEIPT_KEYS = frozenset({"refused", "at", "payload_sha256"})
+"""A refusal receipt's keys beside the id it is kept for (plan R2 section 7.1)."""
+
+
+def refusal_receipt(
+    status: int, body: bytes, id_key: str, subject_id: str, what: str
+) -> ErrorDetail | None:
+    """The refusal a **verified** ``200`` read answers with in place of a record: the host's
+    receipt for a submission it refused for carrying a credential it holds, ``{id_key,
+    "refused", "at", "payload_sha256"}``, kept 24 hours and never its content (plan R2
+    sections 6.7, 7.1), as that refusal of *what*, its time and payload digest named;
+    ``invalid_response`` for a receipt that does not hold; ``None`` for any other answer."""
+    if status != 200:
+        return None
+    try:
+        document = decode_json_object(body)
+    except ValueError:
+        return None
+    if "refused" not in document:
+        return None
+    what_receipt = "the refusal receipt"
+    try:
+        require_exact_keys(document, REFUSAL_RECEIPT_KEYS | {id_key}, what_receipt)
+        named = document[id_key]
+        if named != subject_id:
+            raise ValueError(f"it is kept for {named!r}, not {subject_id}")
+        refused = document["refused"]
+        if refused != ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL.value:
+            raise ValueError(f"it names the refusal {refused!r}")
+        at = read_str(document, "at", what_receipt)
+        parse_time(at, f"{what_receipt}'s at")
+        digest = document["payload_sha256"]
+        if not is_sha256(digest):
+            raise ValueError("its payload_sha256 is not a SHA-256 digest")
+    except ValueError as exc:
+        return ErrorDetail(
+            ErrorCode.INVALID_RESPONSE,
+            f"The bridge's HTTP 200 reply is not a valid refusal receipt ({exc}).",
+        )
+    return ErrorDetail(
+        ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL,
+        f"The host refused {what} at {at}: it carried a credential the host holds. The host "
+        f"kept nothing of it but this receipt, for 24 hours (payload SHA-256 {digest}). Send "
+        "it again without the credential, under a new id.",
+    )
 
 
 def reply_outcome(reply_id: str, task_id: str, status: int, body: bytes) -> ReplyOutcome:
