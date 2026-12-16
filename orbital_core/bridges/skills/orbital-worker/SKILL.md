@@ -52,7 +52,7 @@ orbital-report blocker --activity ACTIVITY --blocked-by BLOCKER --next NEXT
 
 In each, say what you were doing (`--activity`), what changed (`--summary`, `--changed`) or what blocks you (`--blocked-by`), and your next step (`--next`). Keep each summary short. Name only the paths the step changed, relative to the workspace, one `--changed` for each; give each check you ran with its outcome, one `--check` for each, for example `--check pytest=passed`. `--changed`, `--check` and `--next` may be left out. Quote each value as the shell needs.
 
-Never put a secret, key, token or credential in a report. Never write `ORBITAL_WORKER_TOKEN`, or any other credential, into a file, a report or your answer.
+Never put a secret, key, token or credential in a report. Never write `ORBITAL_WORKER_TOKEN`, or any other credential, into a file, a report or your answer. ORBITAL refuses a report that carries one of its credentials (`payload_contains_credential`) and keeps nothing of it: `orbital-report` exits 1. Carry on without it, as the Failures section says.
 
 ## Questions
 
