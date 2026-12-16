@@ -325,7 +325,7 @@ From its own environment the launcher passes only `HTTP_PROXY`, `HTTPS_PROXY`, `
 | `ORBITAL_RELAY_KEY` | **required** (`serve`) | The relay key, the same as the host's `relay.key` |
 | `ORBITAL_CODEX_THREAD_ID` | **required** (`serve`) | Thread C, a canonical UUID: the only thread the relay resumes and attests |
 | `ORBITAL_RELAY_BIND` · `ORBITAL_RELAY_PORT` | `eth0`'s address · `8768` | The `/r1/` listener |
-| `ORBITAL_RELAY_STATE_DIR` | `$XDG_STATE_HOME/orbital/relay` (`~/.local/state/orbital/relay`) | Mode `0700`: `relay.sqlite3`, `relay.lock`, `attach.sock`, `proxy/`, `app-server.log`. `attach-token` must see the same directory |
+| `ORBITAL_RELAY_STATE_DIR` | `$XDG_STATE_HOME/orbital/relay` (`~/.local/state/orbital/relay`) | Mode `0700`: `relay.sqlite3`, `relay.lock`, `attach.sock`, `proxy/`. `attach-token` must see the same directory |
 | `ORBITAL_RELAY_CODEX_BIN` | `codex` | The Codex CLI whose app-server the relay runs |
 
 A relay's store stays bound to the thread it first served. A new thread needs a new state directory.
