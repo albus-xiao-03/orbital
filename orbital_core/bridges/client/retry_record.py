@@ -720,6 +720,13 @@ class RetryStore:
         more."""
         return self._change(task_id, lambda record, at: record.refused(code, at))
 
+    def learn_refusal(self, task_id: str, code: ErrorCode) -> RetryRecord | None:
+        """Mark the record ``refused`` with *code*, as a read learned it (a ``task`` read
+        answered with the host's refusal receipt, plan R2 section 6.7), unless a refusal or
+        a changed selection is marked already: the first marking stands; ``None`` when there
+        is no record any more."""
+        return self._change(task_id, lambda record, at: _marked_refused(record, code, at))
+
     def mark_stale(self, task_id: str, stale: StaleSelection) -> RetryRecord | None:
         """Mark the record ``stale_selection``, unless it already is: its first marking, and
         the selection that found, stand (``resend_stale`` repeats them); ``None`` when there is
@@ -992,6 +999,14 @@ class RetryStore:
                 f"cannot delete {self._directory / name} ({exc.strerror})"
             ) from None
         return True
+
+
+def _marked_refused(record: RetryRecord, code: ErrorCode, at: datetime) -> RetryRecord:
+    """*record* marked ``refused`` with *code*, or as it is if a refusal or a changed
+    selection is marked already."""
+    if record.state in (RetryState.REFUSED, RetryState.STALE_SELECTION):
+        return record
+    return record.refused(code, at)
 
 
 def _marked_stale(record: RetryRecord, stale: StaleSelection) -> RetryRecord:
