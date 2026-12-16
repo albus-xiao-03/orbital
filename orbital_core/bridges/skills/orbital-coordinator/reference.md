@@ -243,6 +243,13 @@ The table below is machine-readable.
     {
       "command": "delegate",
       "exit": 5,
+      "code": "payload_contains_credential",
+      "next": "stop_and_report",
+      "say": "The brief carries one of ORBITAL's credentials, so it was refused: by the client, before anything was sent, or by the host service, which keeps a receipt of the refusal, its time and the brief's digest only, for 24 hours. Nothing runs for this brief and nothing else of it was kept. Report it; never send this brief again, and write one without the credential, as a new task, only if the user asks."
+    },
+    {
+      "command": "delegate",
+      "exit": 5,
       "code": "storage_unavailable",
       "next": "stop_and_report",
       "say": "A part of ORBITAL the task needs is unavailable (the code names which), so the task was not taken in. Report it; never resubmit it by yourself."
@@ -403,6 +410,13 @@ The table below is machine-readable.
       "say": "The task was closed before it started because a hold was opened: nothing ran. Report it, with the message printed."
     },
     {
+      "command": "task",
+      "exit": 5,
+      "code": "payload_contains_credential",
+      "next": "stop_and_report",
+      "say": "The host service refused this task's brief, which carried one of ORBITAL's credentials: nothing ran, and the host service kept only the receipt printed, the refusal's time and the brief's digest. Report it; never send this brief again, with `--resend` or otherwise."
+    },
+    {
       "command": "events",
       "exit": 0,
       "next": "continue",
@@ -439,6 +453,13 @@ The table below is machine-readable.
       "code": "cursor_expired",
       "next": "stop_and_report",
       "say": "The host service no longer holds the task's events after your cursor, and the read the client made again from the recovery cursor the host named was refused too: those events cannot be read now. Report it, with the message. The task's record still says how it ended: `orbital-bridge task TASK_ID` reads it."
+    },
+    {
+      "command": "events",
+      "exit": 5,
+      "code": "too_many_waiters",
+      "next": "stop_and_report",
+      "say": "The host service refused the read at once: it was answering as many requests as it takes, or holding as many waiting reads of events for the coordinator credential as `ORBITAL_EVENT_MAX_WAITERS` allows, other follows of yours among them. Nothing was read, and the task goes on meanwhile. Report it, with the message. Keep the task id and the last `next_after`, and follow the task again when the user asks."
     },
     {
       "command": "reply --print-delimiter",
@@ -541,6 +562,13 @@ The table below is machine-readable.
       "code": "payload_too_large",
       "next": "stop_and_report",
       "say": "The reply is larger than ORBITAL takes: nothing was sent. Report it; shortening it is the user's call."
+    },
+    {
+      "command": "reply",
+      "exit": 5,
+      "code": "payload_contains_credential",
+      "next": "stop_and_report",
+      "say": "The reply carries one of ORBITAL's credentials, so it was refused: by the client, before anything was sent, or by the host service, which kept nothing of it. Nothing was delivered. Report it; never send this reply again, and send an answer without the credential, as a new reply, only if the user asks."
     },
     {
       "command": "reply",
@@ -708,6 +736,13 @@ The table below is machine-readable.
     {
       "command": "propose",
       "exit": 5,
+      "code": "payload_contains_credential",
+      "next": "stop_and_report",
+      "say": "The request's brief or purpose carries one of ORBITAL's credentials, so it was refused: by the client, before anything was sent, or by the host service, which keeps a receipt of the refusal, its time and the text's digest only, for 24 hours. Nothing was recorded for the user's decision. Report it; never ask for the change again with this text, and make a request without the credential, as a new request, only if the user asks."
+    },
+    {
+      "command": "propose",
+      "exit": 5,
       "code": "relay_unreachable",
       "next": "stop_and_report",
       "say": "The relay that attests this conversation's commands could not be asked: nothing was recorded. Report it; never ask for the change again by yourself."
@@ -754,6 +789,13 @@ The table below is machine-readable.
       },
       "next": "stop_and_report",
       "say": "The host service has no record of the request whose outcome was unknown: it was never recorded, and nothing waits for the user's decision. Report it; ask for the change again only on the user's instruction."
+    },
+    {
+      "command": "propose status",
+      "exit": 5,
+      "code": "payload_contains_credential",
+      "next": "stop_and_report",
+      "say": "The host service refused this request, whose brief or purpose carried one of ORBITAL's credentials: nothing was recorded for the user's decision, and the host service kept only the receipt printed, the refusal's time and the text's digest. Report it; never ask for the change again with this text by yourself."
     },
     {
       "command": "propose withdraw",
