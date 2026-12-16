@@ -9,7 +9,7 @@ the executor's pattern:
 - ``ORBITAL_RELAY_BIND`` (default: ``eth0``'s address) and ``ORBITAL_RELAY_PORT`` (``8768``):
   the ``/r1/`` listener, which you publish as ``127.0.0.1:8768:8768``.
 - ``ORBITAL_RELAY_STATE_DIR`` (default ``$XDG_STATE_HOME/orbital/relay``): the attestation
-  ledger, the lock, the TUI proxy's and attach sockets, the app-server's log; mode ``0700``.
+  ledger, the lock, and the TUI proxy's and attach sockets; mode ``0700``.
 - ``ORBITAL_RELAY_CODEX_BIN`` (default ``codex``): the Codex CLI whose app-server it runs.
 - ``ORBITAL_CODEX_THREAD_ID`` (required): thread C, which the relay's app-server resumes and
   whose commands alone it attests.
