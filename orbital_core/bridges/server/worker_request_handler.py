@@ -19,6 +19,10 @@ false). Who may speak is decided in three steps: the server closes connections o
 user before reading a byte, each request carries the capability as its bearer token, and the
 speaker is the record the accepting thread made of the connecting process (:class:`Speaker`).
 That record is matched against the anchors later, on the handler's own thread.
+
+At most 8 requests are in progress at once (R2 section 6.6), whoever speaks: one more is
+refused at once with ``429 too_many_waiters``, and the helper exits 1. The executor's
+service holds the limits per anchor and per question.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ from orbital_core.bridges.models.task_event import WORKER_EVENTS_PATH, WORKER_WH
 from orbital_core.bridges.models.utils import is_task_id
 from orbital_core.bridges.reports.capability_registry import Admission, ReportRequest
 from orbital_core.bridges.reports.peer_attribution import Ancestry, PeerCredentials
-from orbital_core.bridges.reports.utils import read_bearer
+from orbital_core.bridges.reports.utils import Slots, read_bearer
 from orbital_core.bridges.server.json_request_handler import (
     JsonRequestHandler,
     Reply,
@@ -88,6 +92,7 @@ class WorkerApi(Protocol):
 
 class WorkerServing(Protocol):
     api: WorkerApi
+    requests: Slots
 
 
 class WorkerRequestHandler(JsonRequestHandler):
@@ -115,6 +120,21 @@ class WorkerRequestHandler(JsonRequestHandler):
         return super().peer_text()
 
     def route(self, request: Request) -> Reply:
+        # R2 section 6.6: every request holds one of the socket's slots while it is in
+        # progress, given back however it ends; one more than the limit is refused at once.
+        slots = cast(WorkerServing, self.server).requests
+        if not slots.take():
+            raise refusal(
+                ErrorCode.TOO_MANY_WAITERS,
+                f"the worker socket is answering {slots.limit} requests, its limit; send "
+                "this one again when one of them has ended",
+            )
+        try:
+            return self._route(request)
+        finally:
+            slots.give()
+
+    def _route(self, request: Request) -> Reply:
         if request.path == WORKER_WHOAMI_PATH:
             self.require_method(request, "GET")
             token = read_bearer(header_value(request.headers, "Authorization"))
