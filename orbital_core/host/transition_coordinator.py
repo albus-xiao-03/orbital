@@ -112,6 +112,7 @@ from orbital_core.host.utils import (
     HeldError,
     LinkError,
     LinkRefusedError,
+    LiveTokens,
     StoppingError,
     token_digest,
 )
@@ -179,6 +180,9 @@ class TransitionCoordinator:
     _lock: threading.RLock
     _now: Callable[[], datetime]
     _slot: str | None
+    # R2 (section 6.7): the token digests of the dispatch carried last, for the credential
+    # guard; every run made here is noted in it.
+    _live_tokens: LiveTokens
     _dispatch_lock: threading.Lock
     _dispatchers: dict[str, threading.Thread]
     _closing: threading.Event
@@ -1191,7 +1195,7 @@ class TransitionCoordinator:
                 },
             )
         self._slot = first.task_id
-        return DispatchRun(
+        run = DispatchRun(
             first.task_id,
             dispatch_id,
             grant,
@@ -1202,6 +1206,8 @@ class TransitionCoordinator:
             control_digest=token_digest(control_token),
             reservation_id=reservation_id if grant.worker_reports is True else None,
         )
+        self._live_tokens.note(run)  # R2 section 6.7: guarded while its task holds the slot
+        return run
 
     def _run_activation(self, transition_id: str, run: DispatchRun) -> None:
         if self._announce(run) and self._open(run) and self._start(run):
@@ -1749,6 +1755,7 @@ class TransitionCoordinator:
         )
         with self._lock:
             self._slot = transition.first_task_id
+            self._live_tokens.note(run)  # its exec token's digest (R2 section 6.7)
             self._reconciled_open(transition, dispatch_id)
         outcome = None
         started = isinstance(recorded.get("start"), dict)
