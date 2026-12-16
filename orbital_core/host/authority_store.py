@@ -33,6 +33,12 @@ transaction of its own. The physical store: every open sets ``journal_size_limit
 use, the write-ahead log's size and the volume's free space; :meth:`AuthorityStore.checkpoint`
 runs a passive checkpoint, outside any transaction; :meth:`AuthorityStore.holders` names the
 other processes that hold the store's files open.
+
+R2 section 6.7 (D14) and section 13 (K11): a refusal the host keeps is a content-free row of
+``refusal_receipts``, one per refused id (a later refusal of the id replaces it), deleted 24
+hours after its refusal when a receipt is written. A credential refusal's row holds the
+refused payload's digest; a ``stale_selection`` row holds the brief's own (the prompt
+digest), which a later delegation of the same brief repeats.
 """
 
 from __future__ import annotations
@@ -139,6 +145,22 @@ class CredentialRow:
     decision_id: str
     created_at: datetime
     revoked_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class RefusalReceiptRow:
+    """A refusal the host keeps for 24 hours, content-free (R2 section 6.7, D14; section 13,
+    K11): the refused task's or proposal's id, ``task`` or ``request``, a digest, the code and
+    the time; never a prompt, a length, a session or an engagement. A
+    ``payload_contains_credential`` row's digest is the refused submission's payload digest,
+    the one a stored task or request carries; a ``stale_selection`` row's is the brief's own
+    SHA-256 (the prompt digest), which a later delegation of the same brief repeats."""
+
+    task_id: str
+    source: str
+    payload_sha256: str
+    code: str
+    refused_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -539,6 +561,16 @@ def _reply_row(row: Any) -> ReplyRow:
     )
 
 
+def _receipt_row(row: Any) -> RefusalReceiptRow:
+    return RefusalReceiptRow(
+        task_id=row[0],
+        source=row[1],
+        payload_sha256=row[2],
+        code=row[3],
+        refused_at=_required_time(row[4]),
+    )
+
+
 def _reservation_row(row: Any) -> ReservationRow:
     return ReservationRow(
         reservation_id=row[0],
@@ -906,6 +938,13 @@ class AuthorityStore:
         return CredentialRow(
             row[0], row[1], int(row[2]), row[3], row[4], _required_time(row[5]), _time(row[6])
         )
+
+    def live_secrets(self) -> list[str]:
+        """The text of every coordinator credential not revoked: at most one, the open
+        engagement's, since closing an engagement revokes its credentials (R2 section 6.7's
+        credential guard checks submissions for it)."""
+        rows = self._all("SELECT secret FROM credentials WHERE revoked_at IS NULL")
+        return [str(row[0]) for row in rows]
 
     # --- sessions and selections ---------------------------------------------------------
 
@@ -2271,6 +2310,51 @@ class AuthorityStore:
             )
             for row in rows
         ]
+
+    # --- refusal receipts (R2 section 6.7, D14; section 13, K11) -------------------------
+
+    def put_refusal_receipt(self, receipt: RefusalReceiptRow, *, expired_before: datetime) -> None:
+        """Keep *receipt* in place of any kept for its id (a repeated refusal's digest and
+        time), once every receipt refused before *expired_before* is deleted."""
+        self._execute(
+            "DELETE FROM refusal_receipts WHERE julianday(refused_at) < julianday(?)",
+            (format_time(expired_before),),
+        )
+        self._execute(
+            "INSERT INTO refusal_receipts (task_id, source, payload_sha256, code, refused_at) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (task_id) DO UPDATE SET source = excluded.source, "
+            "payload_sha256 = excluded.payload_sha256, code = excluded.code, "
+            "refused_at = excluded.refused_at",
+            (
+                receipt.task_id,
+                receipt.source,
+                receipt.payload_sha256,
+                receipt.code,
+                format_time(receipt.refused_at),
+            ),
+        )
+
+    def refusal_receipt(self, task_id: str) -> RefusalReceiptRow | None:
+        """The receipt kept for *task_id*, of whatever code and age: its reader judges both."""
+        row = self._one(
+            "SELECT task_id, source, payload_sha256, code, refused_at FROM refusal_receipts "
+            "WHERE task_id = ?",
+            (task_id,),
+        )
+        return None if row is None else _receipt_row(row)
+
+    def refusals_of(
+        self, code: str, payload_sha256: str, since: datetime
+    ) -> list[RefusalReceiptRow]:
+        """The receipts of *code* holding the digest *payload_sha256*, refused at or after
+        *since*, the latest first."""
+        rows = self._all(
+            "SELECT task_id, source, payload_sha256, code, refused_at FROM refusal_receipts "
+            "WHERE code = ? AND payload_sha256 = ? AND julianday(refused_at) >= julianday(?) "
+            "ORDER BY julianday(refused_at) DESC, rowid DESC",
+            (code, payload_sha256, format_time(since)),
+        )
+        return [_receipt_row(row) for row in rows]
 
     # --- retired ids and the timeline ----------------------------------------------------
 
