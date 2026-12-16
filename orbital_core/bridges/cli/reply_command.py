@@ -28,6 +28,10 @@ follow-up, ``orbital-bridge delegate --follow-up-of TASK_ID``. A reply whose out
 (exit 4) is never sent again by this command: running the same command again, with the same
 ``--reply-id`` and reply, returns the original's receipt when the host holds it.
 
+A reply that contains the coordinator credential this CLI holds is refused before it is sent
+(``payload_contains_credential``, exit 5); the host refuses a reply that carries any
+credential it holds the same way, and keeps nothing of it (plan R2 section 6.7).
+
 Exit codes: 0 accepted, or the original's receipt; 5 refused; 4 unknown,
 ``reply_outcome_unknown`` included (the reply may have reached Claude); 2 usage.
 """
