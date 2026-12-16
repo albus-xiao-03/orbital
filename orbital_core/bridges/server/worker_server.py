@@ -17,6 +17,12 @@ mode:
    it against the anchors, and waits there while a command's start is pending.
 3. **The capability**, the request's bearer token (:class:`WorkerService`).
 
+Section 6.6's limits are each refused at once with ``429 too_many_waiters`` and counted
+nowhere: 8 requests in progress on the socket (the handler's), at most
+``ORBITAL_EVENT_MAX_WAITERS`` of one anchor's, counted once the speaker is attributed (a
+speaker with no anchor counts among the 8 only), and 2 fetches waiting for one question's
+reply (the capability registry's).
+
 A socket path longer than ``sun_path`` holds is bound through an ``O_PATH`` descriptor of its
 directory, as R1a's session gate does. The helper connects the same way.
 """
@@ -29,7 +35,7 @@ import os
 import socket
 import socketserver
 import stat
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +48,12 @@ from orbital_core.bridges.reports.capability_registry import (
 )
 from orbital_core.bridges.reports.peer_attribution import PeerAttribution, peer_credentials
 from orbital_core.bridges.reports.report_outbox import ReportStoreError
-from orbital_core.bridges.reports.utils import WORKER_REQUEST_BYTES
+from orbital_core.bridges.reports.utils import (
+    DEFAULT_MAX_WAITERS,
+    WORKER_CONNECTIONS,
+    WORKER_REQUEST_BYTES,
+    Slots,
+)
 from orbital_core.bridges.server.json_request_handler import JsonServing, RequestError
 from orbital_core.bridges.server.worker_request_handler import (
     Speaker,
@@ -72,17 +83,21 @@ revision, effective deadline and seconds left; ``None`` when this process does n
 class WorkerService:
     """The executor's side of the worker socket: capabilities, admission and replies
     (:class:`CapabilityRegistry`), anchors (:class:`PeerAttribution`), and the supervisor's
-    facts for ``whoami`` and for the seconds a fetch's dispatch has left."""
+    facts for ``whoami`` and for the seconds a fetch's dispatch has left. Each request is
+    counted on its speaker's anchor, at most *max_waiters* at once (section 6.6)."""
 
     def __init__(
         self,
         registry: CapabilityRegistry,
         attribution: PeerAttribution,
         facts: ReportFacts,
+        *,
+        max_waiters: int = DEFAULT_MAX_WAITERS,
     ) -> None:
         self._registry = registry
         self._attribution = attribution
         self._facts = facts
+        self._anchors = Slots(max_waiters)
 
     def dispatch_of(self, speaker: Speaker) -> str | None:
         """The dispatch the speaker's nearest anchor names, or ``None`` (no anchor). May wait
@@ -91,19 +106,50 @@ class WorkerService:
         return None if anchor is None else anchor.dispatch_id
 
     def report(self, token: str | None, speaker: Speaker, request: ReportRequest) -> Admission:
-        return self._registry.submit(token, lambda: self.dispatch_of(speaker), request)
+        with self._counted(speaker) as attributed:
+            return self._registry.submit(token, attributed, request)
 
     def fetch(self, token: str | None, speaker: Speaker, request: ReplyFetch) -> Admission:
-        return self._registry.fetch(
-            token, lambda: self.dispatch_of(speaker), request, self._remaining
-        )
+        with self._counted(speaker) as attributed:
+            return self._registry.fetch(token, attributed, request, self._remaining)
 
     def acknowledge(
         self, token: str | None, speaker: Speaker, reply_id: str, request: ReplyAck
     ) -> Admission:
-        return self._registry.acknowledge(
-            token, lambda: self.dispatch_of(speaker), reply_id, request
-        )
+        with self._counted(speaker) as attributed:
+            return self._registry.acknowledge(token, attributed, reply_id, request)
+
+    @contextlib.contextmanager
+    def _counted(self, speaker: Speaker) -> Iterator[Callable[[], str | None]]:
+        """The speaker's dispatch, attributed when first asked for (the registry asks once
+        its cheaper steps have passed, as attribution may wait for a pending start), and the
+        request counted on the speaker's anchor from then until it ends: one more than
+        *max_waiters* of one anchor's is refused at once, ``429 too_many_waiters`` (section
+        6.6). A speaker with no anchor is counted only among the socket's requests."""
+        held: list[tuple[int, int]] = []
+        found: list[str | None] = []
+
+        def attributed() -> str | None:
+            if not found:
+                anchor = self._attribution.attribute(speaker.ancestry)
+                if anchor is not None:
+                    key = (anchor.pid, anchor.start_time)
+                    if not self._anchors.take(key):
+                        raise refusal(
+                            ErrorCode.TOO_MANY_WAITERS,
+                            f"this command has {self._anchors.limit} requests in progress "
+                            "at the worker socket, the limit; send this one again when "
+                            "one of them has ended",
+                        )
+                    held.append(key)
+                found.append(None if anchor is None else anchor.dispatch_id)
+            return found[0]
+
+        try:
+            yield attributed
+        finally:
+            for key in held:
+                self._anchors.give(key)
 
     def _remaining(self, dispatch_id: str) -> int | None:
         """The whole seconds the dispatch has left, as ``whoami`` gives them; ``None``
@@ -114,7 +160,9 @@ class WorkerService:
 
     def whoami(self, token: str | None, speaker: Speaker) -> Mapping[str, Any]:
         """The capability's task and time left (section 7.3), for a speaker of its own
-        dispatch, whatever its window: ``capability_state`` says which. Nothing is counted."""
+        dispatch, whatever its window: ``capability_state`` says which. Nothing is counted
+        against its reports; the request holds a slot of its speaker's anchor (section
+        6.6)."""
         try:
             capability = None if token is None else self._registry.lookup(token)
         except ReportStoreError as exc:
@@ -123,11 +171,13 @@ class WorkerService:
             ) from None
         if capability is None:
             raise refusal(ErrorCode.CAPABILITY_INVALID, "no capability matches the token")
-        if self.dispatch_of(speaker) != capability.dispatch_id:
-            raise refusal(
-                ErrorCode.WRONG_TURN, "the speaker is not a command of the capability's dispatch"
-            )
-        facts = self._facts(capability.dispatch_id)
+        with self._counted(speaker) as attributed:
+            if attributed() != capability.dispatch_id:
+                raise refusal(
+                    ErrorCode.WRONG_TURN,
+                    "the speaker is not a command of the capability's dispatch",
+                )
+            facts = self._facts(capability.dispatch_id)
         if facts is None:
             # An anchored speaker's dispatch is always this process's own.
             raise RequestError(
@@ -141,7 +191,9 @@ class WorkerService:
 class WorkerServer(JsonServing, socketserver.ThreadingUnixStreamServer):
     """Serves ``/v2/worker/`` on a ``0666`` socket at *path*, for the users *allowed_uids*.
 
-    A stale socket left by an earlier run is replaced; anything else at the path is refused.
+    At most :data:`WORKER_CONNECTIONS` requests are in progress at once (:attr:`requests`,
+    section 6.6). A stale socket left by an earlier run is replaced; anything else at the
+    path is refused.
     """
 
     daemon_threads = True
@@ -162,6 +214,7 @@ class WorkerServer(JsonServing, socketserver.ThreadingUnixStreamServer):
             raise ValueError("the worker socket's path must be absolute")
         self.api = api
         self.attribution = attribution
+        self.requests = Slots(WORKER_CONNECTIONS)
         self.allowed_uids = frozenset(allowed_uids)
         self.socket_path = path
         self.init_serving(
