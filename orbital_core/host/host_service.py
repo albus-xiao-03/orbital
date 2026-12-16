@@ -31,7 +31,7 @@ from orbital_core.bridges.auth.shared_key import SharedKey
 from orbital_core.bridges.models.event_page import MAX_WAIT_SECONDS
 from orbital_core.bridges.models.hold_kind import HoldKind
 from orbital_core.bridges.models.utils import utc_now
-from orbital_core.bridges.utils import read_secret_file
+from orbital_core.bridges.utils import credential_texts, read_secret_file
 from orbital_core.host.agent_server import AgentServer
 from orbital_core.host.authority_store import AuthorityStore, DecisionRow
 from orbital_core.host.authorization_epoch import begin_epoch
@@ -106,7 +106,7 @@ class HostService:
 
     def _start_locked(self) -> None:
         config = self.config
-        keys = self._read_keys()
+        keys, key_texts = self._read_keys()
         store = AuthorityStore.open(config.store_path, release=RELEASE)
         self._store = store
         verifier = DecisionVerifier(
@@ -149,6 +149,7 @@ class HostService:
             meter=StoreMeter(
                 store, limit=config.store_physical_limit, floor=config.store_free_space_min
             ),
+            key_texts=key_texts,
         )
         self._authority = authority
         # R2 section 6.2: each stream's reader has a link client of its own (D29).
@@ -194,6 +195,7 @@ class HostService:
             log=self.log,
             max_request_bytes=config.max_request_bytes,
             socket_timeout_seconds=config.socket_timeout_seconds,
+            max_waiters=config.event_bounds.max_waiters,
         )
         self._operator = OperatorServer(
             config.socket_path,
@@ -233,14 +235,21 @@ class HostService:
             config.socket_path,
         )
 
-    def _read_keys(self) -> dict[str, SharedKey]:
+    def _read_keys(self) -> tuple[dict[str, SharedKey], tuple[str, ...]]:
+        """The component keys, and each key's texts, which the authority's credential
+        guard checks submissions for (R2 section 6.7): as its file holds it, and its
+        bytes' own base64url form (:func:`credential_texts`, the client's and the
+        executor's rule). A :class:`SharedKey` keeps only its bytes."""
         keys = {}
+        texts: list[str] = []
         for name, path in self.config.key_files().items():
             try:
-                keys[name] = SharedKey.from_text(read_secret_file(path, f"the {name} key"))
+                text = read_secret_file(path, f"the {name} key")
+                keys[name] = SharedKey.from_text(text)
+                texts.extend(credential_texts(keys[name].secret, text))
             except (OSError, ValueError) as exc:
                 raise HostStartError(f"the {name} key cannot be read from {path}: {exc}") from None
-        return keys
+        return keys, tuple(texts)
 
     def _verify_recorded(
         self, store: AuthorityStore, verifier: DecisionVerifier
