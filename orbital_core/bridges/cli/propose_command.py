@@ -8,7 +8,9 @@
   cutoff.
 - ``propose status ID`` reads a request: its state and, once it is decided, the decision, with
   the signed cutoff and approval expiry of an approval, or ``cutoff_passed`` if the cutoff
-  passes first.
+  passes first. A request the host refused for carrying a credential it holds reads, for 24
+  hours, as that refusal (``payload_contains_credential``, with its receipt's time and
+  payload digest).
 - ``propose withdraw ID`` withdraws a request, until the host records its authority to end the
   current session.
 - ``propose --print-delimiter`` prints a fresh delimiter, a fresh request id and the current
@@ -18,6 +20,11 @@ Output is NDJSON. ``create`` and ``switch`` print ``{"request_id": ...}`` first,
 then the host's account of the request (or the refusal); with ``--wait`` they, and ``status``,
 follow the request until it is final, one line per change of its state. A pending request
 expires 900 s after it was made; an approved one ends at its signed cutoff at the latest.
+
+A brief or purpose that contains the coordinator credential this CLI holds is refused before
+anything is sent: ``payload_contains_credential``, exit 5 (plan R2 section 6.7). The host
+refuses one that carries any credential it holds the same way, before it keeps anything of
+it, and keeps a receipt of the refusal for 24 hours, which ``propose status`` reads.
 
 On a thread-bound engagement a request names ``--request-id``, ``--session`` and ``--revision``
 (``--revision 0`` alone while no session is selected), and the command is the attested form
