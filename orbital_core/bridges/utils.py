@@ -289,6 +289,27 @@ def read_secret_file(path: Path, what: str) -> str:
     return text
 
 
+def credential_texts(secret: bytes, held: str = "") -> tuple[str, ...]:
+    """The texts of a key that a credential guard looks for (plan R2 section 6.7): *held*,
+    the base64url text the key was read from, unpadded, and its bytes' own base64url form,
+    unpadded (``secrets.token_urlsafe``'s), once each: they differ only when *held* sets
+    the unused bits of its last character. ``""`` stands for no text read. Raises
+    ``ValueError`` when *held* is not base64url text of *secret*."""
+    own = base64.urlsafe_b64encode(secret).rstrip(b"=").decode("ascii")
+    text = held.strip().rstrip("=")
+    if not text or text == own:
+        return (own,)
+    if re.fullmatch(r"[A-Za-z0-9_-]+", text) is None:
+        raise ValueError("the key's text is not base64url text")
+    try:
+        same = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)) == secret
+    except (binascii.Error, ValueError):
+        same = False
+    if not same:
+        raise ValueError("the key's text does not hold the key")
+    return (text, own)
+
+
 def verify_ssh_signature(
     data: bytes,
     signature: str,
