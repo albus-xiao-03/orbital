@@ -832,6 +832,7 @@ class ReconcilingAuthority(SessionAuthority):
             admitted=self._task_admitted(task),
             holds=known,
         )
+        self._live_tokens.note(run)  # its exec token's digest (R2 section 6.7)
         # Settled before the restart: its cgroup as the outcome showed it; started with no
         # outcome kept, nothing shows it empty.
         if isinstance(outcome, Mapping):
