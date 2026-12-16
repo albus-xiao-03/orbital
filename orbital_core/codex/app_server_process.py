@@ -9,6 +9,11 @@ the relay's proxy, reach the app-server that serves thread C.
 The child gets an explicit environment without any ORBITAL credential, its own process group,
 and ``PR_SET_PDEATHSIG`` so it does not outlive the relay (the relay starts it from a thread
 that lives as long as the service, since the signal follows the creating thread).
+
+Its standard output and error go to ``/dev/null``: ORBITAL keeps none of what Codex
+writes, whatever its log level, since that may hold thread C's items, a brief included
+(plan R2 6.7: a refused brief leaves nothing in any ORBITAL-owned file or log; R1a 8.7:
+logs never hold payloads). Codex keeps its conversation in its own home, outside ORBITAL.
 """
 
 from __future__ import annotations
@@ -25,8 +30,6 @@ import socket
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
-from pathlib import Path
-from typing import IO
 
 from orbital_core.bridges.utils import CODEX_SIDE_VARIABLES, child_environment
 
@@ -61,16 +64,13 @@ class AppServerProcess:
         self,
         codex_bin: str,
         *,
-        log_path: Path,
         environment: Mapping[str, str] | None = None,
         extra_args: Sequence[str] = (),
     ) -> None:
         self._codex_bin = codex_bin
-        self._log_path = log_path
         self._environment = environment
         self._extra_args = tuple(extra_args)
         self._process: subprocess.Popen[bytes] | None = None
-        self._log: IO[bytes] | None = None
         self._token: str | None = None
         self._url: str | None = None
 
@@ -115,20 +115,18 @@ class AppServerProcess:
         ]
         source = os.environ if self._environment is None else self._environment
         environment = child_environment(source, keep=CODEX_SIDE_VARIABLES)
-        self._log = self._log_path.open("ab")
         try:
             self._process = subprocess.Popen(  # noqa: S603 - the configured Codex CLI
                 argv,
                 stdin=subprocess.DEVNULL,
-                stdout=self._log,
-                stderr=self._log,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 env=environment,
                 start_new_session=True,
                 preexec_fn=_arm_parent_death_signal,
                 close_fds=True,
             )
         except OSError as exc:
-            self._close_log()
             raise AppServerError(f"cannot start {self._codex_bin} app-server ({exc})") from None
         self._token = token
         self._url = url
@@ -142,7 +140,8 @@ class AppServerProcess:
                 code = None if self._process is None else self._process.returncode
                 self.stop()
                 raise AppServerError(
-                    f"the app-server exited during start (status {code}); see {self._log_path}"
+                    f"the app-server exited during start (status {code}); ORBITAL keeps none "
+                    f"of its output: run {self._codex_bin} app-server by hand to see why"
                 )
             if _ready(port):
                 return
@@ -165,12 +164,6 @@ class AppServerProcess:
                     os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
             LOG.info("app-server stopped (pid %s)", process.pid)
-        self._close_log()
-
-    def _close_log(self) -> None:
-        log, self._log = self._log, None
-        if log is not None:
-            log.close()
 
 
 def _ready(port: int) -> bool:
