@@ -121,11 +121,15 @@ class Request:
         return values[0] if values else None
 
     def query_int(self, name: str, default: int, *, minimum: int, maximum: int) -> int:
-        """Query parameter *name* as an integer within ``[minimum, maximum]``, or *default*."""
+        """Query parameter *name* as an integer within ``[minimum, maximum]``, or *default*.
+        Only ASCII digits make one: ``str.isdigit`` also takes other scripts' digits, some
+        of which ``int`` reads (Arabic-Indic or fullwidth digits) and some not (a
+        superscript two), and the agent gateway counts a waiting read by its ASCII
+        ``wait`` (R2 section 6.6)."""
         text = self.query_value(name)
         if text is None or text == "":
             return default
-        if not text.isdigit() or not minimum <= int(text) <= maximum:
+        if not (text.isascii() and text.isdigit()) or not minimum <= int(text) <= maximum:
             raise RequestError(
                 400,
                 ErrorCode.INVALID_REQUEST,
