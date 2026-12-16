@@ -9,12 +9,21 @@ the listing of Codex-side skill installations, and the read of a task's events, 
 to 25 s with no lock held; a task as read carries its events summary (R2 section 7.1). Codex
 replies here to a worker's question and reads the reply's receipt, which may wait the same way
 (R2 sections 6.3 and 7.1).
+
+R2 (section 6.6) bounds the requests in progress, each counted from its authentication until
+its route has answered (:class:`~orbital_core.host.utils.GatewayLimiter`): 16 at once, of
+which submissions, replies, and task or selection reads may take all and every other request
+12, and 4 (``ORBITAL_EVENT_MAX_WAITERS``) event reads waiting per credential. A request that
+finds no slot is refused at once: ``429 too_many_waiters``, or on R1's routes R1's own
+``409 server_busy``. An unauthenticated request is refused ``401`` before it takes a slot.
 """
 
 from __future__ import annotations
 
+from collections.abc import Hashable
 from typing import TYPE_CHECKING, Any, cast
 
+from orbital_core.bridges.auth.utils import PROTOCOL_VERSION
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.event_page import (
     DEFAULT_PAGE_EVENTS,
@@ -35,11 +44,11 @@ from orbital_core.bridges.server.json_request_handler import (
     Request,
     RequestError,
 )
-from orbital_core.bridges.server.utils import health_document
 from orbital_core.bridges.utils import (
     CAPABILITIES_PATH,
     HEALTH_PATH,
     SELECTION_PATH,
+    SERVICE_NAME,
     SESSION_REQUESTS_PATH,
     SESSIONS_PATH,
     SKILL_INSTALLATIONS_PATH,
@@ -74,11 +83,26 @@ class AgentRequestHandler(JsonRequestHandler):
         return cast("AgentServer", self.server).authority
 
     def route(self, request: Request) -> Reply:
+        # R2 section 6.6: the request holds one of the gateway's slots while its route works,
+        # given back however the route ends; with none free it is refused at once.
+        limiter = cast("AgentServer", self.server).limiter
+        slot = limiter.take(reserved=_reserved(request), waiter=_waiter(request))
+        if isinstance(slot, str):
+            code = ErrorCode.SERVER_BUSY if _r1_route(request) else ErrorCode.TOO_MANY_WAITERS
+            raise RequestError.of(code, slot)
+        try:
+            return self._route(request)
+        finally:
+            limiter.give(slot)
+
+    def _route(self, request: Request) -> Reply:
         # R1's routes match the whole target, query included, exactly as R1 does.
         target = request.target
         if target == HEALTH_PATH:
             self.require_method(request, "GET")
-            return Reply(200, health_document())
+            # R1's body, as bridges/server/utils.health_document builds it: section 9 keeps
+            # the host off every server module but json_request_handler.
+            return Reply(200, {"service": SERVICE_NAME, "protocol_version": PROTOCOL_VERSION})
         if target == TASKS_PATH:
             self.require_method(request, "POST")
             return self._submit_v1(request)
@@ -308,6 +332,50 @@ def _request_id(value: str) -> str:
             "The request id in the path is not a canonical, lowercase UUID version 4.",
         )
     return value
+
+
+def _r1_route(request: Request) -> bool:
+    """Whether *request* is to one of R1's routes, matched as :meth:`AgentRequestHandler._route`
+    matches them (the whole target): a refusal there is R1's ``409 server_busy``, R1 having no
+    ``too_many_waiters`` (whose R1 equivalent, ``invalid_request``, would misstate it)."""
+    target = request.target
+    return target in (HEALTH_PATH, TASKS_PATH) or task_id_from_path(target) is not None
+
+
+def _reserved(request: Request) -> bool:
+    """Whether *request* may take the gateway's last four slots (R2 section 6.6): a submission
+    (``POST /v2/tasks``, ``POST /v2/session-requests``, R1's ``POST /v1/tasks``), a reply
+    (``POST /v2/tasks/<id>/replies``), or a task or selection read (``GET /v2/tasks/<id>``,
+    R1's ``GET /v1/tasks/<id>``, ``GET /v2/selection``). A receipt read, which may wait, is
+    general."""
+    method, path = request.method, request.path
+    task = path_segments(path, V2_TASKS_PATH + "/")
+    if method == "POST":
+        if request.target == TASKS_PATH or path in (V2_TASKS_PATH, SESSION_REQUESTS_PATH):
+            return True
+        return task is not None and task[1:] == (TASK_REPLIES,)
+    if method == "GET":
+        if path == SELECTION_PATH or task_id_from_path(request.target) is not None:
+            return True
+        return task is not None and len(task) == 1
+    return False
+
+
+def _waiter(request: Request) -> Hashable | None:
+    """The credential an event read that will wait counts against (R2 section 6.6): the key
+    that verified ``GET /v2/tasks/<id>/events`` with one valid ``wait`` from 1 to 25 s;
+    ``None`` for any other request, one the route refuses included."""
+    if request.method != "GET":
+        return None
+    task = path_segments(request.path, V2_TASKS_PATH + "/")
+    if task is None or task[1:] != (TASK_EVENTS,):
+        return None
+    waits = request.query_values("wait")
+    if len(waits) != 1 or not (waits[0].isascii() and waits[0].isdigit()):
+        return None
+    if not 0 < int(waits[0]) <= MAX_WAIT_SECONDS:
+        return None
+    return request.key
 
 
 def _v1_record(record: TaskRecord, status: int) -> Reply:
