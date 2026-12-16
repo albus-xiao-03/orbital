@@ -7,7 +7,7 @@ attestation is fetched from the relay before the lock is taken (section 8.1, ste
 launcher's account of a session's context before a document is rendered (section 6.4), and a
 decision's signature is verified before the state checks that need the lock (section 8.3). A
 refusal is an :class:`AuthorityError` whose code carries its HTTP status; a refused request
-records nothing.
+records nothing but the content-free receipts R2 keeps (below).
 
 Codex's requests (``create_and_select`` and ``switch``) are validated and recorded with their next
 input, a create reserving its fresh session's id; one is open at a time, and it closes on your
@@ -51,6 +51,18 @@ command is sent once before the answer. The forwarder (:meth:`SessionAuthority.f
 learns a lost answer by the command's id and sends the same command again only to the executor
 epoch it was recorded under; otherwise the reply's outcome is unknown. A task may name the
 settled task it follows up (``follow_up_of``).
+
+R2's credential guard (R2 section 6.7; :class:`CredentialGuard`): every prompt, every proposal's
+brief and purpose, every reply and your own briefs are checked for a credential the host holds
+(the live coordinator credential, the executor, launcher and relay keys, the exec and exec control
+tokens of the dispatch holding the slot) before anything is persisted. The answer is judged once,
+before the relay is asked and only for an id not yet held, and a refusal
+(``payload_contains_credential``) is raised right after the known-id checks. A refused task or
+proposal leaves a content-free receipt for 24 hours, written once the intake's transaction rolled
+back and served by the task's or the request's read while no record holds the id. K11 (R2 section
+13): a delegation refused or closed ``stale_selection`` leaves its brief's digest for 24 hours,
+and a task later taken in with that brief is marked in the timeline
+(``redelegated_after_selection_change``): detection only.
 """
 
 from __future__ import annotations
@@ -177,7 +189,7 @@ from orbital_core.bridges.models.utils import (
 )
 from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode, WorkerSkillScope
 from orbital_core.bridges.models.working_state import REPORT_CAPACITY, WorkingState
-from orbital_core.bridges.reports.utils import EventBounds
+from orbital_core.bridges.reports.utils import CredentialGuard, EventBounds
 from orbital_core.bridges.utils import encode_base64
 from orbital_core.host.authority_store import (
     AttestationUse,
@@ -188,6 +200,7 @@ from orbital_core.host.authority_store import (
     DrainRow,
     ExtensionRow,
     IssuedDocument,
+    RefusalReceiptRow,
     ReplyRow,
     ReservationRow,
     SelectionRow,
@@ -250,6 +263,7 @@ from orbital_core.host.utils import (
     DispatchRun,
     HeldError,
     LinkError,
+    LiveTokens,
     StoppingError,
     new_credential,
     token_digest,
@@ -260,6 +274,13 @@ LOG = logging.getLogger("orbital.host.authority")
 # R1's default maximum execution timeout (ORBITAL_BRIDGE_MAX_EXECUTION_TIMEOUT), kept by the host.
 MAX_EXECUTION_TIMEOUT_SECONDS = 14400
 MAX_BRIEF_BYTES = 1024 * 1024
+# R2 section 6.7 (D14) and section 13 (K11): how long a refusal receipt is kept; the answers to a
+# submission carrying a credential the host holds, with and without a receipt.
+RECEIPT_KEEP = timedelta(hours=24)
+CREDENTIAL_REFUSED = "The request carries a credential ORBITAL holds; nothing was kept."
+CREDENTIAL_REFUSED_KEPT = (
+    "The request carries a credential ORBITAL holds; nothing was kept but a refusal receipt."
+)
 DEFAULT_CUTOFF = timedelta(minutes=30)
 DEFAULT_APPROVAL = timedelta(minutes=30)
 DEFAULT_PURPOSE = "selected by the operator"
@@ -656,7 +677,9 @@ class _ReplyPrior:
     """What judging a reply needs from the executor and the relay, asked for before the lock,
     and the state it was asked for: whether the task was found and the host held the reply id;
     whether the executor was asked for its receipt, could be, and what it holds; and, for an
-    id the host did not hold on a running task, the relay's attestation of the command."""
+    id the host did not hold on a running task, the relay's attestation of the command; R2
+    (section 6.7): for such an id, whether its body carries a credential the host holds, judged
+    before the relay is asked (``None``: not judged)."""
 
     found_task: bool = False
     known: bool = False
@@ -664,6 +687,7 @@ class _ReplyPrior:
     reachable: bool = False
     receipt: ExecutorReplyReceipt | None = None
     fetched: _Fetched | None = None
+    carries: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -694,6 +718,7 @@ class SessionAuthority(TransitionCoordinator):
         capacity: CapacitySizes | None = None,
         deferred_task_max_seconds: int = DEFAULT_DEFERRED_TASK_MAX_SECONDS,
         meter: StoreMeter | None = None,
+        key_texts: Sequence[str] = (),
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         if retained_tasks < 1:
@@ -763,6 +788,13 @@ class SessionAuthority(TransitionCoordinator):
         # the reply alone.
         self._sending: dict[str, int] = {}
         self._sending_lock = threading.Lock()
+        # R2 (section 6.7): the component keys' texts (each as its file holds it and in its
+        # bytes' own form, ``credential_texts``), and the token digests of the dispatch the
+        # host carried last, which the credential guard checks submissions for. A text too
+        # short to be a key is refused here (``ValueError``).
+        self._key_texts = tuple(key_texts)
+        CredentialGuard(texts=self._key_texts)
+        self._live_tokens = LiveTokens()
         self._reload_key()
 
     @property
@@ -816,6 +848,86 @@ class SessionAuthority(TransitionCoordinator):
             )
             for listener in self._listeners:
                 listener(self._key)
+
+    # --- the credential guard and refusal receipts (R2 section 6.7, D14; section 13, K11) --
+
+    def _credential_guard(self) -> CredentialGuard:
+        """The credentials the host holds (R2 section 6.7): the live coordinator credential's
+        text, the executor, launcher and relay keys' texts (as their files hold them and in
+        their bytes' own form), and the exec and exec control tokens of the dispatch holding
+        the slot, by digest. Built for each check and read without the lock: a credential
+        issued meanwhile cannot be in a text written before it."""
+        return CredentialGuard(
+            texts=(*self._key_texts, *self._store.live_secrets()),
+            digests=self._live_tokens.digests(self._slot),
+        )
+
+    def _carries_credential(self, *texts: str) -> bool:
+        """Whether any of *texts* carries a credential the host holds: yes or no only, never
+        which or where."""
+        guard = self._credential_guard()
+        return any(guard.found_in(text) for text in texts)
+
+    def _credential_refusal(
+        self, what: str, message: str, *, task_id: str | None = None
+    ) -> AuthorityError:
+        """The refusal of a submission carrying a credential the host holds, logged by what it
+        was and its id: never the payload or the credential."""
+        LOG.info("%s refused: %s", what, ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL.value)
+        return AuthorityError(ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL, message, task_id=task_id)
+
+    def _keep_refusal(
+        self, task_id: str, source: str, digest: str, code: ErrorCode, now: datetime
+    ) -> None:
+        """Keep a refusal receipt (R2 section 6.7, D14; section 13, K11), the one record a
+        refused submission leaves: written once the current transaction has rolled back, in a
+        transaction of its own, under the store's lock and the authority's, which the intake
+        holds. A receipt the store cannot write is only logged: the refusal stands."""
+        receipt = RefusalReceiptRow(task_id, source, digest, code.value, now)
+        store = self._store
+
+        def keep() -> None:
+            with store.transaction():
+                store.put_refusal_receipt(receipt, expired_before=now - RECEIPT_KEEP)
+
+        store.after_rollback(keep)
+
+    def _served_receipt(self, receipt_id: str, source: str) -> RefusalReceiptRow | None:
+        """The receipt a read serves for an id no record holds (R2 section 6.7, D14): a
+        ``payload_contains_credential`` one of *source* (``task`` or ``request``), refused less
+        than 24 hours ago. K11's rows are never served."""
+        row = self._store.refusal_receipt(receipt_id)
+        if (
+            row is None
+            or row.source != source
+            or row.code != ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL.value
+            or row.refused_at <= self._now() - RECEIPT_KEEP
+        ):
+            return None
+        return row
+
+    def _mark_redelegation(self, record: TaskRecord, now: datetime) -> None:
+        """R2 section 13 (K11), detection only: a task taken in with the brief of a delegation
+        refused or closed ``stale_selection`` in the last 24 hours is marked in the timeline,
+        your view ("re-delegated after a selection change"), naming the latest such delegation;
+        nothing else changes."""
+        refused = self._store.refusals_of(
+            ErrorCode.STALE_SELECTION.value, record.prompt_sha256, now - RECEIPT_KEEP
+        )
+        if not refused:
+            return
+        self._store.record(
+            "redelegated_after_selection_change",
+            now,
+            epoch=self._epoch.value,
+            subject=record.task_id,
+            detail={
+                "refused_task_id": refused[0].task_id,
+                "refused_at": format_time(refused[0].refused_at),
+                "claude_session_id": record.claude_session_id,
+                "selection_revision": record.selection_revision,
+            },
+        )
 
     # --- reads ---------------------------------------------------------------------------
 
@@ -927,11 +1039,26 @@ class SessionAuthority(TransitionCoordinator):
         """``GET /v2/tasks/<id>`` (R2 section 7.1): the task as :meth:`task_read` shows it,
         with ``host_instance_id`` beside the record's keys, as on every read (a change tells
         the client the host service restarted); a client parses the record ignoring the keys
-        it does not know (D14)."""
-        return {
-            **self.task_read(task_id).to_dict(),
-            "host_instance_id": self._epoch.host_instance_id,
-        }
+        it does not know (D14). R2 (section 6.7, D14): for an id no task holds, the refusal
+        receipt kept for it answers instead, ``{"task_id", "refused", "at", "payload_sha256"}``,
+        for 24 hours; a task always wins over a receipt."""
+        try:
+            record = self.task_read(task_id)
+        except AuthorityError as exc:
+            receipt = (
+                self._served_receipt(task_id, "task")
+                if exc.code is ErrorCode.UNKNOWN_TASK
+                else None
+            )
+            if receipt is None:
+                raise
+            return {
+                "task_id": task_id,
+                "refused": receipt.code,
+                "at": format_time(receipt.refused_at),
+                "payload_sha256": receipt.payload_sha256,
+            }
+        return {**record.to_dict(), "host_instance_id": self._epoch.host_instance_id}
 
     def with_events(self, task: TaskRecord) -> TaskRecord:
         """*task* as :meth:`task_read` shows it, for a record just written (an intake's)."""
@@ -1407,12 +1534,17 @@ class SessionAuthority(TransitionCoordinator):
                 task_id=submission.task_id,
             )
         fetched = None
+        carries = None
         if self._store.task(submission.task_id) is None:
-            fetched = self._fetch_attested(submission.attested, f"task {submission.task_id}")
+            # R2 (section 6.7): the credential guard's answer, once and before the relay is
+            # asked, so a refused prompt costs no relay query and no attestation wait.
+            carries = self._carries_credential(submission.prompt)
+            if not carries:
+                fetched = self._fetch_attested(submission.attested, f"task {submission.task_id}")
         with self._lock:
             now = self._now()
             with self._store.transaction():
-                record, created = self._intake(submission, key, fetched, now)
+                record, created = self._intake(submission, key, fetched, now, carries)
         if created and record.dispatch_state in WAITING_STATES:
             self._begin_dispatch(record.task_id)
         if created and record.attestation_id is not None:
@@ -1442,6 +1574,7 @@ class SessionAuthority(TransitionCoordinator):
         key: CoordinatorKey,
         fetched: _Fetched | None,
         now: datetime,
+        carries: bool | None = None,
     ) -> tuple[TaskRecord, bool]:
         task_id = submission.task_id
         # 1. An open engagement, named by the request; the credential still the live one.
@@ -1478,6 +1611,16 @@ class SessionAuthority(TransitionCoordinator):
         if self._store.is_retired(task_id):
             raise AuthorityError(
                 ErrorCode.TASK_ID_CONFLICT, f"Task id {task_id} is retired.", task_id=task_id
+            )
+        # R2 (section 6.7): a prompt carrying a credential the host holds is refused before
+        # anything is persisted; it leaves only a refusal receipt (judged here if it was not
+        # before the lock).
+        if carries is None:
+            carries = self._carries_credential(submission.prompt)
+        if carries:
+            self._keep_refusal(task_id, "task", payload, ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL, now)
+            raise self._credential_refusal(
+                f"task {task_id}", CREDENTIAL_REFUSED_KEPT, task_id=task_id
             )
         if reserved_prefix(submission.prompt):
             raise AuthorityError(
@@ -1516,6 +1659,11 @@ class SessionAuthority(TransitionCoordinator):
         )
         expected = (submission.expected_session_id, submission.expected_selection_revision)
         if submission.expected_selection_revision is not None and expected != current:
+            # R2 section 13 (K11): the refused brief's digest is kept 24 hours; a later
+            # delegation of the same brief is marked in the timeline.
+            self._keep_refusal(
+                task_id, "task", submission.prompt_sha256, ErrorCode.STALE_SELECTION, now
+            )
             raise AuthorityError(
                 ErrorCode.STALE_SELECTION,
                 f"The task targets session {expected[0]} at revision {expected[1]}; the "
@@ -1598,6 +1746,7 @@ class SessionAuthority(TransitionCoordinator):
                 "follow_up_of": record.follow_up_of,
             },
         )
+        self._mark_redelegation(record, now)
         if record.deferred is not None:
             self._note_deferral(record.task_id, None, record.deferred, now)
         return record, True
@@ -1887,8 +2036,12 @@ class SessionAuthority(TransitionCoordinator):
             else:
                 prior = replace(prior, asked=True, reachable=True, receipt=receipt)
         if not known and not task.is_settled:
-            fetched = self._fetch_attested(request.attested, f"reply {request.reply_id}")
-            prior = replace(prior, fetched=fetched)
+            # R2 (section 6.7): the credential guard's answer, before the relay is asked.
+            carries = self._carries_credential(request.body)
+            prior = replace(prior, carries=carries)
+            if not carries:
+                fetched = self._fetch_attested(request.attested, f"reply {request.reply_id}")
+                prior = replace(prior, fetched=fetched)
         return prior
 
     def _take_reply(
@@ -2053,8 +2206,16 @@ class SessionAuthority(TransitionCoordinator):
         thread-bound engagement thread C's attestation of the exact command; then, in the
         caller's transaction, its ``deliver_reply`` recorded, its event and row, its question
         answered and the attestation consumed. A refused reply records nothing and never
-        starts anything: only an explicit follow-up does."""
+        starts anything: only an explicit follow-up does. R2 (section 6.7): first, a reply
+        carrying a credential the host holds is refused, and leaves no receipt."""
         task_id = task.task_id
+        carries = prior.carries
+        if carries is None:
+            carries = self._carries_credential(request.body)
+        if carries:
+            raise self._credential_refusal(
+                f"reply {request.reply_id} to task {task_id}", CREDENTIAL_REFUSED, task_id=task_id
+            )
         if task.is_settled:
             raise AuthorityError(
                 ErrorCode.TASK_SETTLED,
@@ -2332,13 +2493,19 @@ class SessionAuthority(TransitionCoordinator):
                 ErrorCode.UNAUTHORIZED, "The request was not signed with a coordinator credential."
             )
         fetched = None
+        carries = None
         if self._store.request(submission.request_id) is None:
-            fetched = self._fetch_attested(submission.attested, f"request {submission.request_id}")
+            # R2 (section 6.7): the credential guard's answer, before the relay is asked.
+            carries = self._carries_credential(submission.brief, submission.purpose)
+            if not carries:
+                fetched = self._fetch_attested(
+                    submission.attested, f"request {submission.request_id}"
+                )
         with self._lock:
             now = self._now()
             self._refresh_requests(now)
             with self._store.transaction():
-                request, created = self._request_intake(submission, key, fetched, now)
+                request, created = self._request_intake(submission, key, fetched, now, carries)
             answer = self._request_answer(request)
         if created and request.attestation_id is not None:
             self.report_attestations()
@@ -2350,6 +2517,7 @@ class SessionAuthority(TransitionCoordinator):
         key: CoordinatorKey,
         fetched: _Fetched | None,
         now: datetime,
+        carries: bool | None = None,
     ) -> tuple[SessionRequest, bool]:
         request_id = submission.request_id
         # 1. An open engagement, named by the request; the credential still the live one.
@@ -2370,6 +2538,15 @@ class SessionAuthority(TransitionCoordinator):
             raise AuthorityError(
                 ErrorCode.REQUEST_ID_CONFLICT, f"Request id {request_id} is retired."
             )
+        # R2 (section 6.7): a brief or purpose carrying a credential the host holds is refused
+        # before anything is persisted; it leaves only a refusal receipt.
+        if carries is None:
+            carries = self._carries_credential(submission.brief, submission.purpose)
+        if carries:
+            self._keep_refusal(
+                request_id, "request", payload, ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL, now
+            )
+            raise self._credential_refusal(f"request {request_id}", CREDENTIAL_REFUSED_KEPT)
         # 4. Thread C's attestation, on a bound engagement.
         attestation = None
         if bound:
@@ -2493,6 +2670,15 @@ class SessionAuthority(TransitionCoordinator):
             self._refresh_requests(self._now())
             request = self._store.request(request_id)
             if request is None:
+                # R2 (section 6.7, D14): the refusal receipt kept for the id, for 24 hours.
+                receipt = self._served_receipt(request_id, "request")
+                if receipt is not None:
+                    return {
+                        "request_id": request_id,
+                        "refused": receipt.code,
+                        "at": format_time(receipt.refused_at),
+                        "payload_sha256": receipt.payload_sha256,
+                    }
                 raise AuthorityError(
                     ErrorCode.REQUEST_NOT_FOUND, f"No request with id {request_id} is known."
                 )
@@ -3052,6 +3238,10 @@ class SessionAuthority(TransitionCoordinator):
                 ErrorCode.PAYLOAD_TOO_LARGE, f"The brief exceeds {MAX_BRIEF_BYTES} bytes."
             )
         purpose = _order_optional_text(order, "purpose")
+        # R2 (section 6.7): your brief is a prompt too; one carrying a credential the host holds
+        # is refused before anything is recorded, and leaves no receipt.
+        if self._carries_credential(brief, purpose or ""):
+            raise self._credential_refusal(f"decision {decision_id}'s brief", CREDENTIAL_REFUSED)
         included = _included_instructions(order.get("instructions"))
         # The worker skill registered, and the launcher's account of the session, before the
         # lock.
@@ -3129,6 +3319,9 @@ class SessionAuthority(TransitionCoordinator):
             raise AuthorityError(
                 ErrorCode.INVALID_REQUEST, "A new session needs its purpose (--purpose)."
             )
+        # R2 (section 6.7): as for a selection's brief.
+        if self._carries_credential(brief, purpose):
+            raise self._credential_refusal(f"decision {decision_id}'s brief", CREDENTIAL_REFUSED)
         included = _included_instructions(order.get("instructions"))
         # The worker skill registered, and the launcher's account of a new session's context,
         # before the lock.
@@ -4542,6 +4735,12 @@ class SessionAuthority(TransitionCoordinator):
         )
         self._store.put_task(closed)
         self._store.clear_task_prompt(task.task_id)
+        if code is ErrorCode.STALE_SELECTION:
+            # R2 section 13 (K11): the brief's digest, kept 24 hours from the closure.
+            self._store.put_refusal_receipt(
+                RefusalReceiptRow(task.task_id, "task", task.prompt_sha256, code.value, now),
+                expired_before=now - RECEIPT_KEEP,
+            )
         self._store.record(
             "task_closed",
             now,
@@ -5445,7 +5644,7 @@ class SessionAuthority(TransitionCoordinator):
                 detail={"dispatch_id": dispatch_id, "deadline_at": format_time(deadline)},
             )
         self._slot = task.task_id
-        return DispatchRun(
+        run = DispatchRun(
             task.task_id,
             dispatch_id,
             grant,
@@ -5456,6 +5655,8 @@ class SessionAuthority(TransitionCoordinator):
             control_digest=token_digest(control_token),
             reservation_id=reservation_id if grant.worker_reports is True else None,
         )
+        self._live_tokens.note(run)  # R2 section 6.7: guarded while its task holds the slot
+        return run
 
     def _announce(self, run: DispatchRun) -> bool:
         """``open_tools``: the executor learns the dispatch's token digests and deadline
