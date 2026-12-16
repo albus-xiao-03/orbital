@@ -47,12 +47,19 @@ Each report on the worker socket is judged in this order; the methods name the s
    cutoff hook again (``503 time_bound_unavailable`` as at step 5), then a drain ticket,
    which only an ``open`` window gives (else
    ``capability_expired``, counted late); then the report is validated: its kind and
-   payload (``400``), its size (``413``), the rate, the quotas and the control reserve's
-   part (``429``);
+   payload (``400``), its size (``413``), the credentials it may not carry (``400
+   payload_contains_credential``: the executor key, a capability not yet closed, a live
+   dispatch's exec or exec control token; R2 section 6.6), the rate, the quotas and the
+   control reserve's part (``429``);
 8. stored: one transaction writes the outbox row and the counters (``202``); the ticket
    is checked again before it commits.
 
-From step 3 on, every refusal is counted in ``refused_reports``.
+From step 3 on, every refusal is counted in ``refused_reports``. The worker socket's limits
+(section 6.6) judge no request, so their refusals, ``429 too_many_waiters`` at once, are
+counted nowhere: at most 8 requests in progress on the socket (before step 2), at most
+``max_waiters`` of one anchor's (once step 6 attributes the speaker), and at most
+:data:`REPLY_WAITS_PER_QUESTION` fetches waiting for one question's reply
+(:meth:`CapabilityRegistry.fetch`).
 
 A report's counters (received, bytes by part, the last sequences, ``refused_reports``,
 ``refused_late``) are in its capability's ``document``. Each is written in the same
@@ -66,9 +73,11 @@ Questions and replies (sections 6.3, 6.6, 7.2, 7.3):
   :data:`QUESTIONS_PER_TASK` are asked in all (``429 question_quota_exhausted``). A
   ``reply_used`` must name a reply delivered to the task (``404 reply_not_found``);
 * the helper's reply fetch and acknowledgement are judged as a report is, steps 2, 3 and 5
-  to 7, with a drain ticket from their admission; a fetch waiting for its reply holds none;
+  to 7, with a drain ticket from their admission; a fetch waiting for its reply holds none,
+  and at most :data:`REPLY_WAITS_PER_QUESTION` wait for one question's reply at once;
 * the host's ``deliver_reply`` stores a reply only while its task's window is open, under a
-  drain ticket (:meth:`CapabilityRegistry.deliver`).
+  drain ticket, and never one that carries a credential the executor holds
+  (``payload_contains_credential``; :meth:`CapabilityRegistry.deliver`).
 
 The document also keeps the store identity (``instance_id``) and the executor's epoch at
 issue, which make the store's history since the task's ``open_tools`` continuous, the
@@ -90,7 +99,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -138,8 +147,11 @@ from orbital_core.bridges.reports.utils import (
     DRAIN_SECONDS,
     OUTBOX_PROGRESS_SHARE,
     PROGRESS_EVENTS_PER_TASK,
+    REPLY_WAITS_PER_QUESTION,
+    CredentialGuard,
     EventBounds,
     ReportBounds,
+    Slots,
     check_worker_payload,
     new_capability,
     token_digest,
@@ -405,8 +417,11 @@ def _same_content(stored: StoredReport, request: ReportRequest) -> bool:
 class CapabilityRegistry:
     """Capabilities, windows and admission over a :class:`ReportOutbox`, and the replies and
     capacity reservations beside it. *instance_id* and *epoch* are the executor's store
-    identity and epoch, which each capability records at issue. Thread-safe; call
-    :meth:`startup` once before serving, then :meth:`start` the drain thread."""
+    identity and epoch, which each capability records at issue. *key_texts* (the executor
+    key's) and *token_digests* (the live dispatches' exec and exec control token digests)
+    are, with the capabilities not yet closed, the credentials no report may carry
+    (:meth:`_credential_guard`). Thread-safe; call :meth:`startup` once before serving,
+    then :meth:`start` the drain thread."""
 
     def __init__(
         self,
@@ -417,6 +432,8 @@ class CapabilityRegistry:
         epoch: str,
         drain_seconds: float = DRAIN_SECONDS,
         cutoff: Callable[[str], CloseReason | None] | None = None,
+        key_texts: Sequence[str] = (),
+        token_digests: Callable[[], Iterable[str]] | None = None,
         now: Callable[[], datetime] = utc_now,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -426,12 +443,16 @@ class CapabilityRegistry:
         self._instance_id = instance_id
         self._epoch = epoch
         self._cutoff = cutoff
+        self._key_texts = tuple(key_texts)
+        CredentialGuard(texts=self._key_texts)  # a text too short to guard fails here
+        self._token_digests = token_digests
         self._store = outbox.store
         self._bounds = bounds
         self._drain_seconds = drain_seconds
         self._now = now
         self._monotonic = monotonic
         self._rate = RateLimiter(bounds.progress_rate, bounds.progress_burst, monotonic)
+        self._reply_waits = Slots(REPLY_WAITS_PER_QUESTION)
         self._lock = threading.Condition()
         self._issuing = threading.Lock()
         self._by_dispatch: dict[str, Capability] = {}
@@ -670,7 +691,9 @@ class CapabilityRegistry:
         """Steps 5 to 7: the window (the cutoff hook first), the speaker, then, at the
         admission instant, the cutoff hook again and a drain ticket, which only an open
         window gives. The ticket and the admission instant, or the refusal: while the hook
-        cannot judge the deadline, ``time_bound_unavailable`` (:meth:`_unjudged`)."""
+        cannot judge the deadline, ``time_bound_unavailable`` (:meth:`_unjudged`). *speaker*
+        may raise to refuse the request outright (the worker socket's limit per anchor,
+        section 6.6), before any ticket is taken."""
         try:
             self._judge_cutoff(capability)
         except TimeBoundUnavailableError:
@@ -754,6 +777,22 @@ class CapabilityRegistry:
             return self._refuse_admitted(ticket, ErrorCode.PAYLOAD_TOO_LARGE, str(exc))
         except ValueError as exc:
             return self._refuse_admitted(ticket, ErrorCode.INVALID_REQUEST, str(exc))
+        try:
+            guard = self._credential_guard()
+        except ReportStoreError as exc:
+            return self._lost(ticket, str(exc))
+        if guard.found_in_value(payload):
+            # K4: logged without the payload.
+            LOG.info(
+                "a report of task %s refused: %s",
+                capability.task_id,
+                ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL.value,
+            )
+            return self._refuse_admitted(
+                ticket,
+                ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL,
+                "the report carries a credential the executor holds; nothing was stored",
+            )
         if kind is EventKind.REPLY_USED:
             try:
                 used = self._replies.find(str(payload["reply_id"]))
@@ -778,6 +817,22 @@ class CapabilityRegistry:
             return self._settled_retry(ticket, request)
         except ReportStoreError as exc:
             return self._lost(ticket, str(exc))
+
+    def _credential_guard(self) -> CredentialGuard:
+        """The credentials this executor holds, which no report may carry (R2 sections 6.6
+        and 13, K4): the executor key's text, every capability not yet closed (the reporting
+        task's own included) and the live dispatches' exec and exec control tokens, the last
+        two by the digests the record keeps. Raises :class:`ReportStoreError` when the live
+        tokens cannot be read."""
+        with self._lock:
+            digests = [
+                capability.digest
+                for capability in self._by_dispatch.values()
+                if capability.state is not CapabilityState.CLOSED
+            ]
+        if self._token_digests is not None:
+            digests.extend(self._token_digests())
+        return CredentialGuard(texts=self._key_texts, digests=digests)
 
     def _write(
         self,
@@ -941,14 +996,17 @@ class CapabilityRegistry:
            very command, whose record was then not written, ``applied`` again; otherwise a
            later delivery, ``reply_redelivery_refused``, the event of that name written;
         2. another reply to the question stored: ``question_answered`` (one per question, D9);
-        3. the task's newest capability not issued by this executor process: the store's
+        3. the body carrying a credential this executor holds (its key, a capability not yet
+           closed, a live dispatch's exec or exec control token; R2 section 6.6):
+           ``payload_contains_credential``, and nothing is written;
+        4. the task's newest capability not issued by this executor process: the store's
            history since the task's ``open_tools`` is not continuous (another store identity
            or epoch, or no capability), so its absence of a record proves nothing:
            ``history_unknown``, and nothing is written;
-        4. the window open: the reply is stored under a drain ticket, holding one share of
+        5. the window open: the reply is stored under a drain ticket, holding one share of
            the task's replies part until its acknowledgement: ``applied``, with the
            executor's receipt;
-        5. otherwise admission has closed: ``admission_closed``, and ``reply_not_delivered``
+        6. otherwise admission has closed: ``admission_closed``, and ``reply_not_delivered``
            written: the reply was never stored and never can be.
 
         Raises :class:`ReportStoreError` when the record fails, and
@@ -966,6 +1024,14 @@ class CapabilityRegistry:
         known = self._known_delivery(command_id, reply, bound)
         if known is not None:
             return known
+        if self._credential_guard().found_in(reply.body):
+            # K4: logged without the body.
+            LOG.info(
+                "a reply to task %s refused: %s",
+                reply.task_id,
+                DeliveryRefusal.PAYLOAD_CONTAINS_CREDENTIAL.value,
+            )
+            return Delivery.refused(DeliveryRefusal.PAYLOAD_CONTAINS_CREDENTIAL)
         capability = self._continuous(reply.task_id)
         if capability is None:
             return Delivery.refused(DeliveryRefusal.HISTORY_UNKNOWN)
@@ -1084,7 +1150,10 @@ class CapabilityRegistry:
         acknowledged one returns its acknowledged form, uncounted. None is waited for up to
         the request's ``wait``, or until the window closes, without holding the drain;
         then the answer is ``{"reply": null, "remaining_execution_seconds"}``, from
-        *remaining*, the seconds a dispatch has left."""
+        *remaining*, the seconds a dispatch has left. At most
+        :data:`REPLY_WAITS_PER_QUESTION` fetches wait for one question at once (section
+        6.6): one more that would wait is refused at once, ``429 too_many_waiters``, and not
+        counted."""
         try:
             capability = self._capability(token, request.task_id)
             if isinstance(capability, Admission):
@@ -1097,6 +1166,7 @@ class CapabilityRegistry:
         holding: Ticket | None = admitted[0]
         deadline = self._monotonic() + request.wait
         task_id, question = capability.task_id, request.question_event_id
+        waiting: tuple[str, str] | None = None
         try:
             if not self._replies.has_question(task_id, question):
                 ticket, holding = admitted[0], None
@@ -1107,6 +1177,11 @@ class CapabilityRegistry:
                     cut_off=_REQUEST_CUT_OFF,
                 )
             reply = self._replies.for_question(task_id, question)
+            if reply is None and request.wait > 0:
+                if not self._reply_waits.take((task_id, question)):
+                    ticket, holding = admitted[0], None
+                    return self._limited(ticket)
+                waiting = (task_id, question)
             while reply is None and holding is not None:
                 left = deadline - self._monotonic()
                 if left <= 0:
@@ -1137,6 +1212,21 @@ class CapabilityRegistry:
         finally:
             if holding is not None:
                 self._settle(holding)
+            if waiting is not None:
+                self._reply_waits.give(waiting)
+
+    def _limited(self, ticket: Ticket) -> Admission:
+        """A fetch that would be one more waiting for its question's reply than
+        :data:`REPLY_WAITS_PER_QUESTION` (section 6.6): ``429 too_many_waiters`` at once, not
+        counted, since a limit judges no request; once the drain has expired its ticket, the
+        cutoff's answer."""
+        if not self._settle(ticket):
+            return _REQUEST_CUT_OFF
+        return _refusal(
+            ErrorCode.TOO_MANY_WAITERS,
+            f"{REPLY_WAITS_PER_QUESTION} fetches already wait for this question's reply, the "
+            "limit; send this one again when one of them has ended",
+        )
 
     def _open(self, capability: Capability) -> bool:
         """Whether the window is still open, the cutoff hook asked first (outside the lock).
