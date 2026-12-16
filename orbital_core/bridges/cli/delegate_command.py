@@ -45,6 +45,12 @@ exit 7). A record closed ``stale_selection`` before its task started, as a defer
 selection moved is at its release (plan R2 section 6.6), stops the command the same way, the
 answer's or the wait's: the record, then the ``stopped`` line, exit 7.
 
+A brief that contains the coordinator credential this CLI holds is refused before the retry
+record is written, and nothing is sent: ``payload_contains_credential``, exit 5 (plan R2
+section 6.7). The host refuses a brief that carries any credential it holds the same way,
+before it keeps anything of it, and keeps a receipt of the refusal for 24 hours, which
+``orbital-bridge task`` reads.
+
 ``--print-delimiter`` prints a fresh delimiter (``ORBITAL_BRIEF_`` and 32 random hex digits), a
 fresh task id and the current selection, for writing that command.
 """
@@ -194,6 +200,9 @@ class DelegateCommand:
             return _refuse(task_id, f"cannot read the brief: {exc}")
         if not prompt.strip():
             return _refuse(task_id, "the brief is empty")
+        carried = client.credential_refusal("brief", prompt)
+        if carried is not None:
+            return _refuse_with(task_id, carried.code, carried.message, EXIT_REJECTED)
         timeout = (
             client.config.execution_timeout_seconds
             if args.execution_timeout is None
