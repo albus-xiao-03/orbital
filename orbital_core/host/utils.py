@@ -1,5 +1,5 @@
-"""Static helpers of the host service: its refusals, its clock, its link client and its path
-checks."""
+"""Static helpers of the host service: its refusals, its clock, its link client, its path
+checks and the agent gateway's limits."""
 
 from __future__ import annotations
 
@@ -14,8 +14,9 @@ import secrets
 import socket
 import struct
 import sys
+import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -48,6 +49,10 @@ DISPATCH_POLL_SECONDS = 0.5
 COMMAND_BUDGET_SECONDS = 30.0
 # A pending request expires 900 s after it was recorded, or after it returned to pending (D13).
 REQUEST_LIFETIME = timedelta(seconds=900)
+# The agent gateway's requests in progress at once (R2 section 6.6's 16 connections), of which
+# 4 are kept for submissions, replies and task or selection reads.
+GATEWAY_REQUESTS = 16
+GATEWAY_RESERVED = 4
 
 
 class AuthorityError(Exception):
@@ -137,6 +142,118 @@ class DispatchRun:
     holds: set[str] = field(default_factory=set)
     reservation_id: str | None = None
     launcher_deadline_at: datetime | None = None
+
+
+class LiveTokens:
+    """The token digests of the dispatch the host carried last, which its credential guard
+    checks submissions for (R2 section 6.7: a live exec token is a credential the host
+    holds): the SHA-256 of its exec and exec control tokens, noted where its run is made, at
+    its commitment or when a restart rebuilt it. A rebuilt run knows only its exec token's
+    digest, from the launcher's record of its grant: the control token never leaves the
+    launcher and the exec service. They are live while that dispatch's task holds the slot
+    (R1a's one executing root), from its commitment until its termination is verified. The
+    host keeps a token raw only until the launcher answered ``start``, so the guard matches
+    them by digest."""
+
+    __slots__ = ("_noted",)
+
+    def __init__(self) -> None:
+        self._noted: tuple[str, tuple[str, ...]] | None = None
+
+    def note(self, run: DispatchRun) -> None:
+        """*run*'s token digests, in place of the last dispatch's."""
+        digests = tuple(digest for digest in (run.exec_digest, run.control_digest) if digest)
+        self._noted = (run.task_id, digests)
+
+    def digests(self, slot: str | None) -> tuple[str, ...]:
+        """The token digests of the dispatch of the task holding the slot (*slot*), or none
+        when no dispatch the host noted holds it."""
+        noted = self._noted
+        if noted is None or slot is None or noted[0] != slot:
+            return ()
+        return noted[1]
+
+
+@dataclass(frozen=True, slots=True)
+class GatewaySlot:
+    """What one request in progress holds of the agent gateway's limits: a reserved or a
+    general slot and, for an event read that waits, one of its credential's waits."""
+
+    reserved: bool
+    waiter: Hashable | None
+
+
+class GatewayLimiter:
+    """The agent gateway's requests in progress (R2 section 6.6), each counted from its
+    authentication until its route has answered: at most :data:`GATEWAY_REQUESTS`; of them, at
+    most 12 that are neither a submission (``POST /v2/tasks``, ``POST /v2/session-requests``,
+    R1's ``POST /v1/tasks``), a reply (``POST /v2/tasks/<id>/replies``) nor a task or selection
+    read, so the last :data:`GATEWAY_RESERVED` are always theirs; and at most *max_waiters*
+    (``ORBITAL_EVENT_MAX_WAITERS``) event reads waiting at once per credential. A request that
+    finds no slot is refused at once, never queued. One lock judges all three, so a general
+    request never takes a reserved slot. Thread-safe."""
+
+    def __init__(self, max_waiters: int) -> None:
+        if isinstance(max_waiters, bool) or not isinstance(max_waiters, int) or max_waiters < 1:
+            raise ValueError("max_waiters must be an integer of at least 1")
+        self._max_waiters = max_waiters
+        self._lock = threading.Lock()
+        self._requests = 0
+        self._general = 0
+        self._waits: dict[Hashable, int] = {}
+
+    @property
+    def max_waiters(self) -> int:
+        return self._max_waiters
+
+    def take(self, *, reserved: bool, waiter: Hashable | None = None) -> GatewaySlot | str:
+        """A slot for one request: *reserved* for a submission, a reply, or a task or
+        selection read; *waiter*, the credential of an event read that waits. The slot to
+        give back, or, when none is free, why not, and nothing is held."""
+        with self._lock:
+            if self._requests >= GATEWAY_REQUESTS:
+                return (
+                    f"The bridge is answering {GATEWAY_REQUESTS} requests, its limit; send "
+                    "this one again when one of them has ended."
+                )
+            general = GATEWAY_REQUESTS - GATEWAY_RESERVED
+            if not reserved and self._general >= general:
+                return (
+                    f"The bridge is answering {general} requests other than submissions, "
+                    "replies, and task or selection reads, its limit for them; send this "
+                    "one again when one of them has ended."
+                )
+            if waiter is not None and self._waits.get(waiter, 0) >= self._max_waiters:
+                return (
+                    f"This credential has {self._max_waiters} event reads waiting, its "
+                    "limit (ORBITAL_EVENT_MAX_WAITERS); send this one again when one of "
+                    "them has ended, or read without waiting."
+                )
+            self._requests += 1
+            if not reserved:
+                self._general += 1
+            if waiter is not None:
+                self._waits[waiter] = self._waits.get(waiter, 0) + 1
+            return GatewaySlot(reserved, waiter)
+
+    def give(self, slot: GatewaySlot) -> None:
+        """Give back what *slot* holds, once its request has been answered or refused."""
+        with self._lock:
+            self._requests -= 1
+            if not slot.reserved:
+                self._general -= 1
+            if slot.waiter is not None:
+                left = self._waits[slot.waiter] - 1
+                if left:
+                    self._waits[slot.waiter] = left
+                else:
+                    del self._waits[slot.waiter]
+
+    def counts(self) -> tuple[int, int, int]:
+        """The requests in progress, the general ones among them, and the event reads
+        waiting (every credential's)."""
+        with self._lock:
+            return self._requests, self._general, sum(self._waits.values())
 
 
 @dataclass(frozen=True, slots=True)
