@@ -92,6 +92,11 @@ class ErrorCode(StrEnum):
     # rejected, v2 (R2): delegate --resend checked against its retry record; client only
     RESEND_MISMATCH = "resend_mismatch"
     RESEND_STALE = "resend_stale"
+    # rejected, v2 (R3): the relay keeps its TUI on thread C, and an answer to a Codex request
+    # holds only for the occurrence, and the pending set, it was given for (R3 7.1, 7.2)
+    THREAD_CHANGE_REFUSED = "thread_change_refused"
+    STALE_REQUEST = "stale_request"
+    STALE_PENDING = "stale_pending"
     # communication_error: no authoritative answer was obtained; the outcome is unknown
     CONNECTION_FAILED = "connection_failed"
     CONNECTION_INTERRUPTED = "connection_interrupted"
@@ -201,6 +206,9 @@ class ErrorCode(StrEnum):
                 | ErrorCode.PAYLOAD_CONTAINS_CREDENTIAL
                 | ErrorCode.RESEND_MISMATCH
                 | ErrorCode.RESEND_STALE
+                | ErrorCode.THREAD_CHANGE_REFUSED
+                | ErrorCode.STALE_REQUEST
+                | ErrorCode.STALE_PENDING
             ):
                 return TaskStatus.REJECTED
             case (
@@ -331,7 +339,7 @@ _V1_BUSY_CODES = frozenset(
 # missing, unknown or expired credential or capability, 403 an authority that does not hold,
 # 404 an unknown id, 409 a state that refuses the request, 410 a cursor whose events are gone,
 # 413 a body over its bound, 429 a rate, quota or waiter bound reached, 503 a dependency that
-# is unavailable, so nothing was done.
+# is unavailable, so nothing was done. R3's relay codes are states that refuse a request (409).
 _HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.INVALID_REQUEST: 400,
     ErrorCode.UNAUTHORIZED: 401,
@@ -398,4 +406,7 @@ _HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.LAUNCHER_UNREACHABLE: 503,
     ErrorCode.RELAY_UNREACHABLE: 503,
     ErrorCode.TIME_BOUND_UNAVAILABLE: 503,
+    ErrorCode.THREAD_CHANGE_REFUSED: 409,
+    ErrorCode.STALE_REQUEST: 409,
+    ErrorCode.STALE_PENDING: 409,
 }
