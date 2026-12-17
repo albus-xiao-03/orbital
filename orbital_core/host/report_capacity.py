@@ -75,9 +75,11 @@ database's pages in use and its write-ahead log against the physical limit
 (``ORBITAL_EVENT_STORE_PHYSICAL_LIMIT``), and its volume's free space against the floor
 (``ORBITAL_STORE_FREE_SPACE_MIN``). Above the limit, or below the floor, admission defers
 (``store_physical``) once the task's own reservation is held: an admission threshold, not a
-bound on admitted work, which keeps writing its reserved events. Below the floor the host
-writes only settlement, receipts and lifecycle events: progress and late events are pruned on
-their arrival, reduction and compaction pause, and Codex's replies are refused.
+bound on admitted work, which keeps writing its reserved events. Below the floor, progress and
+late events are pruned on their arrival, reduction and compaction pause, and Codex's new replies
+are refused; settlement, receipts and lifecycle events are still written, and so are the
+worker's questions, blockers, hand-offs and ``reply_used``, which the executor has already
+accepted, room being made for them only by deleting reclaimable events.
 """
 
 from __future__ import annotations
