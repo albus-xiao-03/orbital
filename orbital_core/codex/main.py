@@ -1,4 +1,6 @@
-"""Entry point of the ``orbital-codex`` command: ``serve`` and ``attach-token``."""
+"""Entry point of the ``orbital-codex`` command: ``serve`` (``--probe``: F-C's probe mode),
+``attach-token``, ``attach`` (this terminal on the relay's PTY) and ``probe`` (F-C's probe client
+on the relay's structured path); plan R3 7.1, 12.5."""
 
 from __future__ import annotations
 
@@ -12,10 +14,14 @@ from collections.abc import Sequence
 from typing import Any
 
 from orbital_core.bridges.utils import LockHeldError
+from orbital_core.codex.attach_command import attach_command
+from orbital_core.codex.probe_command import add_arguments as add_probe_arguments
+from orbital_core.codex.probe_command import probe_command
 from orbital_core.codex.relay_config import (
     KEY_VARIABLE,
     RelayConfig,
     attach_socket_path,
+    probe_state_dir,
     relay_state_dir,
 )
 from orbital_core.codex.relay_service import RelayService, RelayStartError
@@ -26,6 +32,11 @@ EXIT_SUCCEEDED = 0
 EXIT_FAILED = 1
 EXIT_USAGE = 2
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+PROBE_SERVE_HELP = (
+    "F-C's probe mode: a scratch thread in ORBITAL_CODEX_PROBE_STATE_DIR (ORBITAL_CODEX_THREAD_ID "
+    "is not read), the probe log, and the raw-answer route"
+)
+PROBE_RELAY_HELP = "the probe relay's (ORBITAL_CODEX_PROBE_STATE_DIR), not the relay's"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -33,26 +44,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="orbital-codex",
         description=(
-            "ORBITAL's relay in the Codex sandbox: Codex's app-server on thread C, the TUI "
-            "proxy and the attestation ledger. Configured by ORBITAL_RELAY_* and "
-            "ORBITAL_CODEX_THREAD_ID; logs go to stderr."
+            "ORBITAL's relay in the Codex sandbox: Codex's app-server on thread C, the genuine "
+            "TUI in the relay's PTY behind its proxy, and the attestation ledger. Configured by "
+            "ORBITAL_RELAY_* and ORBITAL_CODEX_THREAD_ID (serve --probe: "
+            "ORBITAL_CODEX_PROBE_STATE_DIR); logs go to stderr."
         ),
     )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
     serve = commands.add_parser("serve", help="run the relay until it is stopped")
     serve.add_argument("--log-level", choices=LEVELS, default="INFO", help="default INFO")
-    attach = commands.add_parser(
+    serve.add_argument("--probe", action="store_true", help=PROBE_SERVE_HELP)
+    token = commands.add_parser(
         "attach-token",
-        help="print a one-time code, and the command that attaches the Codex TUI with it",
+        help="print a one-time code, and the command that attaches this terminal with it",
     )
-    attach.add_argument("--json", action="store_true", help="print the answer as JSON")
+    token.add_argument("--json", action="store_true", help="print the answer as JSON")
+    token.add_argument("--probe", action="store_true", help=PROBE_RELAY_HELP)
+    attach = commands.add_parser(
+        "attach",
+        help="attach this terminal to the relay's Codex TUI (asks for the one-time code)",
+    )
+    attach.add_argument("--probe", action="store_true", help=PROBE_RELAY_HELP)
+    probe = commands.add_parser(
+        "probe",
+        help="F-C's probe client on the relay's structured path (serve --probe only)",
+        description=(
+            "F-C's probe client on the relay's structured path. Needs ORBITAL_RELAY_KEY, "
+            "ORBITAL_CODEX_PROBE_STATE_DIR and the relay's address variables."
+        ),
+    )
+    add_probe_arguments(probe)
     args = parser.parse_args(argv)
     if args.command == "serve":
-        return serve_command(args.log_level)
-    return attach_token_command(as_json=args.json)
+        return serve_command(args.log_level, probe=args.probe)
+    if args.command == "attach-token":
+        return attach_token_command(as_json=args.json, probe=args.probe)
+    if args.command == "attach":
+        return attach_command(probe=args.probe)
+    return probe_command(args)
 
 
-def serve_command(level: str) -> int:
+def serve_command(level: str, *, probe: bool = False) -> int:
     # The key leaves the environment before anything else runs (D18): no child inherits it.
     environment = dict(os.environ)
     os.environ.pop(KEY_VARIABLE, None)
@@ -63,7 +95,7 @@ def serve_command(level: str) -> int:
     )
     log = logging.getLogger("orbital.codex")
     try:
-        config = RelayConfig.from_env(environment)
+        config = RelayConfig.from_env(environment, probe=probe)
     except ValueError as exc:
         print(f"orbital-codex: error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -100,9 +132,9 @@ def serve_command(level: str) -> int:
     return EXIT_SUCCEEDED
 
 
-def attach_token_command(*, as_json: bool) -> int:
+def attach_token_command(*, as_json: bool, probe: bool = False) -> int:
     try:
-        state_dir = relay_state_dir(os.environ)
+        state_dir = probe_state_dir(os.environ) if probe else relay_state_dir(os.environ)
     except ValueError as exc:
         print(f"orbital-codex: error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -114,7 +146,8 @@ def attach_token_command(*, as_json: bool) -> int:
     if as_json:
         print(json.dumps(answer, indent=2))
         return EXIT_SUCCEEDED
-    print(f"One-time attach code: {answer.get('code')} (valid until {answer.get('expires_at')})")
-    print("Attach the Codex TUI to thread C with:")
+    seconds = answer.get("expires_in_seconds")
+    print(f"One-time attach code: {answer.get('code')} (valid for {seconds} s, once)")
+    print("Attach this terminal to the relay's Codex TUI with:")
     print(f"  {answer.get('command')}")
     return EXIT_SUCCEEDED
