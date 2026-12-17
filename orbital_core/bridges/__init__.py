@@ -17,7 +17,7 @@ Codex side, reading a task delegated with ``orbital-bridge delegate``::
 
     from orbital_core.bridges import ClientConfig, SessionClient
 
-    client = SessionClient(ClientConfig.from_env())
+    client = SessionClient(ClientConfig.from_session_env())
     outcome = client.task(task_id, max_wait_seconds=600)
 
 Following its events until one asks for action (a question, a blocker, the settlement), then
