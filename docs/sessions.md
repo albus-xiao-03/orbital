@@ -22,8 +22,8 @@ Requirement R1a puts every task Codex delegates under one **engagement**: one Co
 ```
 Codex sandbox
   Codex on thread C ── orbital-bridge delegate · task · selection · propose
-  orbital-codex serve, the relay: Codex's app-server on thread C, the attestation
-    ledger and the TUI proxy                                 listens on :8768 /r1/
+  orbital-codex serve, the relay: Codex's app-server and genuine TUI on thread C,
+    the attestation ledger, the TUI's PTY and proxy          listens on :8768 /r1/
         │ http://host.docker.internal:8765, signed with the coordinator credential
         ▼
 Host, outside every sandbox
@@ -48,7 +48,7 @@ Launch sandbox (yours only)                Worker sandbox
 | Host | `orbital-control` | nothing: it talks only to the operator socket | your account |
 | Launch sandbox | `orbital-launcher serve` | `eth0`'s address, port `8780` (`/l1/`); the gate socket `<launcher state>/run/gate.sock` for ORBITAL's hooks | `orbital-launcher`; Claude Code as `claude-run` |
 | Worker sandbox | `orbital-bridge serve` | `eth0`'s address, ports `8775` (`/x1/`) and `8776` (`/e1/`, the exec service) | `orbital-exec`; tool commands as `orbital-tool` |
-| Codex sandbox | `orbital-codex serve` | `eth0`'s address, port `8768` (`/r1/`); the attach socket `<relay state>/attach.sock` | the relay's own user |
+| Codex sandbox | `orbital-codex serve` | `eth0`'s address, port `8768` (`/r1/`); the attach socket `<relay state>/attach.sock`; the TUI socket `<relay state>/tui.sock`, for the relay's own TUI only | the relay's own user, as is the TUI it runs |
 
 What each link carries:
 
@@ -318,17 +318,20 @@ From its own environment the launcher passes only `HTTP_PROXY`, `HTTPS_PROXY`, `
 
 `ORBITAL_TOOL_PATH` and `ORBITAL_TOOL_HOME` are honoured only under `--test-profile`. When the profile does not hold, the executor refuses dispatches (`profile_violation`).
 
-**`orbital-codex serve`** and **`orbital-codex attach-token`** (Codex sandbox, the relay):
+**`orbital-codex serve`**, **`orbital-codex attach-token`** and **`orbital-codex attach`** (Codex sandbox, the relay):
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `ORBITAL_RELAY_KEY` | **required** (`serve`) | The relay key, the same as the host's `relay.key` |
 | `ORBITAL_CODEX_THREAD_ID` | **required** (`serve`) | Thread C, a canonical UUID: the only thread the relay resumes and attests |
 | `ORBITAL_RELAY_BIND` · `ORBITAL_RELAY_PORT` | `eth0`'s address · `8768` | The `/r1/` listener |
-| `ORBITAL_RELAY_STATE_DIR` | `$XDG_STATE_HOME/orbital/relay` (`~/.local/state/orbital/relay`) | Mode `0700`: `relay.sqlite3`, `relay.lock`, `attach.sock`, `proxy/`. `attach-token` must see the same directory |
-| `ORBITAL_RELAY_CODEX_BIN` | `codex` | The Codex CLI whose app-server the relay runs |
+| `ORBITAL_RELAY_STATE_DIR` | `$XDG_STATE_HOME/orbital/relay` (`~/.local/state/orbital/relay`) | Mode `0700`: `relay.sqlite3`, `relay.lock`, `attach.sock`, `tui.sock`. `attach-token` and `attach` must see the same directory |
+| `ORBITAL_RELAY_CODEX_BIN` | `codex` | The Codex CLI whose app-server, and whose TUI in a PTY of its own, the relay runs |
+| `ORBITAL_CODEX_PROBE_STATE_DIR` | none | Only for the feasibility probe (`serve --probe`, `attach-token --probe`, `attach --probe`, `probe`): the probe relay's state directory, never the relay's own |
 
 A relay's store stays bound to the thread it first served. A new thread needs a new state directory.
+
+The relay runs the genuine Codex TUI itself, in a PTY of its own, as `<codex> --remote unix://<relay state>/tui.sock resume <thread C>`, and admits on `tui.sock` only the process it started. The PTY is 80 columns by 24 rows until a terminal attaches and sets its size. When the TUI ends, the relay starts it again after 1 s, then after twice as long each time up to 30 s, and after 1 s again once a TUI has run for 60 s.
 
 **Codex-side commands** (`delegate`, `task`, `selection`, `propose`; R1's `submit`, `wait`, `ping`). These are documented in full in [bridges.md](bridges.md#configuration):
 
@@ -518,11 +521,16 @@ The launcher refuses a dispatch on a mode without a qualified record (`release_g
 
   It exits `0` when nothing is wrong. Otherwise it exits `1` and prints each problem as `orbital-launcher: refused: …` on standard error. A problem is any of: a protected path under the project root, a binary that reports no version, missing or unreadable managed settings, no trusted signers, an unknown run user, or no Landlock. A configuration error exits `2`.
 - **`orbital-bridge serve --check`** needs no key. It prints `{"service", "release", "profile": {"holds", "problems", "facts"}, "cgroup_problem"}`, and exits `0` when the worker profile holds and `1` otherwise.
-- **`orbital-codex attach-token [--json]`** asks the running relay, over its attach socket, for a one-time code, and prints the command that attaches Codex's TUI to thread C: `codex --remote unix://<relay state>/proxy/tui-<code>.sock resume <thread C>`.
-  - A code is valid for 600 s and admits one connection. At most 4 codes are open at once.
+- **`orbital-codex attach-token [--json]`** asks the running relay, over its attach socket, for a one-time code, and prints it with the command that attaches your terminal to the relay's TUI: `orbital-codex attach`.
+  - A code is valid for 600 s and admits one attach. At most 4 codes are open at once.
   - Only the relay's own user, or root, can ask for a code or attach.
-  - The proxy refuses whatever would move the TUI off thread C. Approvals reach the TUI unchanged, and in R1a you answer them there.
   - It exits `1` when the attach socket is unavailable.
+- **`orbital-codex attach`** attaches this terminal to the relay's PTY, where the genuine Codex TUI runs. It asks for the code without echoing it, never as an argument, which other processes can read. It sends the code, with your window's size, only to a socket at the relay's attach path that belongs to your user and is served by your user or root.
+  - Once attached, what you type goes to the TUI, and its output comes to your terminal: the last 256 KiB first, then a redrawn screen. Resizing your window resizes the PTY.
+  - `Ctrl-]` detaches and restores your terminal; closing the terminal detaches too. One terminal is attached at a time: the relay refuses another while one is.
+  - When the TUI ends, a line says so, with its status and whether the relay starts it again; the stream then goes on with the next TUI. When the relay stops or restarts, `attach` ends with status `1`.
+  - The proxy refuses whatever would move the TUI off thread C (`thread_change_refused`). Codex's server requests never reach the TUI: the relay holds each on its structured path (`/r1/`), where an approval or an input request takes an answer signed with the relay key, and it declines `attestation/generate` at once. An answer the TUI sends is dropped. A held request also ends without the relay's answer: when its turn is interrupted or completes, when the connection it came on ends, when the relay restarts, or when the app-server reports it answered by a client the relay does not know, which the relay raises as an alert.
+- **`orbital-codex serve --probe`**, with **`attach-token --probe`**, **`attach --probe`** and **`orbital-codex probe`**, is R3's feasibility probe, on a scratch thread. `serve --probe` keeps its store in `ORBITAL_CODEX_PROBE_STATE_DIR` and does not read `ORBITAL_CODEX_THREAD_ID`: its first start begins a thread and binds the store to it, and every later start resumes that thread. It writes `probe-log.jsonl` there (ids, digests and statuses, never text) and serves the raw-answer route the probe needs. `orbital-codex probe` is its client on the structured path; `orbital-codex probe --help` lists its commands.
 
 Start in the order of the plan's S-0: the host service, then the executor, the launcher and the relay. `orbital-control status` shows each link as reachable or unreachable.
 
@@ -647,7 +655,7 @@ Nothing is taken in while any store cannot be written: the host's own, or the la
 | Host service | Everything in `authority.sqlite3` (SQLite, WAL, `synchronous=FULL`): the engagement and its credential, the sessions, the selection and its revision, requests, decisions, tasks, holds and the timeline. A task id is never run twice | A new epoch, with unapplied decisions superseded as above. A task taken in whose dispatch never opened closes `not_started` (`host_restarted`). A task that was running is followed by its dispatch id from the launcher's record. Where nothing establishes its outcome, it reads `communication_error` / `outcome_unknown`, with a hold |
 | Launcher | Its record, `launcher.sqlite3`. A prompt and its tokens were never stored, only their digests | A Claude Code process ends with its launcher, by the parent-death signal ([What each place needs](#what-each-place-needs)). At start the launcher kills every dispatch cgroup its previous incarnation left, with anything still in it, and closes those dispatches by evidence. An extension still preparing becomes `not_propagated` (`launcher_restarted`) |
 | Executor | Its record, `executor.sqlite3` | A stop ends every dispatch's tools first |
-| Relay | `relay.sqlite3`, bound to thread C: connection incarnations and the attestation ledger, whose ids are never pruned. No command text, brief or output is stored | The relay restarts Codex's app-server if it exits; each reconnection is a new incarnation |
+| Relay | `relay.sqlite3`, bound to thread C: connection incarnations; the attestation ledger, whose ids are never pruned; the TUI's process facts; the server requests the relay held, and each answer it sent by its kind (never typed input). No command text, brief or output is stored | The relay restarts Codex's app-server if it exits, then its TUI; each reconnection is a new incarnation. What its previous run left pending ends `relay_restarted`. An answer recorded but not known to be sent is settled from the thread where it can be, otherwise `application_unknown` |
 
 ## Retention
 
