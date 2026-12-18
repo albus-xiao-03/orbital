@@ -16,6 +16,15 @@ forwarder, every second on a thread of its own as well (R2 section 6.3,
 :meth:`SessionAuthority.forward_replies`). The reports thread also attempts a passive
 checkpoint of the host store every few seconds and measures the store after it (R2 section
 6.6, D20, :meth:`SessionAuthority.checkpoint_store`).
+
+R3 adds the monitor interface (R3 section 9, D15). The monitor key is read with the link keys,
+before the store, so that a bad key refuses the start before anything is served; the first
+start creates it. The store keeps its SHA-256, and the timeline records every start whose key
+is not the stored one, the first start's included. After
+:meth:`SessionAuthority.resume_transitions` the command ledger settles what the previous epoch
+left, the channel hub computes its sections, and only then does the monitor server serve, on a
+loopback address and a thread of its own (``orbital-host-monitor``). :meth:`HostService.stop`
+ends every waiting monitor read and every kept-alive monitor connection.
 """
 
 from __future__ import annotations
@@ -28,20 +37,29 @@ from datetime import timedelta
 from typing import Any
 
 from orbital_core.bridges.auth.shared_key import SharedKey
+from orbital_core.bridges.installation.utils import InstallationError, package_version
 from orbital_core.bridges.models.event_page import MAX_WAIT_SECONDS
+from orbital_core.bridges.models.execution_mode import ExecutionMode
 from orbital_core.bridges.models.hold_kind import HoldKind
 from orbital_core.bridges.models.utils import utc_now
 from orbital_core.bridges.utils import credential_texts, read_secret_file
 from orbital_core.host.agent_server import AgentServer
 from orbital_core.host.authority_store import AuthorityStore, DecisionRow
 from orbital_core.host.authorization_epoch import begin_epoch
+from orbital_core.host.channel_hub import ChannelHub, binding_view
 from orbital_core.host.codex_link import CodexLink
+from orbital_core.host.command_ledger import CommandLedger
 from orbital_core.host.decision_verifier import DecisionRefusedError, DecisionVerifier
 from orbital_core.host.event_log import FINAL_NOTICE_SECONDS, DispatchReports
 from orbital_core.host.executor_link import ExecutorLink, ExecutorStream, StateStream
 from orbital_core.host.host_config import HostConfig
 from orbital_core.host.host_lock import HostLock
 from orbital_core.host.launcher_link import LauncherLink
+from orbital_core.host.messages.hello import SandboxEntry, SandboxRole, Versions
+from orbital_core.host.messages.selection_view import SelectionView
+from orbital_core.host.messages.task_binding_view import TaskBindingView
+from orbital_core.host.monitor_key import MonitorKeyFile, load_monitor_key
+from orbital_core.host.monitor_server import MonitorServer
 from orbital_core.host.operator_server import OperatorServer
 from orbital_core.host.progress_relay import ProgressRelay
 from orbital_core.host.recovery_reconciler import ReconcilingAuthority
@@ -49,7 +67,7 @@ from orbital_core.host.report_capacity import CHECKPOINT_SECONDS, CapacitySizes,
 from orbital_core.host.session_authority import SessionAuthority
 from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkError
 
-RELEASE = "R2"
+RELEASE = "R3"
 # Leases are renewed at least every 2 s (section 6.6); the upkeep runs twice as often.
 UPKEEP_INTERVAL_SECONDS = 1.0
 # A stream read's socket timeout: the executor's longest wait and this margin (R2 section 6.2).
@@ -60,8 +78,92 @@ class HostStartError(Exception):
     """The host service cannot start; nothing was served."""
 
 
+class _MonitorSources:
+    """What the monitor shows beside the store's rows (R3 section 9.2): the selection, the open
+    tasks, the versions and the configured sandboxes, each read when asked, from the authority,
+    the store, the links' last ``hello`` and the configuration."""
+
+    def __init__(
+        self,
+        authority: SessionAuthority,
+        store: AuthorityStore,
+        links: Mapping[str, ComponentLink],
+        config: HostConfig,
+    ) -> None:
+        self._authority = authority
+        self._store = store
+        self._links = links
+        self._config = config
+        self._orbital = _package_version()
+
+    def selection(self) -> SelectionView:
+        """The authority's selection snapshot. Every engagement runs headless until R3-02's
+        interactive mode, and a switch's activation (plan section 6.5) is R3-04d's."""
+        snapshot = self._authority.snapshot()
+        return SelectionView.from_snapshot(snapshot, ExecutionMode.HEADLESS, None)
+
+    def bindings(self) -> tuple[TaskBindingView, ...]:
+        """The open engagement's tasks not yet settled, oldest first."""
+        engagement = self._store.open_engagement()
+        if engagement is None:
+            return ()
+        tasks = self._store.open_tasks(engagement.engagement_id)
+        return tuple(binding_view(task) for task in tasks)
+
+    def versions(self) -> Versions:
+        """The package's version as this process read it at start, the host's release, and
+        what each component reported in its last ``hello`` while its link is up; each is
+        ``None`` while unknown or unreachable."""
+        launcher = self._reported("launcher")
+        relay = self._reported("relay")
+        return Versions(
+            orbital=self._orbital,
+            host=RELEASE,
+            launcher=_version_text(launcher, "launcher"),
+            executor=_version_text(self._reported("executor"), "executor"),
+            relay=_version_text(relay, "relay"),
+            claude_cli=_version_text(launcher, "claude_code"),
+            codex_cli=_version_text(relay, "codex"),
+        )
+
+    def sandboxes(self) -> tuple[SandboxEntry, ...]:
+        """The three configured sandboxes, by their links' addresses. No component reports a
+        sandbox name in its ``hello``, so none has one."""
+        config = self._config
+        return (
+            SandboxEntry(SandboxRole.LAUNCH, config.launcher_url, None),
+            SandboxEntry(SandboxRole.WORKER, config.executor_url, None),
+            SandboxEntry(SandboxRole.CODEX, config.relay_url, None),
+        )
+
+    def _reported(self, name: str) -> Mapping[str, Any]:
+        """The ``versions`` of link *name*'s last ``hello`` while the link is up, else
+        nothing."""
+        link = self._links[name]
+        facts = link.facts
+        if facts is None or not link.up:
+            return {}
+        versions = facts.document.get("versions")
+        return versions if isinstance(versions, Mapping) else {}
+
+
+def _package_version() -> str | None:
+    """ORBITAL's version, or ``None`` when it cannot be read."""
+    try:
+        return package_version()
+    except InstallationError:
+        return None
+
+
+def _version_text(versions: Mapping[str, Any], key: str) -> str | None:
+    """*key*'s entry of *versions* when it is a non-blank string, else ``None``."""
+    value = versions.get(key)
+    return value if isinstance(value, str) and value.strip() else None
+
+
 class HostService:
-    """Owns the lock, the store, the authority, both servers and the link upkeep."""
+    """Owns the lock, the store, the authority, the agent, operator and monitor servers, the
+    monitor's command ledger and channel hub, and the link upkeep."""
 
     def __init__(self, config: HostConfig, *, log: logging.Logger | None = None) -> None:
         self.config = config
@@ -75,6 +177,9 @@ class HostService:
         self._streams: list[ExecutorStream] = []
         self._agent: AgentServer | None = None
         self._operator: OperatorServer | None = None
+        self._ledger: CommandLedger | None = None
+        self._hub: ChannelHub | None = None
+        self._monitor: MonitorServer | None = None
         self._threads: list[threading.Thread] = []
         self._stopping = threading.Event()
         self._stopped = threading.Event()
@@ -92,6 +197,12 @@ class HostService:
             raise RuntimeError("the host service has not started")
         return self._agent.port
 
+    @property
+    def monitor_port(self) -> int:
+        if self._monitor is None:
+            raise RuntimeError("the host service has not started")
+        return self._monitor.port
+
     def start(self) -> None:
         """Start in section 8.6's order; raise on the first step that cannot be taken."""
         config = self.config
@@ -107,6 +218,10 @@ class HostService:
     def _start_locked(self) -> None:
         config = self.config
         keys, key_texts = self._read_keys()
+        # R3 D15: the monitor key is read with the link keys, before the store, so that a bad
+        # key refuses the start before anything is served; the guard looks for its texts too.
+        monitor_key = self._read_monitor_key()
+        key_texts = (*key_texts, *monitor_key.texts)
         store = AuthorityStore.open(config.store_path, release=RELEASE)
         self._store = store
         verifier = DecisionVerifier(
@@ -116,6 +231,7 @@ class HostService:
         )
         failures = self._verify_recorded(store, verifier)
         epoch = begin_epoch(store, utc_now())
+        self._note_monitor_key(store, monitor_key, epoch.value, epoch.host_instance_id)
         clock = HostClock(config.clock_error_bound_ns)
         timeout = config.link_timeout_seconds
         launcher = LauncherLink(
@@ -203,6 +319,32 @@ class HostService:
             log=self.log,
             socket_timeout_seconds=config.socket_timeout_seconds,
         )
+        # R3 section 9: the command ledger settles what the previous epoch left before the
+        # monitor serves; the hub reads the store, the ledger and the sources.
+        ledger = CommandLedger(store)
+        settled = ledger.settle_at_start()
+        sources = _MonitorSources(
+            authority,
+            store,
+            {"launcher": launcher, "executor": executor, "relay": relay},
+            config,
+        )
+        hub = ChannelHub(store, ledger, sources, host_instance_id=epoch.host_instance_id)
+        ledger.add_listener(hub.poke)
+        self._ledger = ledger
+        self._hub = hub
+        self._monitor = MonitorServer(
+            (config.monitor_host, config.monitor_port),
+            key=monitor_key.key,
+            hub=hub,
+            ledger=ledger,
+            hello=sources,
+            host_instance_id=epoch.host_instance_id,
+            started_at=epoch.started_at,
+            log=self.log,
+            max_request_bytes=config.max_request_bytes,
+            socket_timeout_seconds=config.socket_timeout_seconds,
+        )
         with store.transaction():
             store.record(
                 "host_started",
@@ -213,12 +355,19 @@ class HostService:
                     "release": RELEASE,
                     "store_id": store.store_id,
                     "agent_address": f"{config.agent_host}:{self._agent.port}",
+                    "monitor_address": f"{config.monitor_host}:{self._monitor.port}",
                     "integrity_failures": len(failures),
+                    "monitor_commands_settled": settled,
                 },
             )
+        # The hub computes every section once, so that the first read finds the current
+        # state; the ledger starts a sender per endpoint a registered kind is applied at.
+        hub.start()
+        ledger.start()
         for name, target in (
             ("orbital-host-agent", self._agent.serve_forever),
             ("orbital-host-operator", self._operator.serve_forever),
+            ("orbital-host-monitor", self._monitor.serve_forever),
             ("orbital-host-upkeep", self._upkeep_loop),
             ("orbital-host-reports", self._reports_loop),
             ("orbital-host-replies", self._replies_loop),
@@ -233,6 +382,9 @@ class HostService:
             config.agent_host,
             self._agent.port,
             config.socket_path,
+        )
+        self.log.info(
+            "orbital-host monitor serving on %s:%d", config.monitor_host, self._monitor.port
         )
 
     def _read_keys(self) -> tuple[dict[str, SharedKey], tuple[str, ...]]:
@@ -250,6 +402,34 @@ class HostService:
             except (OSError, ValueError) as exc:
                 raise HostStartError(f"the {name} key cannot be read from {path}: {exc}") from None
         return keys, tuple(texts)
+
+    def _read_monitor_key(self) -> MonitorKeyFile:
+        """The monitor key, created at the first start (R3 D15). Its texts join the link keys'
+        for the credential guard."""
+        path = self.config.monitor_key_path
+        try:
+            return load_monitor_key(path)
+        except (OSError, ValueError) as exc:
+            raise HostStartError(f"the monitor key cannot be read from {path}: {exc}") from None
+
+    def _note_monitor_key(
+        self, store: AuthorityStore, key: MonitorKeyFile, epoch: str, subject: str
+    ) -> None:
+        """Keep the monitor key's SHA-256 in the store. A start whose key is not the stored
+        one, the first start's included, is recorded in the timeline, so that a replaced key
+        file is noticed (R3 D15)."""
+        previous = store.monitor_key_digest()
+        if previous == key.sha256:
+            return
+        with store.transaction():
+            store.set_monitor_key_digest(key.sha256)
+            store.record(
+                "monitor_key_changed",
+                utc_now(),
+                epoch=epoch,
+                subject=subject,
+                detail={"created": key.created, "previous_sha256": previous, "sha256": key.sha256},
+            )
 
     def _verify_recorded(
         self, store: AuthorityStore, verifier: DecisionVerifier
@@ -277,9 +457,19 @@ class HostService:
         # its wait, its answer unused.
         for stream in self._streams:
             stream.stop()
-        for server in (self._agent, self._operator):
+        # A waiting monitor read ends now, and a later one does not wait (R3 section 9).
+        if self._hub is not None:
+            self._hub.stop()
+        for server in (self._agent, self._operator, self._monitor):
             if server is not None:
                 server.shutdown()
+        if self._monitor is not None:
+            # A kept-alive monitor connection's thread waits for its next request; it ends once
+            # its connection reads end of file.
+            self._monitor.close_connections()
+        if self._ledger is not None:
+            # A row the senders leave unsettled is asked again after the next start.
+            self._ledger.stop()
         for thread in self._threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=10)
@@ -291,7 +481,12 @@ class HostService:
         self._stopped.set()
 
     def _close(self) -> None:
-        for server in (self._agent, self._operator):
+        # The hub and the ledger stop before the store closes; a second stop does nothing.
+        if self._hub is not None:
+            self._hub.stop()
+        if self._ledger is not None:
+            self._ledger.stop()
+        for server in (self._agent, self._operator, self._monitor):
             if server is not None:
                 server.server_close()
         store = self._store
