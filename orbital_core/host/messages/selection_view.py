@@ -3,7 +3,7 @@ every part typed, and the activation of a switch (plan R3 6.5, 9.2; R1a section 
 
 The host builds it from its selection snapshot (:meth:`SelectionView.from_snapshot`), whose
 parts are checked with exact keys there, so a part that gains a key fails the conversion
-rather than vanishing from the monitor. The app decodes it as every response, by D14.
+rather than vanishing from the monitor. The app decodes it as every response, by R1a D14.
 """
 
 from __future__ import annotations
