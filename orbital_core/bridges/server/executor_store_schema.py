@@ -30,6 +30,21 @@ D19):
   body is kept until the helper acknowledged it;
 - ``reservations``: the control reserves granted to the host service (D18), by reservation id.
 
+Migration 3 is R3's, complete in its first phase (plan R3 sections 6.2, 6.4, 6.7 and 11.2):
+
+- ``turns``: each turn of an interactive process, task turns and your own, by the launcher's
+  turn id, with its capability window's state (every task turn has a window, and your turns
+  none) and, in its document, the window's counters and final report sequences and the turn's
+  cgroup;
+- ``tools.turn_id`` and ``anchors.turn_id``: the turn a tool command or a process served, none
+  for R1a's and R2's rows, each indexed for a turn's lookups (its Stop);
+- ``process_capabilities``: an interactive process's worker credential, as its SHA-256 only,
+  beside R2's per-dispatch ``capabilities``; one executor dispatch serves one process;
+- ``tool_stops``: each Stop of a turn's tools or of the process's whole tool group, by the link
+  command that ordered it, its intent recorded before the signal so that it is resumed after a
+  crash;
+- ``enrolled_servers``: each server a turn started, ended with the delegated turn that used it.
+
 Nothing here holds a command line, an environment, output or a token: only ids, digests,
 sizes, process facts, states and times, and the worker events and reply bodies R2 relays.
 """
@@ -190,7 +205,64 @@ MIGRATION_2: Sequence[str] = (
     )""",
     "CREATE INDEX reservations_by_state ON reservations (state)",
 )
-MIGRATIONS: dict[int, Sequence[str]] = {1: MIGRATION_1, 2: MIGRATION_2}
+MIGRATION_3: Sequence[str] = (
+    """CREATE TABLE turns (
+        turn_id TEXT PRIMARY KEY,
+        dispatch_id TEXT NOT NULL REFERENCES dispatches (dispatch_id),
+        kind TEXT NOT NULL CHECK (kind IN ('task', 'operator')),
+        task_id TEXT,
+        host_dispatch_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('open', 'ended')),
+        window_state TEXT CHECK (window_state IN ('open', 'closing', 'closed')),
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        acknowledged_at TEXT,
+        document TEXT NOT NULL,
+        CHECK ((kind = 'task') = (task_id IS NOT NULL)),
+        CHECK ((kind = 'task') = (window_state IS NOT NULL))
+    )""",
+    "CREATE INDEX turns_by_dispatch ON turns (dispatch_id, state)",
+    "ALTER TABLE tools ADD COLUMN turn_id TEXT REFERENCES turns (turn_id)",
+    "ALTER TABLE anchors ADD COLUMN turn_id TEXT REFERENCES turns (turn_id)",
+    "CREATE INDEX tools_by_turn ON tools (turn_id) WHERE turn_id IS NOT NULL",
+    "CREATE INDEX anchors_by_turn ON anchors (turn_id) WHERE turn_id IS NOT NULL",
+    """CREATE TABLE process_capabilities (
+        dispatch_id TEXT PRIMARY KEY REFERENCES dispatches (dispatch_id),
+        token_sha256 TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        document TEXT NOT NULL
+    )""",
+    """CREATE TABLE tool_stops (
+        stop_id TEXT PRIMARY KEY,
+        command_id TEXT NOT NULL UNIQUE,
+        dispatch_id TEXT NOT NULL REFERENCES dispatches (dispatch_id),
+        turn_id TEXT REFERENCES turns (turn_id),
+        state TEXT NOT NULL CHECK (
+            state IN (
+                'accepted', 'signal_delivered', 'exit_confirmed', 'exit_unknown',
+                'application_unknown'
+            )
+        ),
+        intent_at TEXT NOT NULL,
+        signal_at TEXT,
+        exit_at TEXT,
+        document TEXT NOT NULL
+    )""",
+    "CREATE INDEX tool_stops_by_state ON tool_stops (state)",
+    """CREATE TABLE enrolled_servers (
+        server_id TEXT PRIMARY KEY,
+        dispatch_id TEXT NOT NULL REFERENCES dispatches (dispatch_id),
+        turn_id TEXT NOT NULL REFERENCES turns (turn_id),
+        state TEXT NOT NULL CHECK (state IN ('running', 'ending', 'exited', 'exit_unknown')),
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        document TEXT NOT NULL
+    )""",
+    "CREATE INDEX enrolled_servers_by_dispatch ON enrolled_servers (dispatch_id, state)",
+)
+MIGRATIONS: dict[int, Sequence[str]] = {1: MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3}
 LATEST_VERSION = max(MIGRATIONS)
 
 
