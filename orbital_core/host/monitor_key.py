@@ -5,8 +5,10 @@ The host creates it at its first start and keeps it across restarts: 32 random b
 line of base64url text, in a file only its owner may read (mode ``0600``). The file is written
 whole into an exclusive temporary beside it, synced, then linked into place, so a key that is
 already there is never written over and a crash leaves no partial key. The host reads it back
-as it reads a link key (:func:`read_secret_file`, :meth:`SharedKey.from_text`): a key file with
-another mode, owner or form refuses the start.
+as it reads a link key (:func:`read_secret_file`, :meth:`SharedKey.from_text`): a symbolic
+link, a file that is not regular, another user's file, a file with any permission for its
+group or others (modes ``0600`` and ``0400`` both read), or a text that is not one key line
+refuses the start.
 
 Rotation is the operator's: stop the host, remove the file and start the host again; the app
 reads the file again when the host answers ``401``. The key never leaves the host's user: it is
