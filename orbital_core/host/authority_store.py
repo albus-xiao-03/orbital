@@ -39,6 +39,17 @@ R2 section 6.7 (D14) and section 13 (K11): a refusal the host keeps is a content
 hours after its refusal when a receipt is written. A credential refusal's row holds the
 refused payload's digest; a ``stale_selection`` row holds the brief's own (the prompt
 digest), which a later delegation of the same brief repeats.
+
+R3 sections 6.10 and 9.2: the monitor's command ledger is one ``monitor_commands`` row per
+request id, which ``host/command_ledger.py`` writes and moves forward, each update guarded by
+the states the row may leave. Rows are listed in the order they were recorded, which is their
+commitment order, and a row reaching a final state takes the next ``final_seq``, so the most
+recently final ones are read through an index however long the history. R3 section 9.1: the
+monitor's ``events`` channel reads every task's events in ``ingest_seq`` order; a reclaimed
+event shows as a hole in that order, or, past the last event held, as a sequence SQLite
+allocated (``sqlite_sequence``) and no row holds. R3 sections 6.3, 6.4 and 8.1: a task's
+binding to its terminal, task turns and your own turns, the operator dispatch while you hold a
+writer role, and usage readings with their counter segments.
 """
 
 from __future__ import annotations
@@ -87,6 +98,14 @@ pages long runs a passive checkpoint."""
 
 EVENT_BYTES = "event_bytes"
 """The ``store_meta`` key of the total of ``events.logical_bytes`` (R2 section 6.6)."""
+
+MONITOR_KEY_SHA256 = "monitor_key_sha256"
+"""The ``store_meta`` key of the SHA-256 of the monitor key the host last started with (R3
+D15), so that a replaced key file is noticed and recorded."""
+
+MONITOR_FINAL_STATES = ("denied", "applied", "not_applied")
+"""The states a monitor command never leaves (R3 section 9.2): reaching one takes the next
+``final_seq``, as the table's CHECK requires."""
 
 _CHUNK = 500
 """How many ids one statement names at most."""
@@ -456,6 +475,109 @@ class ReservationRow:
     document: dict[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class MonitorCommandRow:
+    """A monitor command as the ledger recorded it (R3 sections 6.10 and 9.2): its request id,
+    action and payload digest, the endpoint that applies it, its state and the reason of a
+    ``denied`` or ``not_applied`` one, the task and transition it concerns, and when it was
+    recorded, committed and last changed. *document* keeps the rest: the fence, the non-secret
+    parameters, the link command ids the request became, its history and the endpoint's
+    answer; never input, paste or composer text."""
+
+    request_id: str
+    action: str
+    payload_digest: str
+    endpoint: str
+    state: str
+    reason: str | None
+    task_id: str | None
+    transition_id: str | None
+    recorded_at: datetime
+    committed_at: datetime | None
+    updated_at: datetime
+    document: dict[str, Any]
+    final_seq: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalBindingRow:
+    """A task's binding to its terminal (R3 section 6.4), every task action's fence. *document*
+    holds the process incarnation, the session and selection revision, the worktree, Git
+    directory and index, the transcript offset and the writer generation."""
+
+    task_id: str
+    terminal_id: str
+    recorded_at: datetime
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class TurnRow:
+    """A task turn or one of your own (R3 section 6.4): its kind, its task (a task turn's
+    only), its dispatch (the task's, or the operator dispatch), terminal and prompt, its state,
+    its result text (prunable) and the text's digest, and when it opened, ended and last
+    changed. *document* holds the turn's evidence."""
+
+    turn_id: str
+    kind: str
+    task_id: str | None
+    dispatch_id: str
+    terminal_id: str
+    prompt_id: str | None
+    state: str
+    result_sha256: str | None
+    result: str | None
+    opened_at: datetime
+    ended_at: datetime | None
+    updated_at: datetime
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorDispatchRow:
+    """The operator dispatch while you hold a terminal's writer role (R3 section 6.3): no task
+    and no deadline of its own, at most one not closed per terminal."""
+
+    dispatch_id: str
+    terminal_id: str
+    writer_generation: int
+    state: str
+    opened_at: datetime
+    closed_at: datetime | None
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class UsageReadingRow:
+    """One usage observation (R3 section 8.1): its provider, scope and kind, when it was
+    observed, and the key that deduplicates it. *document* holds its unit, source, counts,
+    estimate and partial flags and its freshness deadline."""
+
+    reading_id: str
+    provider: str
+    scope_kind: str
+    scope_id: str | None
+    reading_kind: str
+    observed_at: datetime
+    dedupe_key: str
+    document: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class UsageSegmentRow:
+    """One counter segment of a usage scope (R3 section 8.1): a process restart starts a new
+    segment, so a session's total is its segments' sum. *document* holds the segment's base
+    counts."""
+
+    provider: str
+    scope_id: str
+    segment: int
+    process_instance: str
+    opened_at: datetime
+    updated_at: datetime
+    document: dict[str, Any]
+
+
 _QUESTION_COLUMNS = "event_id, task_id, seq, state, holds_share, document"
 _REPLY_COLUMNS = (
     "reply_id, engagement_id, task_id, question_event_id, event_id, body_sha256, body_bytes, "
@@ -471,6 +593,24 @@ _STREAM_COLUMNS = (
 _RESERVATION_COLUMNS = (
     "reservation_id, task_id, engagement_id, is_live, is_held, bytes, grant_state, created_at, "
     "document"
+)
+_MONITOR_COMMAND_COLUMNS = (
+    "request_id, action, payload_digest, endpoint, state, reason, task_id, transition_id, "
+    "recorded_at, committed_at, updated_at, document, final_seq"
+)
+_TERMINAL_BINDING_COLUMNS = "task_id, terminal_id, recorded_at, document"
+_TURN_COLUMNS = (
+    "turn_id, kind, task_id, dispatch_id, terminal_id, prompt_id, state, result_sha256, "
+    "result, opened_at, ended_at, updated_at, document"
+)
+_OPERATOR_DISPATCH_COLUMNS = (
+    "dispatch_id, terminal_id, writer_generation, state, opened_at, closed_at, document"
+)
+_USAGE_READING_COLUMNS = (
+    "reading_id, provider, scope_kind, scope_id, reading_kind, observed_at, dedupe_key, document"
+)
+_USAGE_SEGMENT_COLUMNS = (
+    "provider, scope_id, segment, process_instance, opened_at, updated_at, document"
 )
 
 
@@ -568,6 +708,88 @@ def _receipt_row(row: Any) -> RefusalReceiptRow:
         payload_sha256=row[2],
         code=row[3],
         refused_at=_required_time(row[4]),
+    )
+
+
+def _monitor_command_row(row: Any) -> MonitorCommandRow:
+    return MonitorCommandRow(
+        request_id=row[0],
+        action=row[1],
+        payload_digest=row[2],
+        endpoint=row[3],
+        state=row[4],
+        reason=row[5],
+        task_id=row[6],
+        transition_id=row[7],
+        recorded_at=_required_time(row[8]),
+        committed_at=_time(row[9]),
+        updated_at=_required_time(row[10]),
+        document=_load(row[11]),
+        final_seq=row[12],
+    )
+
+
+def _terminal_binding_row(row: Any) -> TerminalBindingRow:
+    return TerminalBindingRow(
+        task_id=row[0],
+        terminal_id=row[1],
+        recorded_at=_required_time(row[2]),
+        document=_load(row[3]),
+    )
+
+
+def _turn_row(row: Any) -> TurnRow:
+    return TurnRow(
+        turn_id=row[0],
+        kind=row[1],
+        task_id=row[2],
+        dispatch_id=row[3],
+        terminal_id=row[4],
+        prompt_id=row[5],
+        state=row[6],
+        result_sha256=row[7],
+        result=row[8],
+        opened_at=_required_time(row[9]),
+        ended_at=_time(row[10]),
+        updated_at=_required_time(row[11]),
+        document=_load(row[12]),
+    )
+
+
+def _operator_dispatch_row(row: Any) -> OperatorDispatchRow:
+    return OperatorDispatchRow(
+        dispatch_id=row[0],
+        terminal_id=row[1],
+        writer_generation=int(row[2]),
+        state=row[3],
+        opened_at=_required_time(row[4]),
+        closed_at=_time(row[5]),
+        document=_load(row[6]),
+    )
+
+
+def _usage_reading_row(row: Any) -> UsageReadingRow:
+    return UsageReadingRow(
+        reading_id=row[0],
+        provider=row[1],
+        scope_kind=row[2],
+        scope_id=row[3],
+        reading_kind=row[4],
+        observed_at=_required_time(row[5]),
+        dedupe_key=row[6],
+        document=_load(row[7]),
+    )
+
+
+def _usage_segment_row(row: Any) -> UsageSegmentRow:
+    return UsageSegmentRow(
+        provider=row[0],
+        scope_id=row[1],
+        segment=int(row[2]),
+        process_instance=row[3],
+        opened_at=_required_time(row[4]),
+        updated_at=_required_time(row[5]),
+        document=_load(row[6]),
     )
 
 
@@ -2355,6 +2577,424 @@ class AuthorityStore:
             (code, payload_sha256, format_time(since)),
         )
         return [_receipt_row(row) for row in rows]
+
+    # --- the monitor's command ledger and events channel (R3 sections 6.10, 9.1, 9.2) ---
+
+    def insert_monitor_command(self, row: MonitorCommandRow) -> None:
+        """Record one monitor command; a second row for its request id is refused
+        (:class:`sqlite3.IntegrityError`)."""
+        self._execute(
+            f"INSERT INTO monitor_commands ({_MONITOR_COMMAND_COLUMNS}) "  # noqa: S608 - the columns are a constant of this module
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                row.request_id,
+                row.action,
+                row.payload_digest,
+                row.endpoint,
+                row.state,
+                row.reason,
+                row.task_id,
+                row.transition_id,
+                format_time(row.recorded_at),
+                None if row.committed_at is None else format_time(row.committed_at),
+                format_time(row.updated_at),
+                _dump(row.document),
+                row.final_seq,
+            ),
+        )
+
+    def advance_monitor_command(
+        self,
+        request_id: str,
+        leaving: Sequence[str],
+        *,
+        state: str,
+        reason: str | None,
+        at: datetime,
+        document: Mapping[str, Any],
+        committed_at: datetime | None = None,
+        transition_id: str | None = None,
+    ) -> bool:
+        """Move *request_id*'s row to *state* if it is in one of *leaving*, and say whether it
+        moved: a row another writer moved on first is left as it is (R3 section 6.10, states
+        only move forward). *committed_at* and *transition_id* are recorded once, and a row
+        reaching a final state takes the next ``final_seq``."""
+        if not leaving:
+            raise ValueError("an update of a monitor command names the states it may leave")
+        marks = ", ".join("?" for _ in leaving)
+        cursor = self._execute(
+            "UPDATE monitor_commands SET state = ?, reason = ?, updated_at = ?, document = ?, "  # noqa: S608 - placeholders only
+            "committed_at = COALESCE(committed_at, ?), "
+            "transition_id = COALESCE(transition_id, ?), "
+            "final_seq = CASE WHEN final_seq IS NULL AND ? "
+            "THEN (SELECT COALESCE(MAX(final_seq), 0) + 1 FROM monitor_commands) "
+            "ELSE final_seq END "
+            f"WHERE request_id = ? AND state IN ({marks})",
+            (
+                state,
+                reason,
+                format_time(at),
+                _dump(document),
+                None if committed_at is None else format_time(committed_at),
+                transition_id,
+                state in MONITOR_FINAL_STATES,
+                request_id,
+                *leaving,
+            ),
+        )
+        return cursor.rowcount == 1
+
+    def monitor_command(self, request_id: str) -> MonitorCommandRow | None:
+        rows = self._monitor_commands("WHERE request_id = ?", (request_id,))
+        return rows[0] if rows else None
+
+    def monitor_commands_in(
+        self, states: Sequence[str], *, endpoint: str | None = None
+    ) -> list[MonitorCommandRow]:
+        """The rows in one of *states*, of *endpoint* when given, in the order they were
+        recorded. That is their commitment order: a row is recorded and committed in one
+        transaction, and no row is ever deleted; the wall clock orders nothing."""
+        if not states:
+            return []
+        marks = ", ".join("?" for _ in states)
+        clause = f"WHERE state IN ({marks})"
+        parameters: tuple[Any, ...] = tuple(states)
+        if endpoint is not None:
+            clause += " AND endpoint = ?"
+            parameters += (endpoint,)
+        return self._monitor_commands(f"{clause} ORDER BY rowid", parameters)
+
+    def recent_final_monitor_commands(self, limit: int) -> list[MonitorCommandRow]:
+        """At most *limit* rows in a final state, the most recently final first, read through
+        ``final_seq``'s index however long the history."""
+        if limit <= 0:
+            return []
+        return self._monitor_commands(
+            "WHERE final_seq IS NOT NULL ORDER BY final_seq DESC LIMIT ?", (limit,)
+        )
+
+    def _monitor_commands(
+        self, clause: str, parameters: tuple[Any, ...]
+    ) -> list[MonitorCommandRow]:
+        rows = self._all(
+            f"SELECT {_MONITOR_COMMAND_COLUMNS} FROM monitor_commands {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_monitor_command_row(row) for row in rows]
+
+    def events_from(self, after: int, limit: int) -> list[tuple[int, EventRow]]:
+        """Every task's events with ``ingest_seq`` above *after*, in that order, at most
+        *limit*, each with its ``ingest_seq`` (R3 section 9.1, the ``events`` channel)."""
+        rows = self._all(
+            f"SELECT ingest_seq, {_EVENT_COLUMNS} FROM events WHERE ingest_seq > ? "  # noqa: S608 - the columns are a constant of this module
+            "ORDER BY ingest_seq LIMIT ?",
+            (after, limit),
+        )
+        return [(int(row[0]), _event_row(row[1:])) for row in rows]
+
+    def last_ingest_seq(self) -> int:
+        """The highest ``ingest_seq`` SQLite ever allocated, a deleted event's included; 0
+        before the first event. A value a rolled-back write took is allocated again."""
+        row = self._one("SELECT seq FROM sqlite_sequence WHERE name = 'events'")
+        return 0 if row is None else int(row[0])
+
+    def monitor_key_digest(self) -> str | None:
+        """The SHA-256 of the monitor key the host last started with (R3 D15)."""
+        return self._meta(MONITOR_KEY_SHA256)
+
+    def set_monitor_key_digest(self, digest: str) -> None:
+        self._set_meta(MONITOR_KEY_SHA256, digest)
+
+    # --- terminal bindings, turns and operator dispatches (R3 sections 6.3 and 6.4) ------
+
+    def record_terminal_binding(self, row: TerminalBindingRow) -> None:
+        """Record *row* as its task's binding, replacing an earlier one whole (R3 section 6.4:
+        the binding is every task action's fence)."""
+        self._execute(
+            f"INSERT INTO terminal_bindings ({_TERMINAL_BINDING_COLUMNS}) VALUES (?, ?, ?, ?) "  # noqa: S608 - the columns are a constant of this module
+            "ON CONFLICT (task_id) DO UPDATE SET terminal_id = excluded.terminal_id, "
+            "recorded_at = excluded.recorded_at, document = excluded.document",
+            (row.task_id, row.terminal_id, format_time(row.recorded_at), _dump(row.document)),
+        )
+
+    def terminal_binding(self, task_id: str) -> TerminalBindingRow | None:
+        rows = self._terminal_bindings("WHERE task_id = ?", (task_id,))
+        return rows[0] if rows else None
+
+    def terminal_bindings_of(self, terminal_id: str) -> list[TerminalBindingRow]:
+        """Every task bound to *terminal_id*, in the order first bound (a pane's history)."""
+        return self._terminal_bindings("WHERE terminal_id = ? ORDER BY rowid", (terminal_id,))
+
+    def _terminal_bindings(
+        self, clause: str, parameters: tuple[Any, ...]
+    ) -> list[TerminalBindingRow]:
+        rows = self._all(
+            f"SELECT {_TERMINAL_BINDING_COLUMNS} FROM terminal_bindings {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_terminal_binding_row(row) for row in rows]
+
+    def insert_turn(self, row: TurnRow) -> None:
+        """Record a turn as it opens; a second turn of the same dispatch and prompt is refused
+        (:class:`sqlite3.IntegrityError`)."""
+        self._execute(
+            f"INSERT INTO turns ({_TURN_COLUMNS}) "  # noqa: S608 - the columns are a constant of this module
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                row.turn_id,
+                row.kind,
+                row.task_id,
+                row.dispatch_id,
+                row.terminal_id,
+                row.prompt_id,
+                row.state,
+                row.result_sha256,
+                row.result,
+                format_time(row.opened_at),
+                None if row.ended_at is None else format_time(row.ended_at),
+                format_time(row.updated_at),
+                _dump(row.document),
+            ),
+        )
+
+    def advance_turn(
+        self,
+        turn_id: str,
+        leaving: Sequence[str],
+        *,
+        state: str,
+        at: datetime,
+        document: Mapping[str, Any],
+        ended_at: datetime | None = None,
+        result: str | None = None,
+        result_sha256: str | None = None,
+    ) -> bool:
+        """Move *turn_id* to *state* if it is in one of *leaving*, and say whether it moved;
+        *ended_at*, *result* and *result_sha256* are recorded once."""
+        if not leaving:
+            raise ValueError("an update of a turn names the states it may leave")
+        marks = ", ".join("?" for _ in leaving)
+        cursor = self._execute(
+            "UPDATE turns SET state = ?, updated_at = ?, document = ?, "  # noqa: S608 - placeholders only
+            "ended_at = COALESCE(ended_at, ?), result = COALESCE(result, ?), "
+            "result_sha256 = COALESCE(result_sha256, ?) "
+            f"WHERE turn_id = ? AND state IN ({marks})",
+            (
+                state,
+                format_time(at),
+                _dump(document),
+                None if ended_at is None else format_time(ended_at),
+                result,
+                result_sha256,
+                turn_id,
+                *leaving,
+            ),
+        )
+        return cursor.rowcount == 1
+
+    def update_turn(self, turn_id: str, *, at: datetime, document: Mapping[str, Any]) -> bool:
+        """Replace *turn_id*'s document (the turn's evidence so far) without moving its state;
+        whether the turn exists."""
+        cursor = self._execute(
+            "UPDATE turns SET updated_at = ?, document = ? WHERE turn_id = ?",
+            (format_time(at), _dump(document), turn_id),
+        )
+        return cursor.rowcount == 1
+
+    def prune_turn_result(self, turn_id: str) -> bool:
+        """Drop *turn_id*'s result text and keep its digest, as a task's response is pruned
+        (R3 section 6.4); whether there was a text to drop."""
+        cursor = self._execute(
+            "UPDATE turns SET result = NULL WHERE turn_id = ? AND result IS NOT NULL", (turn_id,)
+        )
+        return cursor.rowcount == 1
+
+    def turn(self, turn_id: str) -> TurnRow | None:
+        rows = self._turns("WHERE turn_id = ?", (turn_id,))
+        return rows[0] if rows else None
+
+    def turn_of_prompt(self, dispatch_id: str, prompt_id: str) -> TurnRow | None:
+        """The turn a dispatch's prompt opened (one at most)."""
+        rows = self._turns("WHERE dispatch_id = ? AND prompt_id = ?", (dispatch_id, prompt_id))
+        return rows[0] if rows else None
+
+    def turns_of_terminal(self, terminal_id: str, limit: int) -> list[TurnRow]:
+        """At most *limit* of *terminal_id*'s turns, the most recently opened first."""
+        if limit <= 0:
+            return []
+        return self._turns(
+            "WHERE terminal_id = ? ORDER BY rowid DESC LIMIT ?", (terminal_id, limit)
+        )
+
+    def turns_in(self, states: Sequence[str]) -> list[TurnRow]:
+        """Every turn in one of *states*, in the order opened: what a start settles. No index
+        serves it, so it is read at the start only."""
+        if not states:
+            return []
+        marks = ", ".join("?" for _ in states)
+        return self._turns(f"WHERE state IN ({marks}) ORDER BY rowid", tuple(states))
+
+    def _turns(self, clause: str, parameters: tuple[Any, ...]) -> list[TurnRow]:
+        rows = self._all(
+            f"SELECT {_TURN_COLUMNS} FROM turns {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_turn_row(row) for row in rows]
+
+    def insert_operator_dispatch(self, row: OperatorDispatchRow) -> None:
+        """Record an operator dispatch; a second one not closed on the same terminal is refused
+        (:class:`sqlite3.IntegrityError`)."""
+        self._execute(
+            f"INSERT INTO operator_dispatches ({_OPERATOR_DISPATCH_COLUMNS}) "  # noqa: S608 - the columns are a constant of this module
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                row.dispatch_id,
+                row.terminal_id,
+                row.writer_generation,
+                row.state,
+                format_time(row.opened_at),
+                None if row.closed_at is None else format_time(row.closed_at),
+                _dump(row.document),
+            ),
+        )
+
+    def advance_operator_dispatch(
+        self,
+        dispatch_id: str,
+        leaving: Sequence[str],
+        *,
+        state: str,
+        at: datetime,
+        document: Mapping[str, Any],
+    ) -> bool:
+        """Move *dispatch_id* to *state* if it is in one of *leaving*, and say whether it moved;
+        reaching ``closed`` records *at* as its ``closed_at``."""
+        if not leaving:
+            raise ValueError("an update of an operator dispatch names the states it may leave")
+        marks = ", ".join("?" for _ in leaving)
+        cursor = self._execute(
+            "UPDATE operator_dispatches SET state = ?, document = ?, "  # noqa: S608 - placeholders only
+            "closed_at = CASE WHEN ? THEN COALESCE(closed_at, ?) ELSE closed_at END "
+            f"WHERE dispatch_id = ? AND state IN ({marks})",
+            (state, _dump(document), state == "closed", format_time(at), dispatch_id, *leaving),
+        )
+        return cursor.rowcount == 1
+
+    def operator_dispatch(self, dispatch_id: str) -> OperatorDispatchRow | None:
+        rows = self._operator_dispatches("WHERE dispatch_id = ?", (dispatch_id,))
+        return rows[0] if rows else None
+
+    def live_operator_dispatches(self) -> list[OperatorDispatchRow]:
+        """Every operator dispatch not closed, at most one per terminal, in the order opened."""
+        return self._operator_dispatches("WHERE state <> 'closed' ORDER BY rowid", ())
+
+    def _operator_dispatches(
+        self, clause: str, parameters: tuple[Any, ...]
+    ) -> list[OperatorDispatchRow]:
+        rows = self._all(
+            f"SELECT {_OPERATOR_DISPATCH_COLUMNS} FROM operator_dispatches {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_operator_dispatch_row(row) for row in rows]
+
+    # --- usage readings and their segments (R3 section 8.1) -------------------------------
+
+    def insert_usage_reading(self, row: UsageReadingRow) -> bool:
+        """Record a usage reading, and say whether it was new: one whose dedupe key is
+        recorded already (a replay, a repeated snapshot) is not recorded again."""
+        cursor = self._execute(
+            f"INSERT INTO usage_readings ({_USAGE_READING_COLUMNS}) "  # noqa: S608 - the columns are a constant of this module
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (dedupe_key) DO NOTHING",
+            (
+                row.reading_id,
+                row.provider,
+                row.scope_kind,
+                row.scope_id,
+                row.reading_kind,
+                format_time(row.observed_at),
+                row.dedupe_key,
+                _dump(row.document),
+            ),
+        )
+        return cursor.rowcount == 1
+
+    def usage_readings_of(
+        self, provider: str, scope_kind: str, scope_id: str | None, reading_kind: str, limit: int
+    ) -> list[UsageReadingRow]:
+        """At most *limit* readings of one provider, scope and kind, the latest observed
+        first."""
+        if limit <= 0:
+            return []
+        rows = self._all(
+            f"SELECT {_USAGE_READING_COLUMNS} FROM usage_readings "  # noqa: S608 - the columns are a constant of this module
+            "WHERE provider = ? AND scope_kind = ? AND scope_id IS ? AND reading_kind = ? "
+            "ORDER BY julianday(observed_at) DESC, rowid DESC LIMIT ?",
+            (provider, scope_kind, scope_id, reading_kind, limit),
+        )
+        return [_usage_reading_row(row) for row in rows]
+
+    def open_usage_segment(
+        self,
+        provider: str,
+        scope_id: str,
+        process_instance: str,
+        *,
+        at: datetime,
+        document: Mapping[str, Any],
+    ) -> UsageSegmentRow:
+        """The segment *process_instance* counts in: its own, if it has one, else a new one
+        numbered after the scope's last (a process restart starts a new segment)."""
+        clause = "WHERE provider = ? AND scope_id = ? AND process_instance = ?"
+        parameters = (provider, scope_id, process_instance)
+        found = self._usage_segments(clause, parameters)
+        if found:
+            return found[0]
+        self._execute(
+            f"INSERT INTO usage_segments ({_USAGE_SEGMENT_COLUMNS}) "  # noqa: S608 - the columns are a constant of this module
+            "SELECT ?, ?, COALESCE(MAX(segment), 0) + 1, ?, ?, ?, ? FROM usage_segments "
+            "WHERE provider = ? AND scope_id = ?",
+            (
+                provider,
+                scope_id,
+                process_instance,
+                format_time(at),
+                format_time(at),
+                _dump(document),
+                provider,
+                scope_id,
+            ),
+        )
+        return self._usage_segments(clause, parameters)[0]
+
+    def update_usage_segment(
+        self,
+        provider: str,
+        scope_id: str,
+        segment: int,
+        *,
+        at: datetime,
+        document: Mapping[str, Any],
+    ) -> bool:
+        """Replace a segment's document (its base counts); whether the segment exists."""
+        cursor = self._execute(
+            "UPDATE usage_segments SET updated_at = ?, document = ? "
+            "WHERE provider = ? AND scope_id = ? AND segment = ?",
+            (format_time(at), _dump(document), provider, scope_id, segment),
+        )
+        return cursor.rowcount == 1
+
+    def usage_segments_of(self, provider: str, scope_id: str) -> list[UsageSegmentRow]:
+        """A scope's segments, in their order."""
+        return self._usage_segments(
+            "WHERE provider = ? AND scope_id = ? ORDER BY segment", (provider, scope_id)
+        )
+
+    def _usage_segments(self, clause: str, parameters: tuple[Any, ...]) -> list[UsageSegmentRow]:
+        rows = self._all(
+            f"SELECT {_USAGE_SEGMENT_COLUMNS} FROM usage_segments {clause}",  # noqa: S608 - the columns and the clause are constants of this module
+            parameters,
+        )
+        return [_usage_segment_row(row) for row in rows]
 
     # --- retired ids and the timeline ----------------------------------------------------
 
