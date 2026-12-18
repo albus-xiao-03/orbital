@@ -12,6 +12,11 @@ active worker skill per engagement, one active path per agent), every task's eve
 stream (per-task sequences, unique event ids), questions and replies (one reply per question,
 bound at its first acceptance, D19), the capacity ledger (one live reservation per task, D18),
 refusal receipts (D14), the executor streams' cursors, and a task's follow-up and deferral.
+
+Migration 3 is R3's, complete in its first phase (R3 section 11.2): the monitor's command
+ledger (one row per request id, its state only moving forward, no payload bytes), a task's
+binding to its terminal, task turns and your own turns, the operator dispatch while you hold
+the writer role (one open per terminal), and usage readings with their counter segments.
 """
 
 from __future__ import annotations
@@ -377,7 +382,115 @@ MIGRATION_2: Sequence[str] = (
     "CREATE INDEX tasks_deferred ON tasks (deferred_since) WHERE deferred_since IS NOT NULL",
 )
 
-MIGRATIONS: dict[int, Sequence[str]] = {1: MIGRATION_1, 2: MIGRATION_2}
+MIGRATION_3: Sequence[str] = (
+    # The monitor's command ledger (R3 sections 6.10 and 9.2): one row per request id, its
+    # state only moving forward; rows are listed in the order recorded (their commitment
+    # order), and a row reaching a final state takes the next final_seq, so the most recent
+    # final rows are read through its index. The document holds the fence, the non-secret
+    # parameters, the payload's size, the link command ids the request became, its history,
+    # Stop's per-side stages and the endpoint's answer. Input, paste and composer text are
+    # kept as a digest and a size, never as bytes.
+    """CREATE TABLE monitor_commands (
+        request_id TEXT PRIMARY KEY,
+        action TEXT NOT NULL,
+        payload_digest TEXT NOT NULL,
+        endpoint TEXT NOT NULL CHECK (endpoint IN ('launcher', 'executor', 'relay', 'host')),
+        state TEXT NOT NULL CHECK (
+            state IN (
+                'queued', 'denied', 'committed', 'applied', 'not_applied', 'application_unknown'
+            )
+        ),
+        reason TEXT,
+        task_id TEXT,
+        transition_id TEXT,
+        recorded_at TEXT NOT NULL,
+        committed_at TEXT,
+        updated_at TEXT NOT NULL,
+        document TEXT NOT NULL,
+        final_seq INTEGER UNIQUE,
+        CHECK ((final_seq IS NOT NULL) = (state IN ('denied', 'applied', 'not_applied')))
+    )""",
+    "CREATE INDEX monitor_commands_by_state ON monitor_commands (state)",
+    """CREATE INDEX monitor_commands_by_task ON monitor_commands (task_id)
+        WHERE task_id IS NOT NULL""",
+    # A task's binding to its terminal (R3 section 6.4): the document holds the process
+    # incarnation, the session and selection revision, the worktree, Git directory and index,
+    # the transcript offset and the writer generation; read by terminal for a pane's history.
+    """CREATE TABLE terminal_bindings (
+        task_id TEXT PRIMARY KEY REFERENCES tasks (task_id),
+        terminal_id TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        document TEXT NOT NULL
+    )""",
+    "CREATE INDEX terminal_bindings_by_terminal ON terminal_bindings (terminal_id)",
+    # Task turns and your own turns (R3 section 6.4): a task turn names its task, yours none;
+    # dispatch_id is the task's dispatch or the operator dispatch, so it has no foreign key;
+    # the result text is kept like a task's response, and pruned like it.
+    """CREATE TABLE turns (
+        turn_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('task', 'operator')),
+        task_id TEXT REFERENCES tasks (task_id),
+        dispatch_id TEXT NOT NULL,
+        terminal_id TEXT NOT NULL,
+        prompt_id TEXT,
+        state TEXT NOT NULL CHECK (state IN ('open', 'ending', 'ended', 'unknown')),
+        result_sha256 TEXT,
+        result TEXT,
+        opened_at TEXT NOT NULL,
+        ended_at TEXT,
+        updated_at TEXT NOT NULL,
+        document TEXT NOT NULL,
+        CHECK ((kind = 'task') = (task_id IS NOT NULL)),
+        UNIQUE (dispatch_id, prompt_id)
+    )""",
+    "CREATE INDEX turns_by_terminal ON turns (terminal_id, opened_at)",
+    # The operator dispatch while you hold the writer role (R3 section 6.3): no task and no
+    # deadline of its own, so not a row of dispatches; one open per terminal.
+    """CREATE TABLE operator_dispatches (
+        dispatch_id TEXT PRIMARY KEY,
+        terminal_id TEXT NOT NULL,
+        writer_generation INTEGER NOT NULL CHECK (writer_generation >= 0),
+        state TEXT NOT NULL CHECK (state IN ('open', 'closing', 'closed')),
+        opened_at TEXT NOT NULL,
+        closed_at TEXT,
+        document TEXT NOT NULL
+    )""",
+    """CREATE UNIQUE INDEX operator_dispatches_one_live ON operator_dispatches (terminal_id)
+        WHERE state <> 'closed'""",
+    # Usage readings (R3 section 8.1): each observation by provider, scope and kind (the plan's
+    # three readings), deduped by its key; the document holds the unit, source, counts,
+    # estimate and partial flags and the freshness deadline, so that per-session totals are
+    # restored after a host restart.
+    """CREATE TABLE usage_readings (
+        reading_id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+        scope_kind TEXT NOT NULL,
+        scope_id TEXT,
+        reading_kind TEXT NOT NULL CHECK (
+            reading_kind IN ('session_tokens', 'allowance', 'context')
+        ),
+        observed_at TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        document TEXT NOT NULL
+    )""",
+    """CREATE INDEX usage_readings_by_scope
+        ON usage_readings (provider, scope_kind, scope_id, reading_kind)""",
+    # A scope's counter segments (R3 section 8.1): a process restart starts a new segment, so
+    # a session's total is its segments' sum; the document holds each segment's base counts.
+    """CREATE TABLE usage_segments (
+        provider TEXT NOT NULL CHECK (provider IN ('claude', 'codex')),
+        scope_id TEXT NOT NULL,
+        segment INTEGER NOT NULL CHECK (segment >= 1),
+        process_instance TEXT NOT NULL,
+        opened_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        document TEXT NOT NULL,
+        PRIMARY KEY (provider, scope_id, segment),
+        UNIQUE (provider, scope_id, process_instance)
+    )""",
+)
+
+MIGRATIONS: dict[int, Sequence[str]] = {1: MIGRATION_1, 2: MIGRATION_2, 3: MIGRATION_3}
 LATEST_VERSION = max(MIGRATIONS)
 
 
