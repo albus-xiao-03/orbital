@@ -1,9 +1,11 @@
 """Settings of the host service (plan R1a section 7.8), with R2's reporting bounds, the
 progress stream's address, the store's measured bound and free-space floor, and the longest
-wait of a deferred task (R2 sections 6.2, 6.6 and 7.5)."""
+wait of a deferred task (R2 sections 6.2, 6.6 and 7.5), and R3's monitor interface: its
+loopback address and its key's file (R3 section 11.2)."""
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import shutil
 import sys
@@ -22,6 +24,7 @@ from orbital_core.bridges.utils import (
     http_base_url,
     parse_address,
 )
+from orbital_core.host.monitor_key import KEY_FILE_VARIABLE, default_key_path
 from orbital_core.host.utils import check_outside_mounts, parse_mounts
 
 EVENT_STORE_VARIABLE = "ORBITAL_EVENT_STORE_LIMIT"
@@ -39,12 +42,25 @@ DEFERRED_TASK_VARIABLE = "ORBITAL_DEFERRED_TASK_MAX_SECONDS"
 DEFAULT_DEFERRED_TASK_MAX_SECONDS = 900
 """How long a deferred ordinary task waits for capacity, from its intake, before it closes
 ``not_started`` (R2 section 6.6, D18)."""
+MONITOR_ADDRESS_VARIABLE = "ORBITAL_HOST_MONITOR_ADDRESS"
+DEFAULT_MONITOR_ADDRESS = "127.0.0.1:8770"
+"""Where the monitor interface listens (R3 D15): a loopback address until Phase 12 adds the
+connection policy."""
 
 
 def default_physical_limit(logical_limit: int) -> int:
     """The measured bound's default for *logical_limit*: 1.5 times it, in whole bytes (R2
     section 7.5)."""
     return logical_limit + logical_limit // 2
+
+
+def is_loopback(host: str) -> bool:
+    """Whether *host* is a loopback IP address (``127.0.0.1``, ``::1``); a name such as
+    ``localhost`` is not, since what it resolves to is not this setting's to decide."""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +80,11 @@ class HostConfig:
     the logical one, the volume's free-space floor (``ORBITAL_STORE_FREE_SPACE_MIN``) at least
     0, and a deferred task's longest wait (``ORBITAL_DEFERRED_TASK_MAX_SECONDS``) at least 1
     second (R2 sections 6.6 and 7.5).
+
+    R3: the monitor interface listens on ``monitor_host:monitor_port``
+    (``ORBITAL_HOST_MONITOR_ADDRESS``, ``127.0.0.1:8770`` by default), which must be a loopback
+    address; its key is read from ``ORBITAL_MONITOR_KEY_FILE`` (:attr:`monitor_key_path`),
+    which the placement check covers too.
     """
 
     state_dir: Path
@@ -71,6 +92,8 @@ class HostConfig:
     sandbox_mounts: tuple[Path, ...]
     agent_host: str = "127.0.0.1"
     agent_port: int = 8765
+    monitor_host: str = "127.0.0.1"
+    monitor_port: int = 8770
     retained_tasks: int = 100
     executor_url: str = "http://127.0.0.1:8775"
     executor_key_file: Path | None = None
@@ -78,6 +101,7 @@ class HostConfig:
     launcher_key_file: Path | None = None
     relay_url: str = "http://127.0.0.1:8768"
     relay_key_file: Path | None = None
+    monitor_key_file: Path | None = None
     clock_error_bound_ns: int | None = None
     ssh_keygen: str = "ssh-keygen"
     max_request_bytes: int = 1048576
@@ -103,11 +127,22 @@ class HostConfig:
         for name, value in (
             ("retained_tasks", self.retained_tasks),
             ("agent_port", self.agent_port),
+            ("monitor_port", self.monitor_port),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
         if self.agent_port > 65535:
             raise ValueError("agent_port must be a port number")
+        if self.monitor_port > 65535:
+            raise ValueError("monitor_port must be a port number")
+        if not is_loopback(self.monitor_host):
+            raise ValueError(
+                f"{MONITOR_ADDRESS_VARIABLE} must name a loopback IP address (127.0.0.1 or "
+                f"::1), not {self.monitor_host!r}"
+            )
+        key_file = self.monitor_key_file
+        if key_file is not None and (not isinstance(key_file, Path) or not key_file.is_absolute()):
+            raise ValueError(f"{KEY_FILE_VARIABLE} must be an absolute path")
         for name in ("executor_url", "launcher_url", "relay_url"):
             object.__setattr__(self, name, http_base_url(getattr(self, name), name))
         progress_url = self.executor_progress_url or self.executor_url
@@ -172,6 +207,15 @@ class HostConfig:
         """Your trusted signers (OpenSSH ``allowed_signers``): ``<state>/trusted_signers``."""
         return self.state_dir / self.TRUSTED_SIGNERS_NAME
 
+    @property
+    def monitor_key_path(self) -> Path:
+        """The monitor key's file (R3 section 11.2): ``ORBITAL_MONITOR_KEY_FILE``, or by
+        default ``monitor.key`` in ``~/Library/Application Support/ORBITAL`` on macOS (D15) and
+        in the state directory elsewhere."""
+        if self.monitor_key_file is not None:
+            return self.monitor_key_file
+        return default_key_path(self.state_dir)
+
     def key_files(self) -> dict[str, Path]:
         """The three link keys' files, by link."""
         files = {
@@ -182,8 +226,9 @@ class HostConfig:
         return {name: path for name, path in files.items() if path is not None}
 
     def check_placement(self) -> None:
-        """Refuse when the package, the interpreter, the state, the socket or the trusted
-        signers lie under a directory mounted into an agent sandbox (section 8.6)."""
+        """Refuse when the package, the interpreter, the state, the socket, the trusted
+        signers or the monitor key lie under a directory mounted into an agent sandbox
+        (section 8.6; R3 SA-3)."""
         package = Path(orbital_core.__file__).resolve().parent
         check_outside_mounts(
             {
@@ -192,6 +237,7 @@ class HostConfig:
                 "the state directory": self.state_dir,
                 "the operator socket": self.socket_path,
                 "the trusted signers": self.trusted_signers_path,
+                "the monitor key": self.monitor_key_path,
             },
             self.sandbox_mounts,
         )
@@ -208,6 +254,10 @@ class HostConfig:
             env_text(source, "ORBITAL_HOST_AGENT_ADDRESS", "127.0.0.1:8765"),
             "ORBITAL_HOST_AGENT_ADDRESS",
         )
+        monitor_host, monitor_port = parse_address(
+            env_text(source, MONITOR_ADDRESS_VARIABLE, DEFAULT_MONITOR_ADDRESS),
+            MONITOR_ADDRESS_VARIABLE,
+        )
         bound = env_float(source, "ORBITAL_CLOCK_ERROR_BOUND", None)
         if bound is not None and bound < 0:
             raise ValueError("ORBITAL_CLOCK_ERROR_BOUND cannot be negative")
@@ -220,6 +270,8 @@ class HostConfig:
             sandbox_mounts=mounts,
             agent_host=host,
             agent_port=port,
+            monitor_host=monitor_host,
+            monitor_port=monitor_port,
             retained_tasks=env_int(source, "ORBITAL_HOST_RETAINED_TASKS", 100),
             executor_url=env_text(source, "ORBITAL_EXECUTOR_URL", "http://127.0.0.1:8775"),
             executor_key_file=env_path(source, "ORBITAL_EXECUTOR_KEY_FILE", None),
@@ -227,6 +279,7 @@ class HostConfig:
             launcher_key_file=env_path(source, "ORBITAL_LAUNCHER_KEY_FILE", None),
             relay_url=env_text(source, "ORBITAL_RELAY_URL", "http://127.0.0.1:8768"),
             relay_key_file=env_path(source, "ORBITAL_RELAY_KEY_FILE", None),
+            monitor_key_file=env_path(source, KEY_FILE_VARIABLE, None),
             clock_error_bound_ns=None if bound is None else round(bound * 1_000_000_000),
             ssh_keygen=str(Path(ssh_keygen).resolve()),
             executor_progress_url=env_text(source, "ORBITAL_EXECUTOR_PROGRESS_URL", ""),
