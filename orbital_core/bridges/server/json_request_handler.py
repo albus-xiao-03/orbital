@@ -232,11 +232,17 @@ class JsonRequestHandler(BaseHTTPRequestHandler):
     a request with a well-formed nonce is signed, ``401``, ``411`` and ``413`` included. With it
     false (the operator's Unix socket, whose access is the socket's own) nothing is verified
     or signed, and :meth:`admit` decides who may speak.
+
+    Every response closes its connection, unless :attr:`keep_alive` is true (R3's monitor
+    interface) and the request was read whole and authenticated: that connection then stays
+    open for the client's next request, until the client closes it, sends
+    ``Connection: close`` or an HTTP/1.0 request, or sends nothing for the socket timeout.
     """
 
     protocol_version = "HTTP/1.1"
     server_version = SERVICE_NAME
     authenticated: ClassVar[bool] = True
+    keep_alive: ClassVar[bool] = False
     failure_message: ClassVar[str] = (
         "The bridge server failed unexpectedly while handling the request."
     )
@@ -322,6 +328,7 @@ class JsonRequestHandler(BaseHTTPRequestHandler):
 
     def _handle(self) -> None:
         self._responded = False
+        self._reusable = False
         started = time.monotonic()
         method = self.command
         target = normalize_target(self.path)
@@ -334,6 +341,7 @@ class JsonRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             self.serving.log.exception("unexpected error while handling %s %s", method, target)
             if not self._responded:
+                self._reusable = False
                 document = self.error_document(ErrorCode.SERVER_ERROR, self.failure_message, None)
                 status = self._respond(authenticator, method, target, nonce, 500, document)
         self.serving.log.info(
@@ -397,6 +405,9 @@ class JsonRequestHandler(BaseHTTPRequestHandler):
                 return refuse(failed)
             if nonce is None:  # verify_request guarantees a well-formed nonce
                 raise RuntimeError("an authenticated request has no nonce")
+        # Read whole and authenticated: a keep-alive interface may read the next request on
+        # this connection.
+        self._reusable = True
         path, _, query_text = target.partition("?")
         try:
             query = parse_query(query_text)
@@ -453,10 +464,12 @@ class JsonRequestHandler(BaseHTTPRequestHandler):
         extra_headers: Iterable[tuple[str, str]] = (),
     ) -> int:
         body = encode_json(document)
+        # parse_request set close_connection from the request's version and Connection header.
+        keep = self.keep_alive and self._reusable and not self.close_connection
         self.send_response(status)
         self.send_header("Content-Type", JSON_CONTENT_TYPE)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
+        self.send_header("Connection", "keep-alive" if keep else "close")
         self.send_header("Cache-Control", "no-store")
         if authenticator is not None and nonce is not None:
             signed = authenticator.sign_response(method, target, nonce, status, body)
@@ -468,7 +481,7 @@ class JsonRequestHandler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
-        self.close_connection = True
+        self.close_connection = not keep
         self._responded = True
         return status
 
