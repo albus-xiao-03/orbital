@@ -153,3 +153,188 @@ public enum JSONCoding {
     return String(repeating: "0", count: max(0, width - text.count)) + text
   }
 }
+
+/// The monitor protocol's version, `v` in every body. It is must-understand: decoding refuses any
+/// value but ``current``, so a body of another version is refused whole.
+public struct ProtocolVersion: Codable, Hashable, Sendable {
+  /// Version 1, the only one this build speaks.
+  public static let current = ProtocolVersion(number: 1)
+
+  /// The version's number.
+  public let number: Int
+
+  private init(number: Int) {
+    self.number = number
+  }
+
+  /// Reads the version, refusing any but ``current``.
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    let number = try container.decode(Int.self)
+    guard number == ProtocolVersion.current.number else {
+      let reason = "Protocol version \(number) is not \(ProtocolVersion.current.number)."
+      throw DecodingError.dataCorruptedError(in: container, debugDescription: reason)
+    }
+    self.number = number
+  }
+
+  /// Writes the version's number.
+  public func encode(to encoder: any Encoder) throws {
+    var container = encoder.singleValueContainer()
+    try container.encode(number)
+  }
+}
+
+/// A key that every message carries and whose value may be `null`: a missing key fails the
+/// message, `null` reads as `nil`, and `nil` is written as `null`.
+///
+/// A synthesized optional reads a missing key as `nil` and leaves out a `nil` key when writing,
+/// which is laxer than the host and does not write back what the host wrote.
+@propertyWrapper
+public struct Nullable<Value> {
+  /// The value, `nil` for `null`.
+  public var wrappedValue: Value?
+
+  /// Wraps `wrappedValue`.
+  public init(wrappedValue: Value?) {
+    self.wrappedValue = wrappedValue
+  }
+}
+
+extension Nullable: Decodable where Value: Decodable {
+  /// Reads `null` as `nil`, and any other value as `Value`.
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    if container.decodeNil() {
+      wrappedValue = nil
+    } else {
+      wrappedValue = try container.decode(Value.self)
+    }
+  }
+}
+
+extension Nullable: Encodable where Value: Encodable {
+  /// Writes `nil` as `null`.
+  public func encode(to encoder: any Encoder) throws {
+    var container = encoder.singleValueContainer()
+    if let value = wrappedValue {
+      try container.encode(value)
+    } else {
+      try container.encodeNil()
+    }
+  }
+}
+
+extension Nullable: Equatable where Value: Equatable {}
+
+extension Nullable: Hashable where Value: Hashable {}
+
+extension Nullable: Sendable where Value: Sendable {}
+
+/// A value of a display-only set that a later host may extend. A value this build does not know
+/// is kept as its text, shown as a label and written back unchanged.
+public enum OpenValue<Known: RawRepresentable & Hashable & Sendable>: Hashable, Sendable
+where Known.RawValue == String {
+  /// A value this build knows.
+  case known(Known)
+  /// A value this build does not know, by its text.
+  case unknown(String)
+
+  /// The value whose text is `rawValue`: ``known(_:)`` when this build knows it.
+  public init(rawValue: String) {
+    if let value = Known(rawValue: rawValue) {
+      self = .known(value)
+    } else {
+      self = .unknown(rawValue)
+    }
+  }
+
+  /// The value's text, as the host wrote it.
+  public var rawValue: String {
+    switch self {
+    case .known(let value):
+      return value.rawValue
+    case .unknown(let text):
+      return text
+    }
+  }
+}
+
+extension OpenValue: Codable {
+  /// Reads the value's text; a text this build does not know becomes ``unknown(_:)``.
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    self.init(rawValue: try container.decode(String.self))
+  }
+
+  /// Writes the value's text.
+  public func encode(to encoder: any Encoder) throws {
+    var container = encoder.singleValueContainer()
+    try container.encode(rawValue)
+  }
+}
+
+/// Any JSON value, kept as it was read: the free JSON a message carries through (a task event's
+/// `payload`, a Codex request's `params`), and the form in which two documents are compared.
+///
+/// `true` and `1` stay apart, since a boolean is read before a number. A number that is an
+/// integer in `Int`'s range is an ``integer(_:)``, and any other number a ``double(_:)``.
+public enum JSONValue: Hashable, Sendable {
+  /// `null`.
+  case null
+  /// `true` or `false`.
+  case bool(Bool)
+  /// A number that is an integer in `Int`'s range.
+  case integer(Int)
+  /// Any other finite number.
+  case double(Double)
+  /// A string.
+  case string(String)
+  /// An array, in order.
+  case array([JSONValue])
+  /// An object, by key.
+  case object([String: JSONValue])
+}
+
+extension JSONValue: Codable {
+  /// Reads any JSON value.
+  public init(from decoder: any Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    if container.decodeNil() {
+      self = .null
+    } else if let value = try? container.decode(Bool.self) {
+      self = .bool(value)
+    } else if let value = try? container.decode(Int.self) {
+      self = .integer(value)
+    } else if let value = try? container.decode(Double.self) {
+      self = .double(value)
+    } else if let value = try? container.decode(String.self) {
+      self = .string(value)
+    } else if let value = try? container.decode([JSONValue].self) {
+      self = .array(value)
+    } else {
+      self = .object(try container.decode([String: JSONValue].self))
+    }
+  }
+
+  /// Writes the value back as it was read.
+  public func encode(to encoder: any Encoder) throws {
+    var container = encoder.singleValueContainer()
+    switch self {
+    case .null:
+      try container.encodeNil()
+    case .bool(let value):
+      try container.encode(value)
+    case .integer(let value):
+      try container.encode(value)
+    case .double(let value):
+      try container.encode(value)
+    case .string(let value):
+      try container.encode(value)
+    case .array(let value):
+      try container.encode(value)
+    case .object(let value):
+      try container.encode(value)
+    }
+  }
+}
