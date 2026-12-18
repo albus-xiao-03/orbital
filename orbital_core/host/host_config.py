@@ -1,7 +1,7 @@
 """Settings of the host service (plan R1a section 7.8), with R2's reporting bounds, the
 progress stream's address, the store's measured bound and free-space floor, and the longest
 wait of a deferred task (R2 sections 6.2, 6.6 and 7.5), and R3's monitor interface: its
-loopback address and its key's file (R3 section 11.2)."""
+loopback address and its key's file (R3 D15)."""
 
 from __future__ import annotations
 
@@ -209,9 +209,9 @@ class HostConfig:
 
     @property
     def monitor_key_path(self) -> Path:
-        """The monitor key's file (R3 section 11.2): ``ORBITAL_MONITOR_KEY_FILE``, or by
-        default ``monitor.key`` in ``~/Library/Application Support/ORBITAL`` on macOS (D15) and
-        in the state directory elsewhere."""
+        """The monitor key's file: ``ORBITAL_MONITOR_KEY_FILE``, or by default ``monitor.key``
+        in ``~/Library/Application Support/ORBITAL`` on macOS (R3 D15) and in the state
+        directory elsewhere."""
         if self.monitor_key_file is not None:
             return self.monitor_key_file
         return default_key_path(self.state_dir)
