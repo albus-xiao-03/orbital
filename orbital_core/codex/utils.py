@@ -27,7 +27,7 @@ from pathlib import PurePosixPath
 
 from orbital_core.bridges.models.attestation import PROGRAM, AttestedContent, apply_heredoc_rule
 
-RELEASE = "R2"
+RELEASE = "R3"
 RELAY_SERVICE = "orbital-codex"
 DELIMITER_PATTERN = re.compile(r"ORBITAL_BRIEF_[0-9a-f]{32}")
 _HEREDOC_LINE = re.compile(
