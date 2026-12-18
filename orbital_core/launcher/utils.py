@@ -52,7 +52,7 @@ from orbital_core.bridges.models.utils import (
 )
 from orbital_core.bridges.utils import SignatureError, verify_ssh_signature
 
-RELEASE = "R2"
+RELEASE = "R3"
 LAUNCHER_SERVICE = "orbital-launcher"
 MANAGED_SETTINGS_PATH = Path("/etc/claude-code/managed-settings.json")
 QUALIFICATION_NAME = "qualification.json"
