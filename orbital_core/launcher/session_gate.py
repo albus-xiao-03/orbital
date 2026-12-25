@@ -3,10 +3,11 @@
 :class:`GateServer` listens on the launcher's local socket (``<state>/run/gate.sock``), which
 :mod:`orbital_core.launcher.hook_command` reaches. Each connection carries one line and gets
 one line back. The caller is identified by its peer credentials (``SO_PEERCRED``), never by
-what it sends: the launcher finds the dispatch whose cgroup holds the caller's pid, so only a
-process of a dispatch's own incarnation can pass a gate. Answering never waits on the
-network; whatever a decision needs beyond the launcher's own state (suspending the exec token
-at the exec service) runs after the answer.
+what it sends: the launcher finds the dispatch, or R3's interactive process, whose cgroup
+holds the caller's pid, so only a process of a dispatch's own incarnation, or of that
+process, can pass a gate. Answering never waits on the network; whatever a decision needs
+beyond the launcher's own state (suspending the exec token at the exec service) runs after
+the answer.
 
 :class:`DispatchGate` holds one dispatch's gate state and its rules (the start and prompt
 gates, an activation's context, configuration and working-directory changes):
@@ -44,6 +45,27 @@ gates, an activation's context, configuration and working-directory changes):
   session: the caller is a process of the dispatch's cgroup, so a subagent they report runs
   inside the supervised process. The other events are recorded only.
 
+:class:`ProcessGate` holds the gate state and rules of R3's interactive Claude Code process,
+which runs in the launcher's PTY and outlives the dispatches it serves (plan R3 6.2, 6.3).
+Its hooks are the same session gates, applied to the process: R1a's start gate and its rules
+for tool calls, instructions, configuration and working-directory changes and subagents. Its
+prompt and compaction gates follow the dispatch current at the launcher:
+
+- none (between turns): every prompt and every compaction is refused;
+- a task's dispatch: R1a's release check on that dispatch admits the task's prompt, by its
+  digest, and ``PreCompact`` is allowed until the task's deadline;
+- the operator dispatch: your prompts, while you hold the terminal's writer role at the
+  dispatch's generation, and they may start with ``/``, since your commands are yours;
+  ``PreCompact`` is allowed, but not once the deadline of a task's turn you inherited is
+  reached.
+
+Every prompt the gate admits names its prompt id and opens its turn
+(:mod:`orbital_core.launcher.turn_tracker`), ``task`` or ``operator``. Take Control makes the
+operator dispatch current at once, and a task's turn still live continues under it as the
+inherited turn, which keeps the task's deadline. Hand back or Release closes the operator
+dispatch only once the inherited turn and your turns have ended. Another session's prompts
+and compactions are refused, as for a dispatch.
+
 Every rule reads the launcher's records, never the agent's word: a hook's payload is
 evidence of what the CLI reports, compared with what the launcher holds.
 """
@@ -62,11 +84,15 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from orbital_core.bridges.models.dispatch_grant import DispatchGrant
+from orbital_core.bridges.models.dispatch_grant import DispatchGrant, LaunchMode
+from orbital_core.bridges.models.utils import check_non_negative_int, check_time, check_uuid
+from orbital_core.launcher.turn_tracker import TurnKind, TurnRecord, TurnTracker
+from orbital_core.terminals.writer_state import WriterOwner, WriterState
 
 LOG = logging.getLogger(__name__)
 
@@ -144,6 +170,17 @@ SKILL_INPUT_KEYS = ("skill", "command", "name")
 MAX_SKILL_NAME = 200
 MAX_SKILL_CALLS = 64
 MAX_PLUGIN_READS = 64
+# R3 section 6.3: why the process gate refused a compaction, as the launcher records the
+# refusal (``compaction_refused``).
+WORK_CLOSED = "work_closed"
+OTHER_SESSION = "other_session"
+BETWEEN_TURNS = "between_turns"
+NO_TIME_BOUND = "no_time_bound"
+DEADLINE_REACHED = "deadline_reached"
+# Why the process gate refuses, on ``binding``, a prompt that met every condition: its turn
+# could not be recorded, or the turn its id names has already ended.
+TURN_NOT_RECORDED = "the prompt's turn could not be recorded"
+TURN_ENDED = "the prompt's turn has already ended"
 
 
 class Decision(StrEnum):
@@ -546,6 +583,550 @@ class DispatchGate:
             "reason": reason,
         }
         return reason is None, detail
+
+
+# --- the process gate (R3) ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorDispatch:
+    """The operator dispatch (plan R3 6.3): the launcher's permission for your turns in the
+    terminal ``terminal_id`` while you hold its writer role at ``writer_generation``. It has
+    no deadline of its own; ``opened_at`` is when it was made current."""
+
+    dispatch_id: str
+    terminal_id: str
+    writer_generation: int
+    opened_at: datetime
+
+    def __post_init__(self) -> None:
+        check_uuid(self.dispatch_id, "operator_dispatch.dispatch_id")
+        check_uuid(self.terminal_id, "operator_dispatch.terminal_id")
+        check_non_negative_int(self.writer_generation, "operator_dispatch.writer_generation")
+        check_time(self.opened_at, "operator_dispatch.opened_at")
+
+
+@dataclass(frozen=True, slots=True)
+class InheritedTurn:
+    """A task's turn that continues under the operator dispatch after Take Control (plan R3
+    6.3): its record stays the task's, and the task's deadline applies to it until it ends."""
+
+    turn_id: str
+    task_id: str
+    dispatch_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessFacts:
+    """What the process gate reads from the launcher's own records besides its own: whether
+    the process runs, its terminal's writer now, and what is recorded against the process (a
+    freeze). Under a task's dispatch R1a's release check reads *release* alone, that
+    dispatch's facts."""
+
+    process_alive: bool
+    writer: WriterState
+    controls: tuple[str, ...] = ()
+    release: ReleaseFacts | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PromptVerdict:
+    """The process gate's verdict on one ``UserPromptSubmit``: the release check's verdict,
+    the dispatch it was evaluated under (``None`` between turns) and the kind of turn that
+    dispatch opens, and when it passed, the prompt's turn and whether this prompt opened it."""
+
+    release: ReleaseVerdict
+    dispatch_id: str | None
+    kind: TurnKind | None
+    turn: TurnRecord | None = None
+    opened: bool = False
+
+    @property
+    def passed(self) -> bool:
+        return self.release.passed
+
+    @property
+    def condition(self) -> str | None:
+        return self.release.condition
+
+    @property
+    def reason(self) -> str | None:
+        return self.release.reason
+
+    def detail(self) -> dict[str, Any]:
+        return {
+            **self.release.detail(),
+            "dispatch_id": self.dispatch_id,
+            "kind": None if self.kind is None else self.kind.value,
+            "turn_id": None if self.turn is None else self.turn.turn_id,
+            "opened": self.opened,
+        }
+
+
+class ProcessGateError(ValueError):
+    """A change of the process gate's dispatch that its state does not allow."""
+
+
+@dataclass(slots=True)
+class ProcessGate:
+    """The gate state and rules of R3's interactive Claude Code process in the terminal
+    ``terminal_id``, for the selected session ``target`` (thread-safe through the caller's
+    lock).
+
+    ``current`` is the dispatch the gate admits prompts under: ``None`` between turns, a
+    task's (its :class:`DispatchGate`, on which R1a's release check runs), or the operator
+    dispatch. ``inherited`` is the task's turn that continues under the operator dispatch
+    after Take Control, and ``closing`` marks an operator dispatch that Hand back or Release
+    closes once the turns have ended. The turns are the tracker's records; the gate keeps none
+    of its own. The process, not a dispatch, holds the admitted start, the unauthorized
+    changes and the closure of new work, and the current task's gate is given them before
+    each use.
+    """
+
+    target: str
+    fresh_session: bool
+    terminal_id: str
+    run_uid: int
+    tracker: TurnTracker
+    current: DispatchGate | OperatorDispatch | None = None
+    inherited: InheritedTurn | None = None
+    closing: bool = False
+    started: dict[str, Any] | None = None
+    unauthorized: list[dict[str, Any]] = field(default_factory=list)
+    refusals: int = 0
+    closed: str | None = None
+    loaded: list[dict[str, Any]] = field(default_factory=list)
+    loaded_dropped: int = 0
+
+    def __post_init__(self) -> None:
+        check_uuid(self.target, "process_gate.target")
+        check_uuid(self.terminal_id, "process_gate.terminal_id")
+        if not isinstance(self.fresh_session, bool):
+            raise ValueError("process_gate.fresh_session must be a boolean")
+        check_non_negative_int(self.run_uid, "process_gate.run_uid")
+
+    @property
+    def expected_source(self) -> str:
+        return SOURCE_STARTUP if self.fresh_session else SOURCE_RESUME
+
+    @property
+    def stopped(self) -> str | None:
+        """Why new work is refused now, or ``None``."""
+        return self.closed
+
+    @property
+    def current_dispatch_id(self) -> str | None:
+        """The current dispatch's id, or ``None`` between turns."""
+        current = self.current
+        if isinstance(current, DispatchGate):
+            return current.grant.dispatch_id
+        return None if current is None else current.dispatch_id
+
+    def close(self, reason: str) -> bool:
+        """Close new work for good, for the process and its current task's dispatch (the first
+        reason is kept); ``True`` if this call closed it."""
+        first = self.closed is None
+        if first:
+            self.closed = reason
+        self._task()
+        return first
+
+    # --- the dispatches ------------------------------------------------------------------------
+
+    def open_task(self, grant: DispatchGrant) -> DispatchGate:
+        """Make a task's dispatch current (plan R3 6.3: the host does when it admits the
+        task), only between turns: with no dispatch current and no turn of the terminal live.
+        The dispatch's gate, on which R1a's release check admits the task's prompt."""
+        if grant.session_id != self.target:
+            raise ProcessGateError("the grant names another session")
+        if grant.mode is not LaunchMode.TERMINAL:
+            raise ProcessGateError("the grant is not for the terminal")
+        if self.current is not None:
+            raise ProcessGateError("a dispatch is current")
+        if self.tracker.live(terminal_id=self.terminal_id):
+            raise ProcessGateError("a turn of the terminal has not ended")
+        gate = DispatchGate(grant, self.run_uid)
+        self.current = gate
+        self._task()
+        return gate
+
+    def close_task(self, dispatch_id: str) -> DispatchGate | None:
+        """The host closed the task's dispatch *dispatch_id* (it settled the task): no
+        dispatch is current any more. Its gate, or ``None`` when it is not the current
+        dispatch (Take Control replaced it)."""
+        current = self.current
+        if not isinstance(current, DispatchGate) or current.grant.dispatch_id != dispatch_id:
+            return None
+        self.current = None
+        return current
+
+    def take_control(self, operator: OperatorDispatch) -> InheritedTurn | None:
+        """Take Control (plan R3 6.3): make the operator dispatch current at once. A task's
+        turn still live under the current task's dispatch continues under it as the
+        inherited turn, which keeps the task's deadline. The inherited turn, or ``None``; a
+        repeat with the same operator dispatch changes nothing."""
+        if operator.terminal_id != self.terminal_id:
+            raise ProcessGateError("the operator dispatch names another terminal")
+        current = self.current
+        if isinstance(current, OperatorDispatch):
+            if current != operator:
+                raise ProcessGateError("another operator dispatch is current")
+            return self._inherited()
+        inherited = None
+        if isinstance(current, DispatchGate):
+            grant = current.grant
+            live = self.tracker.live(dispatch_id=grant.dispatch_id, terminal_id=self.terminal_id)
+            if live:
+                inherited = InheritedTurn(live[0].turn_id, grant.task_id, grant.dispatch_id)
+        self.current = operator
+        self.inherited = inherited
+        self.closing = False
+        return inherited
+
+    def hand_back(self, dispatch_id: str) -> OperatorDispatch | None:
+        """Hand back or Release (plan R3 6.3): close the operator dispatch *dispatch_id* once
+        the inherited turn and every turn of yours have ended. With none live it closes now and
+        is returned. Otherwise it stays current, marked closing, which refuses its new prompts,
+        and :meth:`settle` closes it at the last turn's end."""
+        current = self.current
+        if not isinstance(current, OperatorDispatch) or current.dispatch_id != dispatch_id:
+            raise ProcessGateError("the operator dispatch is not current")
+        self.closing = True
+        return self.settle()
+
+    def settle(self) -> OperatorDispatch | None:
+        """Apply the turn ends the tracker holds (call it after a turn's end, or the
+        process's): an inherited turn that has ended is no longer inherited, and an operator
+        dispatch marked closing closes once no turn of the terminal is live. The operator
+        dispatch this closed, or ``None``."""
+        self._inherited()
+        current = self.current
+        if not isinstance(current, OperatorDispatch) or not self.closing:
+            return None
+        if self.tracker.live(terminal_id=self.terminal_id):
+            return None
+        self.current = None
+        self.closing = False
+        return current
+
+    def deadline_dispatch(self) -> str | None:
+        """The dispatch whose deadline applies to the process now: the current task's, or the
+        inherited turn's task's until that turn ends; ``None`` when none does (between turns,
+        or your turns alone). The deadline is the launcher's for that dispatch, extensions
+        included."""
+        current = self.current
+        if isinstance(current, DispatchGate):
+            return current.grant.dispatch_id
+        inherited = self._inherited()
+        return None if inherited is None else inherited.dispatch_id
+
+    def _inherited(self) -> InheritedTurn | None:
+        """The inherited turn while it has not ended; one that has is dropped."""
+        inherited = self.inherited
+        if inherited is None:
+            return None
+        turn = self.tracker.turn(inherited.turn_id)
+        if turn is None or not turn.live:
+            self.inherited = None
+            return None
+        return inherited
+
+    def _task(self) -> DispatchGate | None:
+        """The current task's gate, given the process's admitted start, unauthorized changes
+        and closure first, or ``None`` when no task's dispatch is current."""
+        current = self.current
+        if not isinstance(current, DispatchGate):
+            return None
+        current.started = self.started
+        current.unauthorized = self.unauthorized
+        if self.closed is not None:
+            current.close(self.closed)
+        return current
+
+    # --- SessionStart --------------------------------------------------------------------------
+
+    def session_start(self, payload: Mapping[str, Any]) -> StartVerdict:
+        """The start gate for the process, R1a's (plan R1a 5.7): its target with the start's
+        expected source (``startup`` for a new session, ``resume`` otherwise) or ``compact``.
+        Anything else is unauthorized: recorded, and it closes new work (the launcher freezes
+        the process)."""
+        session_id = _text(payload.get("session_id"))
+        source = _text(payload.get("source"))
+        transcript = _transcript_name(payload.get("transcript_path"))
+        if session_id is None or source is None:
+            reason = "the SessionStart payload names no session or no source"
+        elif session_id != self.target:
+            reason = f"session {session_id} is not the process's target"
+        elif source not in {self.expected_source, SOURCE_COMPACT}:
+            reason = f"source {source!r} is not the expected {self.expected_source!r}"
+        elif transcript is not None and transcript != f"{self.target}.jsonl":
+            reason = "the transcript path does not name the target session"
+        else:
+            verdict = StartVerdict(True, session_id, source, transcript)
+            if self.started is None:
+                self.started = verdict.detail()
+            return verdict
+        retired = session_id if session_id is not None and session_id != self.target else None
+        verdict = StartVerdict(False, session_id, source, transcript, reason, retired)
+        self.unauthorized.append(verdict.detail())
+        self.close("session_change_unauthorized")
+        return verdict
+
+    # --- UserPromptSubmit ----------------------------------------------------------------------
+
+    def prompt_submit(
+        self, payload: Mapping[str, Any], facts: ProcessFacts, *, peer_ok: bool
+    ) -> PromptVerdict:
+        """The prompt gate (plan R3 6.3). Under a task's dispatch, R1a's release check on that
+        dispatch; under the operator dispatch, your prompt while you hold the writer role at
+        the dispatch's generation; between turns, none. The hook must name the prompt's id. A
+        prompt that passes opens its turn, ``task`` or ``operator``, before the answer; one
+        whose turn cannot be recorded is refused on ``binding``."""
+        task = self._task()
+        if task is not None:
+            return self._task_prompt(task, payload, facts, peer_ok=peer_ok)
+        current = self.current
+        operator = current if isinstance(current, OperatorDispatch) else None
+        failures, prompt_id, digest = self._prompt_failures(
+            payload, facts, operator, peer_ok=peer_ok
+        )
+        turn: TurnRecord | None = None
+        opened = False
+        if not failures and operator is not None:
+            opening = self._open(TurnKind.OPERATOR, operator.dispatch_id, prompt_id)
+            if isinstance(opening, str):
+                failures.append((BINDING, opening))
+            else:
+                turn, opened = opening
+        verdict = ReleaseVerdict(tuple(failures), prompt_id, digest)
+        if not verdict.passed:
+            self.refusals += 1
+            turn, opened = None, False
+        return PromptVerdict(
+            verdict,
+            None if operator is None else operator.dispatch_id,
+            None if operator is None else TurnKind.OPERATOR,
+            turn,
+            opened,
+        )
+
+    def _task_prompt(
+        self, task: DispatchGate, payload: Mapping[str, Any], facts: ProcessFacts, *, peer_ok: bool
+    ) -> PromptVerdict:
+        """A prompt under a task's dispatch: R1a's release check on it, then the task's turn;
+        a release whose turn cannot be recorded is withdrawn."""
+        if facts.release is None:
+            raise ValueError("a task's dispatch is current: its release facts are needed")
+        grant = task.grant
+        verdict = task.release_check(payload, facts.release, peer_ok=peer_ok)
+        turn: TurnRecord | None = None
+        opened = False
+        if verdict.passed:
+            opening = self._open(
+                TurnKind.TASK, grant.dispatch_id, verdict.prompt_id, task_id=grant.task_id
+            )
+            if isinstance(opening, str):
+                verdict = task.withdraw_release(verdict, opening)
+            else:
+                turn, opened = opening
+        if not verdict.passed:
+            self.refusals += 1
+        return PromptVerdict(verdict, grant.dispatch_id, TurnKind.TASK, turn, opened)
+
+    def _prompt_failures(
+        self,
+        payload: Mapping[str, Any],
+        facts: ProcessFacts,
+        operator: OperatorDispatch | None,
+        *,
+        peer_ok: bool,
+    ) -> tuple[list[tuple[str, str]], str | None, str | None]:
+        """A prompt's failed conditions with no task's dispatch current, in R1a's order, with
+        the prompt's id and digest. Your prompt may start with ``/``: your commands are
+        yours."""
+        failures: list[tuple[str, str]] = []
+        if operator is None:
+            failures.append((BINDING, "no dispatch is current (between turns)"))
+        else:
+            if self.closing:
+                failures.append((BINDING, "the operator dispatch is closing"))
+            if not facts.writer.holds(WriterOwner.HUMAN, operator.writer_generation):
+                failures.append((BINDING, "the writer is not you at the dispatch's generation"))
+        if not peer_ok:
+            failures.append((PROCESS, "the caller is not the terminal's process"))
+        elif not facts.process_alive:
+            failures.append((PROCESS, "the terminal's process is not running"))
+        failures.extend(self._session_failures(payload))
+        prompt_id = _text(payload.get("prompt_id"))
+        text = payload.get("prompt")
+        digest = None
+        if isinstance(text, str):
+            digest = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+        if prompt_id is None:
+            failures.append((PROMPT, "the hook names no prompt id"))
+        if digest is None:
+            failures.append((PROMPT, "the hook carries no prompt"))
+        if self.stopped is not None:
+            failures.append((CONTROL, f"new work is closed ({self.stopped})"))
+        failures.extend((CONTROL, f"{name} is recorded") for name in facts.controls)
+        return failures, prompt_id, digest
+
+    def _session_failures(self, payload: Mapping[str, Any]) -> list[tuple[str, str]]:
+        """R1a's session condition, on the process's records."""
+        failures = []
+        started = self.started
+        if started is None or started.get("session_id") != self.target:
+            failures.append((SESSION, "no SessionStart admitted the target"))
+        if self.unauthorized:
+            failures.append((SESSION, "an unauthorized session change is recorded"))
+        if _text(payload.get("session_id")) != self.target:
+            failures.append((SESSION, "the hook names another session"))
+        if _transcript_name(payload.get("transcript_path")) != f"{self.target}.jsonl":
+            failures.append((SESSION, "the transcript path does not name the target"))
+        return failures
+
+    def _open(
+        self, kind: TurnKind, dispatch_id: str, prompt_id: str | None, *, task_id: str | None = None
+    ) -> tuple[TurnRecord, bool] | str:
+        """Open the turn of a prompt the gate lets through: the turn and whether this call
+        opened it, or why it cannot be (the record could not be made, or names an ended
+        turn)."""
+        if prompt_id is None:
+            return TURN_NOT_RECORDED
+        try:
+            turn, opened = self.tracker.open(
+                kind, dispatch_id, self.terminal_id, prompt_id, task_id=task_id
+            )
+        except Exception:
+            LOG.exception("gate: the turn of a prompt could not be recorded")
+            return TURN_NOT_RECORDED
+        return (turn, opened) if turn.live else TURN_ENDED
+
+    # --- PreCompact ----------------------------------------------------------------------------
+
+    def compaction(
+        self, payload: Mapping[str, Any], *, deadline_reached: bool | None
+    ) -> tuple[bool, dict[str, Any]]:
+        """The ``PreCompact`` gate (plan R3 6.2, 6.3): refused once new work is closed, for
+        another session, and between turns; under a task's dispatch allowed until the task's
+        deadline; under the operator dispatch allowed, but not once the deadline of the
+        inherited turn's task is reached. *deadline_reached* is the launcher's reading of the
+        deadline :meth:`deadline_dispatch` names (``None`` without a time bound), read only
+        when one applies. The record says why a compaction was refused (``code``)."""
+        session_id = _text(payload.get("session_id"))
+        current = self.current
+        task = self._task()
+        deadline = self.deadline_dispatch()
+        code: str | None = None
+        reason: str | None = None
+        if self.stopped is not None:
+            code, reason = WORK_CLOSED, f"new work is closed ({self.stopped})"
+        elif session_id != self.target:
+            code, reason = OTHER_SESSION, "compaction outside the authorized session"
+        elif current is None:
+            code, reason = BETWEEN_TURNS, "no dispatch is current (between turns)"
+        elif task is not None and task.stopped is not None:
+            code, reason = WORK_CLOSED, f"new work is closed ({task.stopped})"
+        elif deadline is not None and deadline_reached is None:
+            code, reason = NO_TIME_BOUND, "the launcher has no time bound"
+        elif deadline is not None and deadline_reached:
+            code, reason = DEADLINE_REACHED, "the task's deadline is reached"
+        detail = {
+            "session_id": session_id,
+            "trigger": _text(payload.get("trigger")),
+            "dispatch_id": self.current_dispatch_id,
+            "deadline_dispatch": deadline,
+            "allowed": code is None,
+            "reason": reason,
+            "code": code,
+        }
+        return code is None, detail
+
+    # --- tool calls, InstructionsLoaded, ConfigChange, directories, subagents ------------------
+
+    def tool_call(self, event: str, payload: Mapping[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """R1a's tool rule on the process: each call is recorded (never its input), and blocked
+        once new work is closed or when it belongs to another session. Under a task's dispatch
+        that dispatch's gate records it, with R2's evidence of the worker skill."""
+        task = self._task()
+        if task is not None:
+            return task.tool_call(event, payload)
+        tool_input = payload.get("tool_input")
+        detail: dict[str, Any] = {
+            "event": event,
+            "tool": _text(payload.get("tool_name")),
+            "tool_use_id": _text(payload.get("tool_use_id")),
+            "input_sha256": None if tool_input is None else _digest(tool_input),
+            "prompt_id": _text(payload.get("prompt_id")),
+            "session_id": _text(payload.get("session_id")),
+        }
+        reason = None
+        if self.stopped is not None:
+            reason = f"new work is closed ({self.stopped})"
+        elif detail["session_id"] != self.target:
+            reason = "the call belongs to another session"
+        detail["allowed"] = reason is None
+        detail["reason"] = reason
+        return reason is None, detail
+
+    def instructions_loaded(self, payload: Mapping[str, Any], sha256: str | None) -> dict[str, Any]:
+        """Record one ``InstructionsLoaded`` of the process: the file the session reports it
+        loaded, the digest the launcher read when the hook arrived (*sha256*), never its text,
+        and the dispatch current then."""
+        record: dict[str, Any] = {
+            "path": _text(payload.get("file_path")),
+            "sha256": sha256,
+            "session_id": _text(payload.get("session_id")),
+            "dispatch_id": self.current_dispatch_id,
+        }
+        for name in ("memory_type", "load_reason"):
+            value = payload.get(name)
+            record[name] = value if isinstance(value, str) and len(value) <= 64 else None
+        if len(self.loaded) < MAX_LOADED:
+            self.loaded.append(record)
+        else:
+            self.loaded_dropped += 1
+        return record
+
+    def config_change(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """R1a's rule: a configuration change during the session is never authorized; it closes
+        new work for the process (the launcher freezes it). The record, never the file."""
+        file_path = payload.get("file_path")
+        detail: dict[str, Any] = {
+            "session_id": _text(payload.get("session_id")),
+            "source": _short(payload.get("source")),
+            "file_sha256": None if not isinstance(file_path, str) else _digest(file_path),
+            "allowed": False,
+            "reason": "a configuration change during the session",
+        }
+        self.close("config_changed")
+        return detail
+
+    def working_directory(
+        self, event: str, payload: Mapping[str, Any], project_root: Path
+    ) -> tuple[bool, dict[str, Any]]:
+        """R1a's rule: a working directory outside the project tree closes new work for the
+        process (the launcher freezes it); inside it, the event is recorded."""
+        outside = [
+            name
+            for name in DIRECTORY_FIELDS
+            if isinstance(payload.get(name), str) and not _inside(str(payload[name]), project_root)
+        ]
+        detail = {
+            **event_detail(event, payload),
+            "outside": outside,
+            "allowed": not outside,
+            "reason": f"{', '.join(outside)} outside the project tree" if outside else None,
+        }
+        if outside:
+            self.close("cwd_outside_tree")
+        return not outside, detail
+
+    def subagent(self, event: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """A subagent's start or stop: recorded with whether it names the process's session."""
+        detail = event_detail(event, payload)
+        detail["under_session"] = detail["session_id"] == self.target
+        return detail
 
 
 def reserved_prefix(prompt: str) -> bool:
