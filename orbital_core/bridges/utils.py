@@ -63,6 +63,8 @@ ABORT = "abort"
 CREDENTIAL_ROTATE_PATH = "/v2/operator/coordinator-credential/rotate"
 # R2 (section 7.1): an external worker skill installation you enrol, hashed by the launcher.
 SKILL_ENROLLMENTS_PATH = "/v2/operator/skills/enrollments"
+# R3 (D9): the engagement's execution mode, shown and switched by ``orbital-control mode``.
+OPERATOR_MODE_PATH = "/v2/operator/mode"
 
 # The component links, each authenticated with its own key (section 7.4): the host calls them.
 LAUNCHER_PREFIX = "/l1/"
@@ -74,6 +76,8 @@ LAUNCHER_TRANSITIONS_PATH = "/l1/transitions"
 LAUNCHER_EXTENSIONS_PATH = "/l1/extensions"
 LAUNCHER_STATE_PATH = "/l1/state"
 LAUNCHER_CONTEXT_PATH = "/l1/context"
+# R3 (section 6.1): below it, a terminal's output from an offset and its screen.
+LAUNCHER_TERMINALS_PATH = "/l1/terminals"
 EXECUTOR_PREFIX = "/x1/"
 EXECUTOR_HELLO_PATH = "/x1/hello"
 EXECUTOR_LEASE_PATH = "/x1/lease"
@@ -83,6 +87,15 @@ RELAY_PREFIX = "/r1/"
 RELAY_HELLO_PATH = "/r1/hello"
 RELAY_ATTESTATIONS_PATH = "/r1/attestations"
 CONSUME = "consume"
+# R3 (section 6.1): the relay's terminals. Below a terminal's path on the launcher or the
+# relay: its output from an offset and its screen; on the relay also its input and its size.
+RELAY_TERMINALS_PATH = "/r1/terminals"
+TERMINAL_OUTPUT = "output"
+TERMINAL_SCREEN = "screen"
+TERMINAL_INPUT = "input"
+TERMINAL_RESIZE = "resize"
+# R3 (section 6.10): below it, the outcome the relay recorded for a command, by its request id.
+RELAY_COMMANDS_PATH = "/r1/commands"
 # The exec link: the launcher's exec client to the exec service, with a per-dispatch exec token.
 EXEC_PREFIX = "/e1/"
 
