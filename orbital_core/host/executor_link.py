@@ -12,6 +12,15 @@ recorded and sent like every command, and their receipts read against the reserv
 carried (:class:`ReservationAnswer`); the executor's record of one is read by its id
 (:meth:`ExecutorLink.reservation`). Every command answer and every reservation read states the
 outbox's free capacity, which the link keeps (:attr:`ExecutorLink.outbox`).
+
+R3 (section 6.2): an interactive Claude Code process has one executor dispatch, opened by
+``open_process`` before the launcher starts the process and closed by ``close_process`` once it
+has ended. Both are recorded and sent like every command, under the id the caller derives from
+its request when it gives one (:meth:`ExecutorLink.record`), and their receipts are read
+against the payload they carried (:class:`ProcessAnswer`). The executor's records of those
+dispatches are read by id (:meth:`ExecutorLink.process`) and as the list of those not closed
+(:meth:`ExecutorLink.processes`), which the host reads at its start to close each one that is
+not its live terminal's.
 """
 
 from __future__ import annotations
@@ -28,12 +37,17 @@ from urllib.parse import urlencode
 from orbital_core.bridges.models.event_class import EventClass
 from orbital_core.bridges.models.event_page import MAX_PAGE_EVENTS, MAX_WAIT_SECONDS
 from orbital_core.bridges.models.executor_command import (
+    EXECUTOR_PROCESSES_PATH,
     EXECUTOR_RESERVATIONS_PATH,
     CapacityReservation,
     DeliverReply,
     ExecutorCommand,
     ExecutorCommandKind,
+    ExecutorProcess,
+    ExecutorProcessState,
     ExecutorReservation,
+    OpenProcess,
+    ProcessRefusal,
     ReservationRefusal,
     ReservationState,
 )
@@ -45,9 +59,13 @@ from orbital_core.bridges.models.launcher_command import (
 from orbital_core.bridges.models.reply_receipt import EXECUTOR_REPLIES_PATH, ExecutorReplyReceipt
 from orbital_core.bridges.models.utils import (
     format_time,
+    is_uuid,
     new_id,
     read_int,
+    read_list,
+    read_uuid,
     require_exact_keys,
+    require_object,
     utc_now,
 )
 from orbital_core.bridges.utils import (
@@ -76,6 +94,25 @@ _ROW_REFUSALS = frozenset(
     }
 )
 """The reservation refusals whose detail is the executor's row (R2 section 7.2)."""
+
+MAX_LISTED_PROCESSES = 100
+"""The most process dispatches the executor lists in one answer (R3 section 6.2). A list this
+long may leave others out, which a read after closing those it names reaches."""
+
+_OPEN_REFUSALS = frozenset(
+    {
+        ProcessRefusal.DISPATCH_CONFLICT.value,
+        ProcessRefusal.DISPATCH_LOST.value,
+        ProcessRefusal.TOKEN_REUSED.value,
+    }
+)
+_CLOSE_REFUSALS = frozenset({ProcessRefusal.DISPATCH_UNKNOWN.value})
+"""The refusals ``open_process`` and ``close_process`` give (R3 section 6.2): one command's
+reason is never an answer to the other."""
+_NAMED_REFUSALS = frozenset(
+    {ProcessRefusal.DISPATCH_CONFLICT.value, ProcessRefusal.DISPATCH_UNKNOWN.value}
+)
+"""The process refusals whose detail names the dispatch only."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,9 +185,102 @@ class ReservationAnswer:
         return cls(receipt)
 
 
+@dataclass(frozen=True, slots=True)
+class ProcessAnswer:
+    """The executor's receipt for ``open_process`` or ``close_process``, read against the
+    payload the command carried (R3 section 6.2).
+
+    ``process`` is the executor's record of the dispatch when the receipt holds one: an
+    applied answer's (``open`` for ``open_process``; ``closed`` for ``close_process``, a
+    copy's too) and a ``dispatch_lost`` refusal's (the dispatch closed, or lost to an
+    executor restart, and never opened again). A ``dispatch_conflict`` or
+    ``dispatch_unknown`` refusal names the dispatch only. Any other receipt
+    (``token_reused``, ``invalid_payload``, ``epoch_superseded``, ...) carries neither."""
+
+    receipt: CommandReceipt
+    process: ExecutorProcess | None = None
+
+    @property
+    def state(self) -> ExecutorProcessState | None:
+        """The dispatch's state at the executor, when the answer holds its record."""
+        return None if self.process is None else self.process.state
+
+    @classmethod
+    def from_receipt(cls, receipt: CommandReceipt, payload: dict[str, Any]) -> Self:
+        """Read *receipt*, the answer to a process command that carried *payload* (as sent,
+        and as recorded: the same). Raises ``ValueError`` for a receipt of another kind of
+        command, a payload that is not that command's, a refusal only the other process
+        command gives, or a detail that is not the receipt's: a record of another dispatch
+        or session, or in a state the answer rules out."""
+        session_id: str | None = None
+        if receipt.kind == ExecutorCommandKind.OPEN_PROCESS.value:
+            sent = OpenProcess.from_dict(payload, "open_process payload")
+            dispatch_id, session_id = sent.dispatch_id, sent.session_id
+            applied, foreign = ExecutorProcessState.OPEN, _CLOSE_REFUSALS
+        elif receipt.kind == ExecutorCommandKind.CLOSE_PROCESS.value:
+            closing = require_object(payload, "close_process payload")
+            require_exact_keys(closing, frozenset({"dispatch_id"}), "close_process payload")
+            dispatch_id = read_uuid(closing, "dispatch_id", "close_process payload")
+            applied, foreign = ExecutorProcessState.CLOSED, _OPEN_REFUSALS
+        else:
+            raise ValueError(f"a receipt for {receipt.kind} is not a process command's")
+        what = "process receipt"
+        detail = receipt.detail
+        reason = receipt.reason if receipt.state is ReceiptState.REFUSED else None
+        if reason in foreign:
+            raise ValueError(f"{receipt.kind} is never refused {reason}")
+        if receipt.state is ReceiptState.APPLIED or reason == ProcessRefusal.DISPATCH_LOST.value:
+            record = ExecutorProcess.from_dict(detail, f"{what}.detail")
+            if record.dispatch_id != dispatch_id:
+                raise ValueError("the executor answered for another dispatch")
+            if session_id is not None and record.session_id != session_id:
+                raise ValueError("the executor answered for another session")
+            if reason is None and record.state is not applied:
+                raise ValueError(f"an applied {receipt.kind} leaves its dispatch {applied}")
+            if reason is not None and record.state is ExecutorProcessState.OPEN:
+                raise ValueError("a lost dispatch's record is closed or lost, never open")
+            return cls(receipt, process=record)
+        if reason in _NAMED_REFUSALS:
+            require_exact_keys(detail, frozenset({"dispatch_id"}), what)
+            if detail["dispatch_id"] != dispatch_id:
+                raise ValueError("the executor refused another dispatch")
+        return cls(receipt)
+
+
+def _check_process_read(document: Mapping[str, Any], key: str) -> None:
+    """Check the executor's answer to a process read: exactly ``boot_ns`` (its boot clock,
+    which the exchange took for the link's time measurement) and *key*, beside the
+    ``executor_time`` every executor answer carries (its wall clock, which the host reads
+    from the state stream's pages, not here). Raises ``ValueError`` for any other answer."""
+    read = {name: value for name, value in document.items() if name != "executor_time"}
+    require_exact_keys(read, frozenset({"boot_ns", key}), key)
+    if read_int(read, "boot_ns", key) < 0:
+        raise ValueError(f"{key}.boot_ns must not be negative")
+
+
+def _listed_processes(document: Mapping[str, Any]) -> tuple[ExecutorProcess, ...]:
+    """The executor's list of the process dispatches not closed, read strictly: at most
+    :data:`MAX_LISTED_PROCESSES` records, none closed, no dispatch twice. Its order (most
+    recently changed first) is the executor's and not checked. Raises ``ValueError`` for any
+    other answer."""
+    _check_process_read(document, "processes")
+    items = read_list(document, "processes", "processes")
+    if len(items) > MAX_LISTED_PROCESSES:
+        raise ValueError(f"processes lists at most {MAX_LISTED_PROCESSES} dispatches")
+    listed = tuple(
+        ExecutorProcess.from_dict(item, f"processes[{index}]") for index, item in enumerate(items)
+    )
+    if any(process.state is ExecutorProcessState.CLOSED for process in listed):
+        raise ValueError("processes lists a closed dispatch")
+    if len({process.dispatch_id for process in listed}) != len(listed):
+        raise ValueError("processes lists a dispatch twice")
+    return listed
+
+
 class ExecutorLink(CheckedLink):
-    """Hello, lease, the tool commands, the capacity reservations and the executor's state
-    (its outbox's free capacity included), as the host keeps them.
+    """Hello, lease, the tool commands, the capacity reservations, the interactive processes'
+    dispatches and the executor's state (its outbox's free capacity included), as the host
+    keeps them.
 
     Every command is recorded with the link's next sequence number and the executor's epoch
     before it is sent (intent before effect, section 8.6); a lost answer is asked for by the
@@ -194,18 +324,22 @@ class ExecutorLink(CheckedLink):
         self._refuse_if_failed()
         return self.facts if self.facts is not None else self.hello()
 
-    def record(self, kind: ExecutorCommandKind, payload: dict[str, Any]) -> ExecutorCommand:
+    def record(
+        self, kind: ExecutorCommandKind, payload: dict[str, Any], *, command_id: str | None = None
+    ) -> ExecutorCommand:
         """Record one command, in the caller's transaction when there is one, with the link's
         next sequence number and the executor's epoch, before it is sent (intent before
         effect, section 8.6); send it with :meth:`resend` once the transaction has committed.
-        The record keeps a reply's digest and size, never its body
-        (:meth:`ExecutorCommand.recorded`). Raises :class:`LinkError` when no hello was
-        answered (:meth:`prepare` first)."""
+        The command's id is *command_id* when the caller derives one (a terminal route's,
+        from its request), a new one otherwise. The record keeps a reply's digest and size,
+        never its body (:meth:`ExecutorCommand.recorded`). Raises :class:`LinkError` when no
+        hello was answered (:meth:`prepare` first), and ``ValueError`` for an id that is not
+        a canonical UUID, before anything is recorded."""
         self._refuse_if_failed()
         facts = self.facts
         if facts is None:
             raise LinkError("the executor has answered no hello yet")
-        command_id = new_id()
+        command_id = new_id() if command_id is None else command_id
         stamp = HostClockStamp.from_dict(self.clock_stamp())
         built: list[ExecutorCommand] = []
 
@@ -297,6 +431,59 @@ class ExecutorLink(CheckedLink):
             raise LinkError(
                 f"the executor's answer for reservation {sent.reservation_id} is invalid: {exc}"
             ) from None
+
+    @staticmethod
+    def process_answer(receipt: CommandReceipt, payload: dict[str, Any]) -> ProcessAnswer:
+        """The receipt of ``open_process`` or ``close_process`` read against the payload the
+        command carried (:meth:`ProcessAnswer.from_receipt`). Raises :class:`LinkError` for a
+        receipt that is not such an answer."""
+        try:
+            return ProcessAnswer.from_receipt(receipt, payload)
+        except ValueError as exc:
+            raise LinkError(
+                f"the executor's {receipt.kind} answer to command {receipt.command_id} is "
+                f"invalid: {exc}"
+            ) from None
+
+    def process(self, dispatch_id: str) -> ExecutorProcess | None:
+        """``GET /x1/processes/<dispatch_id>`` (R3 section 6.2): the executor's record of an
+        interactive process's dispatch, whatever its state; ``None`` when it holds none by
+        that id. Raises ``ValueError`` for an id that is not a canonical UUID, before any
+        exchange, and :class:`LinkError` when it cannot be asked, when the executor cannot
+        read its record (503) or serves no such route (404: an executor that predates
+        processes), or when its answer is not a record of that dispatch."""
+        if not is_uuid(dispatch_id):
+            raise ValueError("a dispatch id is a canonical UUID")
+        reply = self.exchange("GET", join_path(EXECUTOR_PROCESSES_PATH, dispatch_id))
+        if reply.status != 200:
+            raise LinkError(
+                f"the executor did not answer for process {dispatch_id} ({reply.status})"
+            )
+        try:
+            _check_process_read(reply.document, "process")
+            found = reply.document["process"]
+            row = None if found is None else ExecutorProcess.from_dict(found)
+        except ValueError as exc:
+            raise LinkError(f"the executor's record of a process is invalid: {exc}") from None
+        if row is not None and row.dispatch_id != dispatch_id:
+            raise LinkError("the executor answered for another process dispatch")
+        return row
+
+    def processes(self) -> tuple[ExecutorProcess, ...]:
+        """``GET /x1/processes`` (R3 section 6.2): the executor's records of the interactive
+        processes' dispatches that are not closed (``open``, or ``lost`` to an executor
+        restart), most recently changed first, at most :data:`MAX_LISTED_PROCESSES`. The
+        host reads it at its start and closes each one that is not its live terminal's; a
+        list that long may leave others out, which a read after closing reaches. Raises
+        :class:`LinkError` when it cannot be asked, when the executor cannot read its records
+        (503) or serves no such route (404), or when its answer is not such a list."""
+        reply = self.exchange("GET", EXECUTOR_PROCESSES_PATH)
+        if reply.status != 200:
+            raise LinkError(f"the executor did not answer its processes ({reply.status})")
+        try:
+            return _listed_processes(reply.document)
+        except ValueError as exc:
+            raise LinkError(f"the executor's list of processes is invalid: {exc}") from None
 
     def state(
         self,
