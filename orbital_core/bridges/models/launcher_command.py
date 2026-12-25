@@ -38,6 +38,12 @@ class LauncherCommandKind(StrEnum):
     # its release copy, and an external installation you enrol instead, hashed by the launcher.
     REGISTER_ENGAGEMENT = "register_engagement"
     ENROLL_SKILL = "enroll_skill"
+    # R3 (section 6.2, D11): the interactive process's start, the operator's bytes and window
+    # size, and the engagement's mode, each applied by the launcher's interactive owner.
+    TERMINAL_START = "terminal_start"
+    TERMINAL_INPUT = "terminal_input"
+    TERMINAL_RESIZE = "terminal_resize"
+    SET_MODE = "set_mode"
 
 
 class ReceiptState(StrEnum):
@@ -45,9 +51,12 @@ class ReceiptState(StrEnum):
 
     ``applied``; ``applying`` (recorded as begun, outcome not yet final); ``not_applied``
     with its reason (``stale_fence``, ``epoch_superseded``, ``drain_revoked``, ``admitted``,
-    ...); ``refused`` with its reason (``deadline_reached``, ``dispatch_consumed``,
+    and for a terminal command ``target_ended``, ``window_passed`` or ``slot_busy``, ...);
+    ``refused`` with its reason (``deadline_reached``, ``dispatch_consumed``,
     ``cutoff_passed``, ...); ``revoked`` (a drain revoked before it began);
-    ``not_propagated`` (an extension whose preparation was not answered in time).
+    ``not_propagated`` (an extension whose preparation was not answered in time);
+    ``application_unknown`` (R3: a terminal write recorded as intended whose outcome a crash
+    lost; its bytes are never written again).
     """
 
     APPLIED = "applied"
@@ -56,6 +65,7 @@ class ReceiptState(StrEnum):
     REFUSED = "refused"
     REVOKED = "revoked"
     NOT_PROPAGATED = "not_propagated"
+    APPLICATION_UNKNOWN = "application_unknown"
 
     @property
     def is_final(self) -> bool:
