@@ -6,7 +6,12 @@ dropped meanwhile. The ring keeps at least the last ``capacity`` bytes (4 MiB by
 at most an eighth more: it trims back to ``capacity`` only once that slack is used, so a busy
 terminal does not move the whole buffer on every write. A read from
 an offset that has expired starts at the earliest byte still held and says so (``gap``), so
-the client knows it missed output and can ask for a snapshot (``ScreenSnapshot``, Phase 2).
+the client knows it missed output and can ask for a snapshot (``Snapshot``, ``screen_snapshot``).
+
+The ring's lock can be held for a block (:meth:`OutputRing.locked`): the reader appends each
+chunk and feeds the terminal's screen model in one such block, and a snapshot of the model is
+taken with the ring's end in another, so every byte after the snapshot's offset is in the ring
+at that moment, or reported as a gap (plan R3 D10).
 
 Thread-safe: one writer (the reader thread), any number of readers and waiters.
 """
@@ -15,6 +20,8 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 DEFAULT_CAPACITY = 4 * 1024 * 1024
@@ -75,6 +82,15 @@ class OutputRing:
     def ended(self) -> bool:
         with self._changed:
             return self._ended
+
+    @contextmanager
+    def locked(self) -> Iterator[None]:
+        """Hold the ring's lock for a block: no byte is appended meanwhile, so the block reads
+        the end (:attr:`end`) and whatever was built from the bytes before it together. The
+        lock is reentrant, so the block may append and read; it must not wait, since a wait
+        releases the lock."""
+        with self._changed:
+            yield
 
     def append(self, data: bytes) -> int:
         """Add *data* and drop what no longer fits; the new end offset. Refused once the
