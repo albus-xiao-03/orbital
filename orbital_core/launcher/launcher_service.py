@@ -81,6 +81,24 @@ that install id, and the session's ordinary tasks carry the plugin only while it
 engagement's. A run that carries it is launched with ``--plugin-dir``, the directory in its
 Landlock read list. At the run's end the labels installed, selected and invoked are recorded
 (``skill_evidence``, and the dispatch document's ``worker_skill``).
+
+R3 (plan R3 6.1 to 6.6) adds the interactive process: at most one, in a terminal the launcher
+owns (:mod:`interactive_owner`). ``terminal_start`` and ``set_mode`` are checked at intake as a
+``start`` is (the user configuration, the launch check, the session's transcript and the worker
+plugin a start carries, each refused as R1a refuses it) and recorded ``applying``; the launch
+loop then starts or ends the process, one at a time, and the owner's answer is the receipt.
+Claude Code runs without print mode's flags in a PTY under R1a's confinement (section 5.7,
+D23): its explicit environment with the terminal's marker and ``TERM``, its Landlock rules with
+``/dev/tty`` as a device, its per-launch link removed once it has started, and the backstop on
+the programs in its cgroup. Its hooks reach its process gate, and a change the gate does not
+authorize freezes it. ``terminal_input`` and ``terminal_resize`` go through the terminal's
+arbiter, applied only within ten seconds of the host's record of them by the time bound. While
+a terminal is live or queued, or the last one's cgroup is not found empty, no print dispatch
+opens or starts (``slot_busy``) and no stand-in starts. A terminal's facts and its turns are
+``terminal`` and ``turn`` records. At a restart the terminal a previous instance left ended
+with it, and the terminal commands it left ``applying`` are answered. The hello carries the
+terminal's facts, ``/l1/terminals/<id>/output`` and ``/screen`` read it, and under the test
+profile ``POST /l1/test/writer`` takes its writer role.
 """
 
 from __future__ import annotations
@@ -102,10 +120,10 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
 from orbital_core.bridges.auth.nonce_cache import NonceCache
@@ -163,6 +181,7 @@ from orbital_core.bridges.models.utils import (
     is_epoch,
     is_uuid,
     new_id,
+    parse_time,
     utc_now,
 )
 from orbital_core.bridges.models.worker_skill_mode import WorkerSkillScope
@@ -199,6 +218,22 @@ from orbital_core.launcher.history_chain import (
     pinned_document,
     preserved_document,
 )
+from orbital_core.launcher.interactive_owner import KIND as TERMINAL_KIND
+from orbital_core.launcher.interactive_owner import (
+    LAUNCH_FAILED,
+    SLOT_BUSY,
+    Answer,
+    InputCommand,
+    InteractiveOwner,
+    InteractiveProcess,
+    ModeCommand,
+    ProcessCgroup,
+    ResizeCommand,
+    StartCommand,
+    StartedProcess,
+    TerminalFacts,
+    TerminalStart,
+)
 from orbital_core.launcher.landlock_rules import LandlockRules, existing, interpreter_paths
 from orbital_core.launcher.launch_check import (
     Baseline,
@@ -211,6 +246,7 @@ from orbital_core.launcher.launch_check import (
 )
 from orbital_core.launcher.launcher_config import LauncherConfig, PlacementError
 from orbital_core.launcher.launcher_store import LauncherStore, LauncherStoreError, ObjectRow
+from orbital_core.launcher.monitor_endpoints import TerminalReads
 from orbital_core.launcher.process_owner import (
     CGROUP_PREFIX,
     Cgroup,
@@ -250,6 +286,8 @@ from orbital_core.launcher.session_gate import (
     block,
     event_detail,
 )
+from orbital_core.launcher.turn_tracker import KIND as TURN_KIND
+from orbital_core.launcher.turn_tracker import TurnRecord, TurnTracker
 from orbital_core.launcher.utils import (
     LAUNCHER_SERVICE,
     MAX_DECISION_BYTES,
@@ -269,6 +307,7 @@ from orbital_core.launcher.utils import (
     transcript_head,
     transcript_path,
 )
+from orbital_core.terminals.utils import DEFAULT_TERM, MARKER_VARIABLE, new_marker
 
 LOG = logging.getLogger(__name__)
 
@@ -418,6 +457,15 @@ TEST_SESSION_KEYS = frozenset({"session_id", "op"})
 TEST_SESSION_OPS = frozenset({"start", "restart", "takeover", "input", "stop"})
 STANDIN_INPUT = b"an ordinary input from the fixture\n"
 HOLD_POLL_SECONDS = 0.1
+# R3 (plan R3 6.1, 6.6): the interactive process's command, R1a's without print mode's flags;
+# the commands the launch loop applies to it; how long after the host recorded it a terminal
+# command may still apply; the device its terminal is; the test profile's writer change.
+TERMINAL_ARGS = LAUNCH_ARGS[LAUNCH_ARGS.index("--setting-sources") :]
+TERMINAL_OPS = frozenset({LauncherCommandKind.TERMINAL_START, LauncherCommandKind.SET_MODE})
+WINDOW_NS = 10_000_000_000
+WINDOW_PASSED = "window_passed"
+TERMINAL_DEVICE = Path("/dev/tty")
+TEST_WRITER_KEYS = frozenset({"terminal_id"})
 
 _Effect = Callable[[], None]
 
@@ -439,6 +487,61 @@ class _LaunchPlugin:
 
     record: WorkerPlugin
     skill_text: str
+
+
+@dataclass(slots=True)
+class _TerminalOp:
+    """A ``terminal_start`` or ``set_mode`` for the launch loop: its command, the request
+    parsed at intake, the worker plugin a start carries, and *done*, set once its receipt is
+    recorded."""
+
+    command: LauncherCommand
+    request: StartCommand | ModeCommand
+    plugin: _LaunchPlugin | None
+    done: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass(slots=True)
+class _TerminalLaunch:
+    """What the launcher keeps of the live terminal's launch for R1a's confinement (section
+    5.7): its launch directory, whose per-launch link it removes once the process has started;
+    the process it started (its pid, its command line then, and when); and the programs the
+    backstop has looked at."""
+
+    terminal_id: str
+    exec_dispatch_id: str
+    session_id: str
+    directory: LaunchDirectory
+    pid: int
+    started: float
+    root_cmdline: tuple[str, ...] | None
+    link_retired: bool = False
+    checked: dict[int, tuple[str, ...]] = field(default_factory=dict)
+
+
+class ExecIdentity(Protocol):
+    """What a launch's environment names of the process's executor dispatch (section 7.4): a
+    dispatch's run, or a terminal's start, whose dispatch is its executor dispatch."""
+
+    @property
+    def exec_token(self) -> str: ...
+
+    @property
+    def dispatch_id(self) -> str: ...
+
+
+class _TerminalCgroups:
+    """The interactive owner's cgroups (plan R3 6.1): R1a's, each named by its terminal's id,
+    made and found under the process owner's parent."""
+
+    def __init__(self, owner: ProcessOwner) -> None:
+        self._owner = owner
+
+    def create(self, name: str) -> Cgroup:
+        return self._owner.create_cgroup(name)
+
+    def find(self, name: str) -> Cgroup:
+        return Cgroup(self._owner.cgroup_parent / (CGROUP_PREFIX + name))
 
 
 ClockSample = Callable[[], tuple[int, int, int]]
@@ -720,7 +823,7 @@ class LauncherService:
         self._guard = threading.RLock()
         self._runs_lock = threading.Lock()
         self._runs: dict[str, DispatchRun] = {}
-        self._launches: queue.Queue[DispatchRun | StandIn] = queue.Queue()
+        self._launches: queue.Queue[DispatchRun | StandIn | _TerminalOp] = queue.Queue()
         self._standins: dict[str, StandIn] = {}
         self._generations: dict[str, int] = {}
         self._loop_running = threading.Event()
@@ -741,6 +844,14 @@ class LauncherService:
         # R2 section 8.1: the worker skill's sources in the release copy, read at the start.
         self._worker_skill: SkillSource | None = None
         self._worker_skill_problem: str | None = "the launcher has not started"
+        # R3 (plan R3 6.1): the interactive owner and its reads, made at the start; the terminal
+        # start or end queued for the launch loop; the live terminal's launch; the terminal whose
+        # start carried an engagement's plugin, with that engagement's id.
+        self._terminals: InteractiveOwner | None = None
+        self._terminal_reads: TerminalReads | None = None
+        self._terminal_op: _TerminalOp | None = None
+        self._terminal_launch: _TerminalLaunch | None = None
+        self._terminal_plugin: tuple[str, str] | None = None
 
     # --- life cycle ------------------------------------------------------------------------
 
@@ -815,6 +926,7 @@ class LauncherService:
         )
         self._cgroup_problem = self._owner.cgroup_problem()
         swept = self._owner.sweep(KILL_TIMEOUT_SECONDS) if self._cgroup_problem is None else []
+        self._start_terminals(self._owner, swept)
         lost = self._reconcile_previous(swept)
         self._reconcile_extensions()
         self._append(
@@ -897,6 +1009,8 @@ class LauncherService:
                     continue
                 if isinstance(item, StandIn):
                     self._launch_standin(item)
+                elif isinstance(item, _TerminalOp):
+                    self._run_terminal_op(item)
                 else:
                     self._launch_run(item)
         finally:
@@ -914,12 +1028,15 @@ class LauncherService:
             if isinstance(item, StandIn):
                 item.error = "the launcher is stopping"
                 item.ready.set()
+            elif isinstance(item, _TerminalOp):
+                stopping = LaunchError("helper", "the launcher is stopping")
+                self._finish_terminal_op(item, self._terminal_launch_failed(stopping))
             else:
                 self._launch_failed(item, LaunchError("helper", "the launcher is stopping"))
 
     def stop(self) -> None:
         """Stop serving and release everything (idempotent). No process outlives it: every
-        dispatch cgroup is killed first."""
+        dispatch cgroup is killed first, and the terminal's process ended."""
         self._stopping.set()
         if self._server is not None:
             self._server.shutdown()
@@ -938,6 +1055,9 @@ class LauncherService:
                 self._kill(run, "launcher_stopping")
         for run in self._live_runs():
             run.ended.wait(KILL_TIMEOUT_SECONDS + READER_JOIN_SECONDS)
+        terminals = self._terminals
+        if terminals is not None and not terminals.stop():
+            self.log.warning("the terminal's process could not be confirmed ended")
         with self._runs_lock:
             standins = list(self._standins.values())
         for standin in standins:
@@ -1117,6 +1237,8 @@ class LauncherService:
             "last_record_sequence": store.last_record_sequence(),
             "store": store.condition(),
             "worker_skill": self._worker_skill_facts().to_dict(),
+            # R3 (plan R3 6.1): the live terminal's facts, else the last one's, else null.
+            "terminal": self._terminal_facts(),
         }
 
     def lease(self, document: Mapping[str, Any]) -> dict[str, Any]:
@@ -1179,6 +1301,7 @@ class LauncherService:
             ) from None
         store = self._require_store()
         run: DispatchRun | None = None
+        op: _TerminalOp | None = None
         closed: str | None = None
         with self._guard:
             self._observe(command.clock)
@@ -1204,6 +1327,8 @@ class LauncherService:
                 )
             elif command.kind is LauncherCommandKind.START:
                 receipt, effect, run = self._begin_start(command)
+            elif command.kind in TERMINAL_OPS:
+                receipt, op = self._begin_terminal(command)
             else:
                 receipt, effect = self._apply(command)
             now = utc_now()
@@ -1230,10 +1355,17 @@ class LauncherService:
                 with self._runs_lock:
                     self._runs[run.dispatch_id] = run
                 self._launches.put(run)
+            if op is not None:
+                # The slot is the op's from here: intake refuses another until it is done.
+                self._terminal_op = op
+                self._launches.put(op)
         if closed is not None:
             self._dispatch_closed(closed)
         if run is not None:
             run.launch_done.wait(START_WAIT_SECONDS)
+        if op is not None:
+            op.done.wait(START_WAIT_SECONDS)
+        if run is not None or op is not None:
             row = store.command(command.command_id)
             if row is not None:
                 return {"boot_ns": self._boot(), "receipt": row.receipt}
@@ -1256,6 +1388,10 @@ class LauncherService:
             return self._register_engagement(command)
         if command.kind is LauncherCommandKind.ENROLL_SKILL:
             return self._enroll_skill(command)
+        if command.kind is LauncherCommandKind.TERMINAL_INPUT:
+            return self._terminal_input(command), None
+        if command.kind is LauncherCommandKind.TERMINAL_RESIZE:
+            return self._terminal_resize(command), None
         return _receipt(command, ReceiptState.REFUSED, "not_implemented"), None
 
     def _open_dispatch(self, command: LauncherCommand) -> tuple[CommandReceipt, _Effect | None]:
@@ -1299,6 +1435,10 @@ class LauncherService:
             return _receipt(
                 command, ReceiptState.REFUSED, "slot_busy", {"running": busy.dispatch_id}
             ), None
+        holder = self._terminal_holder()
+        if holder is not None:
+            # No print dispatch opens while an interactive process holds the slot (plan R3 6.1).
+            return _receipt(command, ReceiptState.REFUSED, "slot_busy", holder), None
         settings, _ = self._settings()
         records, qualification_error = self._qualification(settings)
         qualified = any(r.mode is grant.mode and r.qualified for r in records)
@@ -2672,11 +2812,24 @@ class LauncherService:
             directory.chmod(PLUGIN_PARENT_MODE)
 
     def _plugin_in_use(self, engagement_id: str) -> bool:
-        """Whether a live run carries *engagement_id*'s plugin."""
-        return any(
+        """Whether a live run or the live terminal carries *engagement_id*'s plugin, or a
+        queued terminal start will."""
+        if any(
             run.plugin is not None and run.plugin.record.engagement_id == engagement_id
             for run in self._live_runs()
-        )
+        ):
+            return True
+        pending = self._terminal_op
+        if (
+            pending is not None
+            and pending.plugin is not None
+            and pending.plugin.record.engagement_id == engagement_id
+        ):
+            return True
+        carried = self._terminal_plugin
+        terminals = self._terminals
+        live = None if terminals is None else terminals.live
+        return live is not None and carried == (live.terminal_id, engagement_id)
 
     def _skill_answer(
         self, command: LauncherCommand, engagement_id: str, plugin: WorkerPlugin | None
@@ -2733,6 +2886,11 @@ class LauncherService:
                 )
         if record is None:
             return None
+        return self._checked_plugin(record)
+
+    def _checked_plugin(self, record: WorkerPlugin) -> _LaunchPlugin:
+        """*record*'s plugin hashed as an exact set and compared with the record (section
+        8.1); raises :class:`DecisionCheckError` (``skill_files_changed``)."""
         copy, problems = compare_installation(
             Path(record.plugin_dir), SkillAgent.CLAUDE, record.entry()
         )
@@ -2883,6 +3041,9 @@ class LauncherService:
         busy = self._busy(dispatch_id)
         if busy is not None:
             return refused("slot_busy", {"running": busy.dispatch_id})
+        holder = self._terminal_holder()
+        if holder is not None:
+            return refused("slot_busy", holder)
         if self._standin_of(grant.session_id) is not None:
             return refused(
                 ErrorCode.SESSION_UNAVAILABLE.value,
@@ -3006,8 +3167,9 @@ class LauncherService:
         )
         return environment
 
-    def launch_environment(self, run: DispatchRun, directory: LaunchDirectory) -> dict[str, str]:
-        """The explicit environment of *run*'s process (section 5.7)."""
+    def launch_environment(self, run: ExecIdentity, directory: LaunchDirectory) -> dict[str, str]:
+        """The explicit environment of *run*'s process (section 5.7): a dispatch's run, or a
+        terminal's start, whose executor dispatch's token and id it carries."""
         return {
             **self._base_environment(),
             "PATH": f"{directory.bin_dir}:/usr/bin:/bin",
@@ -3128,6 +3290,42 @@ class LauncherService:
             read=existing(read),
             write=existing([*write, Path("/dev/null")]),
         )
+
+    def terminal_launch_argv(
+        self, start: TerminalStart, directory: LaunchDirectory, plugin_dir: str | None = None
+    ) -> tuple[str, ...]:
+        """Plan R3 6.1's command for a terminal's process, through the per-launch link: R1a's
+        flags without print mode's, the worker plugin it carries as ``--plugin-dir``, and its
+        session (``--session-id`` for a new one, otherwise ``--resume``)."""
+        session = ("--session-id" if start.fresh else "--resume", start.claude_session_id)
+        return (
+            str(directory.exe),
+            *self._claude_args,
+            *TERMINAL_ARGS,
+            str(self.config.mcp_config_path),
+            *(() if plugin_dir is None else ("--plugin-dir", plugin_dir)),
+            *session,
+        )
+
+    def terminal_launch_environment(
+        self, start: TerminalStart, directory: LaunchDirectory
+    ) -> dict[str, str]:
+        """A terminal's process's explicit environment (section 5.7): R1a's, with its executor
+        dispatch's token and id, the marker its process tree is found by, and the terminal type
+        the screen model emulates."""
+        return {
+            **self.launch_environment(start, directory),
+            MARKER_VARIABLE: new_marker(),
+            "TERM": DEFAULT_TERM,
+        }
+
+    def terminal_launch_rules(
+        self, directory: LaunchDirectory, home: Path, plugin_dir: str | None = None
+    ) -> LandlockRules:
+        """:meth:`launch_rules` for a terminal's process, with its terminal (``/dev/tty``) as a
+        device it may read, write and control (plan R3 6.1)."""
+        rules = self.launch_rules(directory, home, plugin_dir)
+        return replace(rules, devices=existing([TERMINAL_DEVICE]))
 
     # --- the launch (main thread) ---------------------------------------------------------
 
@@ -3725,9 +3923,13 @@ class LauncherService:
     # --- the gates ------------------------------------------------------------------------------
 
     def _gate_call(self, call: GateCall) -> GateAnswer:
-        """One hook call: the caller's dispatch from its cgroup, then the event's rule."""
+        """One hook call: the caller's dispatch from its cgroup (or the live terminal's
+        process, :meth:`_terminal_gate_call`), then the event's rule."""
         run = self._run_of(call.peer.pid)
         if run is None:
+            process = self._terminal_of(call.peer.pid)
+            if process is not None:
+                return self._terminal_gate_call(process, call)
             self._append(
                 "gate_unknown_caller",
                 detail={"event": call.event, "pid": call.peer.pid, "uid": call.peer.uid},
@@ -4003,6 +4205,164 @@ class LauncherService:
                 return run
         return None
 
+    # --- the terminal's gate calls (plan R3 6.2, 6.3) ---------------------------------------
+
+    def _terminal_of(self, pid: int) -> InteractiveProcess | None:
+        """The live terminal's process when its cgroup holds *pid*, or ``None``."""
+        terminals = self._terminals
+        process = None if terminals is None else terminals.live
+        if process is None or not isinstance(process.cgroup, Cgroup):
+            return None
+        found = process_cgroup(pid)
+        if found is None or found != _cgroup_relative(process.cgroup.path):
+            return None
+        return process
+
+    def _terminal_gate_call(self, process: InteractiveProcess, call: GateCall) -> GateAnswer:
+        """One hook call of the live terminal's process: R1a's checks of the caller (a
+        dispatch hint names its executor dispatch; the caller is the run user), then the
+        event's rule on its process gate, under its lock. The launcher acts as it does for a
+        dispatch's process: an unauthorized session change, a configuration change or a
+        working directory outside the project tree freezes it."""
+        start, gate = process.start, process.gate
+        if call.dispatch_hint is not None and call.dispatch_hint != start.exec_dispatch_id:
+            refused = {"event": call.event, "reason": "dispatch_id"}
+            self._note_terminal(process, "gate_refused", refused)
+            return block("the call names another dispatch")
+        if call.peer.uid != gate.run_uid:
+            self._note_terminal(process, "gate_refused", {"event": call.event, "reason": "user"})
+            return block("the caller is not the run user")
+        self._retire_terminal_link(process.terminal_id, "gate_call")
+        if call.event == SESSION_START:
+            return self._terminal_session_start(process, call)
+        if call.event == USER_PROMPT_SUBMIT:
+            with process.lock:
+                verdict = gate.prompt_submit(call.payload, process.gate_facts(), peer_ok=True)
+            kind = "prompt_released" if verdict.passed else "prompt_refused"
+            released = {**verdict.detail(), "decided_ms": _elapsed_ms(call)}
+            self._note_terminal(process, kind, released)
+            if verdict.passed:
+                return ALLOW
+            return block(f"{verdict.condition}: {verdict.reason}")
+        if call.event in {PRE_TOOL_USE, POST_TOOL_USE}:
+            with process.lock:
+                allowed, detail = gate.tool_call(call.event, call.payload)
+            self._note_terminal(process, "tool_call", {**detail, "decided_ms": _elapsed_ms(call)})
+            return ALLOW if allowed else block(str(detail["reason"]))
+        if call.event == PRE_COMPACT:
+            with process.lock:
+                reached = self._terminal_deadline_reached(gate.deadline_dispatch())
+                allowed, detail = gate.compaction(call.payload, deadline_reached=reached)
+            kind = "compaction" if allowed else "compaction_refused"
+            self._note_terminal(process, kind, {**detail, "decided_ms": _elapsed_ms(call)})
+            return ALLOW if allowed else block(str(detail["reason"]))
+        if call.event == INSTRUCTIONS_LOADED:
+            path = call.payload.get("file_path")
+            digest = None
+            if isinstance(path, str) and path.startswith("/"):
+                digest = context_inspector.file_sha256(
+                    Path(path), context_inspector.MAX_PIECE_BYTES
+                )
+            with process.lock:
+                record = gate.instructions_loaded(call.payload, digest)
+            loaded = {**record, "decided_ms": _elapsed_ms(call)}
+            self._note_terminal(process, "instructions_loaded", loaded)
+            return ALLOW
+        if call.event == CONFIG_CHANGE:
+            with process.lock:
+                detail = gate.config_change(call.payload)
+            changed = {**detail, "decided_ms": _elapsed_ms(call)}
+            self._freeze_terminal(process, "config_changed", changed)
+            return block("a configuration change during the session is not authorized")
+        if call.event in DIRECTORY_EVENTS:
+            with process.lock:
+                allowed, detail = gate.working_directory(
+                    call.event, call.payload, self.config.project_root
+                )
+            detail = {**detail, "decided_ms": _elapsed_ms(call)}
+            if allowed:
+                self._note_terminal(process, "working_directory", detail)
+                return ALLOW
+            self._freeze_terminal(process, "cwd_outside_tree", detail)
+            return block(str(detail["reason"]))
+        if call.event in SUBAGENT_EVENTS:
+            with process.lock:
+                detail = gate.subagent(call.event, call.payload)
+            self._note_terminal(process, "subagent", {**detail, "decided_ms": _elapsed_ms(call)})
+            return ALLOW
+        # Every other event is recorded only.
+        recorded = {**event_detail(call.event, call.payload), "decided_ms": _elapsed_ms(call)}
+        self._note_terminal(process, "hook_event", recorded)
+        return ALLOW
+
+    def _terminal_session_start(self, process: InteractiveProcess, call: GateCall) -> GateAnswer:
+        """R1a's start gate on the terminal's process (section 5.7): ``SessionStart`` cannot
+        block a session, so an unauthorized change is frozen."""
+        with process.lock:
+            verdict = process.gate.session_start(call.payload)
+        detail = {**verdict.detail(), "decided_ms": _elapsed_ms(call)}
+        if verdict.allowed:
+            self._note_terminal(process, "session_start", detail)
+            return ALLOW
+        self._freeze_terminal(process, "session_change_unauthorized", detail)
+        return block(verdict.reason or "unauthorized session change")
+
+    def _terminal_deadline_reached(self, dispatch_id: str | None) -> bool | None:
+        """Whether the deadline of *dispatch_id*, the dispatch the process gate names
+        (:meth:`ProcessGate.deadline_dispatch`), is reached by the time bound less the freeze
+        margin: its effective deadline once an extension set one, otherwise its granted one.
+        ``False`` when none applies, ``None`` without a time bound, and ``True`` for a
+        dispatch whose deadline the launcher cannot read."""
+        if dispatch_id is None:
+            return False
+        row = self._require_store().get(KIND_DISPATCH, dispatch_id)
+        document: Mapping[str, Any] = {} if row is None else row.document
+        effective = document.get("effective_deadline_at")
+        grant = document.get("grant")
+        try:
+            if isinstance(effective, str):
+                deadline = parse_time(effective, "effective_deadline_at")
+            elif isinstance(grant, dict):
+                deadline = DispatchGrant.from_dict(grant).deadline_at
+            else:
+                return True
+        except (TypeError, ValueError):
+            return True
+        return self._time.reached(to_unix_ns(deadline), self._boot(), self.config.freeze_margin_ns)
+
+    def _note_terminal(
+        self, process: InteractiveProcess, kind: str, detail: Mapping[str, Any]
+    ) -> int:
+        """Append a record of the terminal's process: by its session, with the terminal and its
+        executor dispatch in the detail (no dispatch of the host's names it)."""
+        start = process.start
+        return self._append(
+            kind,
+            session_id=start.claude_session_id,
+            detail={
+                "terminal_id": process.terminal_id,
+                "exec_dispatch_id": start.exec_dispatch_id,
+                **detail,
+            },
+        )
+
+    def _freeze_terminal(
+        self, process: InteractiveProcess, reason: str, detail: Mapping[str, Any]
+    ) -> bool:
+        """Freeze the terminal's process for *reason*, as R1a freezes a dispatch's (section
+        5.7): new work closed at its gate, its cgroup frozen, then the record that opens
+        *reason*; ``True`` once the kernel confirms ``frozen 1``. Unlike a dispatch's freeze,
+        it suspends no exec token over the control path."""
+        with process.lock:
+            process.gate.close(reason)
+        cgroup = process.cgroup
+        confirmed = False
+        if isinstance(cgroup, Cgroup):
+            with contextlib.suppress(CgroupError):
+                confirmed = cgroup.freeze(FREEZE_TIMEOUT_SECONDS)
+        self._note_terminal(process, reason, {**detail, "frozen": confirmed})
+        return confirmed
+
     # --- watching -------------------------------------------------------------------------------
 
     def _watch(self) -> None:
@@ -4011,6 +4371,7 @@ class LauncherService:
                 self._check_clocks()
                 for run in self._live_runs():
                     self._check_run(run)
+                self._check_terminal()
             except Exception:
                 self.log.exception("the launcher's watch failed a round")
 
@@ -4179,17 +4540,59 @@ class LauncherService:
     def _expected(self, run: DispatchRun, argv: tuple[str, ...]) -> bool:
         """ORBITAL's hook command and the launch's forwarding programs, each run by the
         launcher's interpreter with ``-I``."""
-        directory = run.directory
-        interpreter = os.path.realpath(sys.executable)
-        scripts = {str(release_copy_dir() / HOOK_SCRIPT)}
-        if directory is not None:
-            scripts.update({str(directory.shell), str(directory.prefix), str(directory.git)})
-        return (
-            len(argv) >= 3
-            and os.path.realpath(argv[0]) == interpreter
-            and argv[1] == "-I"
-            and argv[2] in scripts
-        )
+        return _expected_program(run.directory, argv)
+
+    def _check_terminal(self) -> None:
+        """R1a's watch over the live terminal's process (section 5.7): its per-launch link
+        removed by the fallback time at the latest, and the backstop on its programs."""
+        terminals = self._terminals
+        with self._runs_lock:
+            launch = self._terminal_launch
+        process = None if terminals is None else terminals.live
+        if launch is None or process is None or process.terminal_id != launch.terminal_id:
+            return
+        if not launch.link_retired and time.monotonic() - launch.started > LINK_FALLBACK_SECONDS:
+            self._retire_terminal_link(launch.terminal_id, "timeout")
+        self._check_terminal_programs(process, launch)
+
+    def _check_terminal_programs(
+        self, process: InteractiveProcess, launch: _TerminalLaunch
+    ) -> None:
+        """The backstop on the terminal's process, as on a dispatch's (section 5.7): a program
+        in its cgroup the launcher did not start or expect freezes it. The root is the process
+        the launcher started, known by its pid; a child still showing the root's command line
+        has not executed its program yet and is looked at again next round. Once new work is
+        closed (the process frozen or ending) nothing is left to check."""
+        cgroup = process.cgroup
+        with process.lock:
+            stopped = process.gate.stopped
+        if stopped is not None or not isinstance(cgroup, Cgroup):
+            return
+        try:
+            pids = cgroup.procs()
+        except CgroupError:
+            return
+        root = process_cmdline(launch.pid)
+        for pid in pids:
+            if pid == launch.pid:
+                continue
+            argv = process_cmdline(pid)
+            if not argv or argv in (root, launch.root_cmdline) or launch.checked.get(pid) == argv:
+                continue
+            launch.checked[pid] = argv
+            if _expected_program(launch.directory, argv):
+                continue
+            self._freeze_terminal(
+                process,
+                "unexpected_program",
+                {
+                    "pid": pid,
+                    "uid": process_uid(pid),
+                    "program": Path(argv[0]).name,
+                    "argv_sha256": hashlib.sha256(canonical_json({"argv": list(argv)})).hexdigest(),
+                },
+            )
+            return
 
     def _spawn_deadline(
         self, run: DispatchRun, code: ErrorCode, cause: str, deadline_ns: int | None = None
@@ -4808,11 +5211,21 @@ class LauncherService:
             raise LauncherRefusalError(
                 409, ErrorCode.SESSION_UNAVAILABLE, f"A turn of session {session} runs."
             )
-        with self._runs_lock:
-            generation = self._generations.get(session, 0) + 1
-            self._generations[session] = generation
-            standin = StandIn(session, generation)
-            self._standins[session] = standin
+        with self._guard:
+            # Under the guard, as a terminal's intake: neither starts while the other holds the
+            # slot (plan R3 6.1).
+            holder = self._terminal_holder()
+            if holder is not None:
+                if holder["terminal"] is not None:
+                    message = f"Terminal {holder['terminal']} holds the slot."
+                else:
+                    message = f"The terminal command {holder['pending']} holds the slot."
+                raise LauncherRefusalError(409, ErrorCode.SESSION_UNAVAILABLE, message)
+            with self._runs_lock:
+                generation = self._generations.get(session, 0) + 1
+                self._generations[session] = generation
+                standin = StandIn(session, generation)
+                self._standins[session] = standin
         self._launches.put(standin)
         if not standin.ready.wait(START_WAIT_SECONDS) or standin.launched is None:
             with self._runs_lock:
@@ -4942,6 +5355,431 @@ class LauncherService:
             )
             return confirmed
 
+    # --- R3: the interactive process (plan R3 6.1 to 6.6) ------------------------------------
+
+    def _start_terminals(self, owner: ProcessOwner, swept: list[dict[str, Any]]) -> None:
+        """The interactive side at the start, after the sweep and before R1a's reconciliation:
+        the owner over the launcher's store and record; the terminals and turns the previous
+        instance left, ended by the sweep's evidence (a terminal's cgroup emptied when the
+        sweep found none of it or the kernel confirmed it emptied, not emptied otherwise,
+        unknown when no sweep ran); then the terminal commands it left ``applying``. Without a
+        run user (its configuration failed at the start) the owner holds the launcher's own
+        user, which nothing reads: every start is then refused ``config_changed``."""
+        store = self._require_store()
+        tracker = TurnTracker(store, self._publish_turn)
+        run_uid = os.geteuid() if self._run_user is None else self._run_user.uid
+        terminals = InteractiveOwner(
+            store,
+            tracker,
+            self._publish_terminal,
+            cgroups=_TerminalCgroups(owner),
+            run_uid=run_uid,
+            window=self._terminal_window,
+        )
+        sweep = {str(entry.get("cgroup")): entry for entry in swept}
+        swept_all = self._cgroup_problem is None
+
+        def emptied(terminal_id: str) -> bool | None:
+            if not swept_all:
+                return None
+            entry = sweep.get(CGROUP_PREFIX + terminal_id)
+            return entry is None or entry.get("killed") is True or entry.get("removed") is True
+
+        reconciled = terminals.reconcile(emptied)
+        self._terminals = terminals
+        self._terminal_reads = TerminalReads(terminals)
+        self._settle_terminal_commands(reconciled.terminals)
+
+    def _settle_terminal_commands(self, ended: Sequence[TerminalFacts]) -> None:
+        """Answer each ``terminal_start`` and ``set_mode`` the previous instance left
+        ``applying``: no process outlives the launcher. A start is ``applied`` with
+        ``process_lost`` when the reconciliation ended its terminal with a process (the
+        terminal of its executor dispatch: each start carries its own), and ``refused:
+        launcher_restarted`` otherwise; a headless ``set_mode`` is ``applied``. They are
+        answered first: R1a's reconciliation answers every command still ``applying`` as a
+        ``start``."""
+        store = self._require_store()
+        by_dispatch = {facts.exec_dispatch_id: facts for facts in ended}
+        last = self._terminal_facts()
+        kinds = {kind.value for kind in TERMINAL_OPS}
+        for row in store.commands(state=ReceiptState.APPLYING.value, limit=100_000):
+            if row.kind not in kinds:
+                continue
+            payload = row.envelope.get("payload")
+            start = payload.get("start") if isinstance(payload, dict) else None
+            state = ReceiptState.APPLIED
+            reason: str | None = None
+            detail: dict[str, Any] = {"terminal": last}
+            if isinstance(start, dict):
+                facts = by_dispatch.get(str(start.get("exec_dispatch_id")))
+                if facts is not None and facts.process is not None:
+                    detail = {"terminal": facts.to_dict(), "process_lost": True}
+                else:
+                    state, reason = ReceiptState.REFUSED, "launcher_restarted"
+                    detail = {"terminal": last if facts is None else facts.to_dict()}
+            receipt = CommandReceipt(row.command_id, row.kind, state, reason, detail)
+            with store.transaction():
+                store.update_receipt(row.command_id, receipt.to_dict(), utc_now())
+
+    def _publish_terminal(self, facts: TerminalFacts) -> int:
+        """A terminal's facts as a ``terminal`` record, by its session (plan R3 6.1). The owner
+        calls it inside its store's transaction, from any thread, a PTY reader's included: it
+        takes no lock of the launcher's own."""
+        return self._append(
+            TERMINAL_KIND, session_id=facts.claude_session_id, detail=facts.to_dict()
+        )
+
+    def _publish_turn(self, record: TurnRecord) -> int:
+        """A turn's record as a ``turn`` record (plan R3 6.4), each time the tracker changes
+        it."""
+        return self._append(TURN_KIND, detail=record.to_dict())
+
+    def _terminal_window(self, recorded_at: datetime) -> str | None:
+        """Why a terminal command the host recorded at *recorded_at* may no longer apply (plan
+        R3 6.6): ten seconds may have passed by the latest reading of the host's clock the
+        time bound allows, or there is no time bound. ``None`` while it may apply."""
+        reached = self._time.reached(to_unix_ns(recorded_at) + WINDOW_NS, self._boot(), 0)
+        return None if reached is False else WINDOW_PASSED
+
+    def _terminal_facts(self) -> dict[str, Any] | None:
+        """The live terminal's facts, else the last terminal's, else ``None``."""
+        terminals = self._terminals
+        facts = None if terminals is None else terminals.facts()
+        return None if facts is None else facts.to_dict()
+
+    def _require_terminals(self) -> InteractiveOwner:
+        if self._terminals is None:
+            raise RuntimeError("the launcher is not started")
+        return self._terminals
+
+    def _terminal_holder(self) -> dict[str, Any] | None:
+        """What holds the slot on the interactive side, as a refusal names it: the live
+        terminal, or the last one while its cgroup is not found empty (R1a D12: nothing starts
+        until it is), and a terminal start or end queued; ``None`` when nothing does."""
+        terminals = self._terminals
+        pending = self._terminal_op
+        terminal: str | None = None
+        if terminals is not None:
+            live = terminals.live
+            if live is not None:
+                terminal = live.terminal_id
+            else:
+                facts = terminals.facts()
+                if facts is not None and facts.cgroup_empty is False:
+                    terminal = facts.terminal_id
+        if terminal is None and pending is None:
+            return None
+        return {
+            "terminal": terminal,
+            "pending": None if pending is None else pending.command.command_id,
+        }
+
+    def _begin_terminal(
+        self, command: LauncherCommand
+    ) -> tuple[CommandReceipt, _TerminalOp | None]:
+        """Check a ``terminal_start`` or ``set_mode`` at intake, under the guard (plan R3 6.1);
+        the first refusal that applies answers: the payload; the launch loop; the slot (a
+        print run or a stand-in live, another terminal command queued); the owner's fence; for
+        a start, R1a's checks in R1a's order and the worker plugin it carries. Otherwise its
+        intent is recorded (``applying``) and the launch loop applies it."""
+
+        def answer(
+            state: ReceiptState, reason: str, detail: Mapping[str, Any]
+        ) -> tuple[CommandReceipt, None]:
+            return _receipt(command, state, reason, detail), None
+
+        request: StartCommand | ModeCommand
+        try:
+            if command.kind is LauncherCommandKind.SET_MODE:
+                request = ModeCommand.from_dict(command.payload)
+            else:
+                request = StartCommand.from_dict(command.payload)
+        except (TypeError, ValueError) as exc:
+            return answer(ReceiptState.REFUSED, "invalid_payload", {"message": str(exc)})
+        terminals = self._terminals
+        if terminals is None or not self._loop_running.is_set():
+            return answer(
+                ReceiptState.REFUSED,
+                "launch_unavailable",
+                {"message": "the launch loop is not running"},
+            )
+        runs = self._live_runs()
+        with self._runs_lock:
+            standins = [standin for standin in self._standins.values() if standin.live]
+        if runs:
+            return answer(ReceiptState.NOT_APPLIED, SLOT_BUSY, {"running": runs[0].dispatch_id})
+        if standins:
+            running = {"running": standins[0].standin_id}
+            return answer(ReceiptState.NOT_APPLIED, SLOT_BUSY, running)
+        pending = self._terminal_op
+        if pending is not None:
+            queued = {"pending": pending.command.command_id}
+            return answer(ReceiptState.NOT_APPLIED, SLOT_BUSY, queued)
+        fenced = terminals.check(request.seen)
+        if fenced is not None:
+            return answer(ReceiptState.NOT_APPLIED, fenced, {"terminal": self._terminal_facts()})
+        start = request.start
+        plugin: _LaunchPlugin | None = None
+        if start is not None:
+            problem = self._terminal_problem(start)
+            if problem is not None:
+                return answer(ReceiptState.REFUSED, problem[0], {"message": problem[1]})
+            record = self._plugin_record(start.engagement_id)
+            try:
+                plugin = None if record is None else self._checked_plugin(record)
+            except DecisionCheckError as exc:
+                return answer(ReceiptState.REFUSED, exc.code.value, {"message": exc.message})
+        receipt = _receipt(
+            command, ReceiptState.APPLYING, None, {"terminal": self._terminal_facts()}
+        )
+        return receipt, _TerminalOp(command, request, plugin)
+
+    def _terminal_problem(self, start: TerminalStart) -> tuple[str, str] | None:
+        """R1a's checks before a launch, in R1a's order, for a terminal's start: the user
+        configuration written at the start, the launch check, and the session's transcript (a
+        new session's id unused, a resumed one's transcript a regular file). The refusal's
+        reason and message, or ``None``."""
+        if self._baseline is None or self._run_user is None:
+            return (
+                ErrorCode.CONFIG_CHANGED.value,
+                "the user configuration was not written at the launcher's start",
+            )
+        try:
+            check_launch(self.config, self._baseline, self._environ, self._claude_args)
+        except LaunchCheckError as exc:
+            return exc.code.value, exc.message
+        session = start.claude_session_id
+        transcript = transcript_path(self._run_user.home, str(self.config.project_root), session)
+        if start.fresh and (transcript.exists() or transcript.is_symlink()):
+            return ErrorCode.SESSION_UNAVAILABLE.value, "the new session's id is already in use"
+        if not start.fresh and (transcript.is_symlink() or not transcript.is_file()):
+            return ErrorCode.SESSION_UNAVAILABLE.value, f"session {session} has no transcript"
+        return None
+
+    def _run_terminal_op(self, op: _TerminalOp) -> None:
+        """A queued ``terminal_start`` or ``set_mode`` on the launch loop: the owner starts or
+        ends the terminal (its fence checked again), a start through a closure made for this
+        command, and the owner's answer is the receipt. Anything else raised is
+        ``launch_failed`` (``helper``), as for a dispatch's launch."""
+        terminals = self._terminals
+        request = op.request
+        start = request.start
+
+        def start_process(slave: int, cgroup: ProcessCgroup) -> StartedProcess:
+            if start is None:
+                raise LaunchError("helper", "a headless set_mode starts no process")
+            return self._start_terminal(start, op.plugin, slave, cgroup)
+
+        try:
+            if terminals is None or self._stopping.is_set():
+                raise LaunchError("helper", "the launcher is not ready to launch")
+            if isinstance(request, ModeCommand):
+                answer = terminals.mode(request, start_process)
+            else:
+                answer = terminals.start(request.seen, request.start, start_process)
+        except LaunchError as exc:
+            answer = self._terminal_launch_failed(exc)
+        except Exception as exc:  # anything else is a failed launch, never a crash
+            self.log.exception("terminal command %s failed", op.command.command_id)
+            failed = LaunchError("helper", f"{type(exc).__name__}: {exc}")
+            answer = self._terminal_launch_failed(failed)
+        self._finish_terminal_op(op, answer)
+
+    def _terminal_launch_failed(self, error: LaunchError) -> Answer:
+        """``launch_failed`` naming the step, with the terminal's facts."""
+        detail = {"step": error.step, "message": error.message, "terminal": self._terminal_facts()}
+        return Answer(ReceiptState.REFUSED, LAUNCH_FAILED, detail)
+
+    def _finish_terminal_op(self, op: _TerminalOp, answer: Answer) -> None:
+        """Record *op*'s answer as its command's receipt, then free the slot it held (for an
+        applied start, noting the plugin the new terminal carries); its requester answers from
+        the record. A receipt that cannot be recorded stays ``applying`` until a restart
+        answers it."""
+        command = op.command
+        receipt = answer.receipt(command.command_id, command.kind.value)
+        try:
+            store = self._require_store()
+            with store.transaction():
+                store.update_receipt(command.command_id, receipt.to_dict(), utc_now())
+        except Exception:  # the slot is freed all the same
+            self.log.exception(
+                "the receipt of terminal command %s was not recorded", command.command_id
+            )
+        finally:
+            with self._guard:
+                terminal = answer.detail.get("terminal")
+                if answer.state is ReceiptState.APPLIED:
+                    self._terminal_plugin = (
+                        (str(terminal["terminal_id"]), op.plugin.record.engagement_id)
+                        if op.plugin is not None and isinstance(terminal, dict)
+                        else None
+                    )
+                if self._terminal_op is op:
+                    self._terminal_op = None
+            op.done.set()
+
+    def _start_terminal(
+        self,
+        start: TerminalStart,
+        plugin: _LaunchPlugin | None,
+        slave: int,
+        cgroup: ProcessCgroup,
+    ) -> StartedProcess:
+        """The owner's start of a terminal's process (plan R3 6.1), on the launch loop: through
+        its own per-launch link (by its executor dispatch), in *cgroup*, with *slave* as its
+        terminal, under R1a's confinement (section 5.7) as the run user, who first accepts the
+        project's trust dialog in its ``~/.claude.json``. A native binary's link is removed at
+        once, a script's at the process's first hook call or by the fallback time. Raises
+        ``LaunchError`` once what it made is removed; the owner clears the cgroup."""
+        owner = self._owner
+        run_user = self._run_user
+        if owner is None or run_user is None or self._stopping.is_set():
+            raise LaunchError("helper", "the launcher is not ready to launch")
+        if not isinstance(cgroup, Cgroup):
+            raise LaunchError("helper", "the terminal's cgroup is not one of the launcher's")
+        directory = owner.prepare(start.exec_dispatch_id, self.config.claude_bin)
+        plugin_dir = None if plugin is None else plugin.record.plugin_dir
+        try:
+            plan = LaunchPlan(
+                start.exec_dispatch_id,
+                self.terminal_launch_argv(start, directory, plugin_dir),
+                self.terminal_launch_environment(start, directory),
+                self.config.project_root,
+                self.terminal_launch_rules(directory, run_user.home, plugin_dir),
+                run_user,
+                cgroup,
+                terminal_fd=slave,
+                trust_file=run_user.home / ".claude.json",
+            )
+            launched = owner.launch(plan, require_main_thread=self._require_main_thread)
+        except LaunchError:
+            owner.discard(directory)
+            raise
+        except Exception as exc:  # anything else is a failed launch, never a crash
+            self.log.exception("the terminal launch of %s failed", start.exec_dispatch_id)
+            owner.discard(directory)
+            raise LaunchError("helper", f"{type(exc).__name__}: {exc}") from None
+        launched.directory = directory
+        launch = _TerminalLaunch(
+            cgroup.name.removeprefix(CGROUP_PREFIX),
+            start.exec_dispatch_id,
+            start.claude_session_id,
+            directory,
+            launched.pid,
+            launched.started_monotonic,
+            process_cmdline(launched.pid),
+        )
+        with self._runs_lock:
+            self._terminal_launch = launch
+        if script_interpreter(self.config.claude_bin) is None:
+            try:
+                self._retire_terminal_link(launch.terminal_id, "native")
+            except Exception as exc:  # the owner then clears the cgroup: nothing runs on
+                self._release_terminal(owner, directory)
+                raise LaunchError("helper", f"the link was not removed: {exc}") from None
+        return StartedProcess(
+            launched.process,
+            launched.incarnation,
+            plan.argv,
+            lambda: self._release_terminal(owner, directory),
+        )
+
+    def _release_terminal(self, owner: ProcessOwner, directory: LaunchDirectory) -> None:
+        """What a terminal's launch left, once its process has ended (or did not start): its
+        launch directory removed, and the launch no longer watched."""
+        with self._runs_lock:
+            launch = self._terminal_launch
+            if launch is not None and launch.directory is directory:
+                self._terminal_launch = None
+        owner.discard(directory)
+
+    def _retire_terminal_link(self, terminal_id: str, how: str) -> None:
+        """Remove the terminal's per-launch link once its process has started (section 5.7),
+        once, and record it (``link_removed``)."""
+        with self._runs_lock:
+            launch = self._terminal_launch
+            if launch is None or launch.terminal_id != terminal_id or launch.link_retired:
+                return
+            launch.link_retired = True
+        removed = launch.directory.remove_link()
+        self._append(
+            "link_removed",
+            session_id=launch.session_id,
+            detail={
+                "terminal_id": terminal_id,
+                "exec_dispatch_id": launch.exec_dispatch_id,
+                "how": how,
+                "removed": removed,
+            },
+        )
+
+    def _terminal_input(self, command: LauncherCommand) -> CommandReceipt:
+        """``terminal_input`` (plan R3 6.6), under the guard: its bytes through the fenced
+        terminal's arbiter, whose write bound bounds the hold; the arbiter's answer is the
+        receipt."""
+        try:
+            request = InputCommand.from_dict(command.payload)
+        except (TypeError, ValueError) as exc:
+            detail = {"message": str(exc)}
+            return _receipt(command, ReceiptState.REFUSED, "invalid_payload", detail)
+        answer = self._require_terminals().input(command.command_id, request)
+        return answer.receipt(command.command_id, command.kind.value)
+
+    def _terminal_resize(self, command: LauncherCommand) -> CommandReceipt:
+        """``terminal_resize`` (plan R3 6.6), under the guard: the window size through the
+        fenced terminal's arbiter, checked and recorded as input is."""
+        try:
+            request = ResizeCommand.from_dict(command.payload)
+        except (TypeError, ValueError) as exc:
+            detail = {"message": str(exc)}
+            return _receipt(command, ReceiptState.REFUSED, "invalid_payload", detail)
+        answer = self._require_terminals().resize(command.command_id, request)
+        return answer.receipt(command.command_id, command.kind.value)
+
+    def terminal_output(self, terminal_id: str, offset: int, wait_seconds: float) -> dict[str, Any]:
+        """``GET /l1/terminals/<id>/output`` (plan R3 6.1): the terminal's output from
+        *offset*, after waiting up to *wait_seconds* for it; never under the guard, which the
+        wait would hold."""
+        document = self._require_reads().output(terminal_id, offset, wait_seconds)
+        return {"boot_ns": self._boot(), **document}
+
+    def terminal_screen(self, terminal_id: str) -> dict[str, Any]:
+        """``GET /l1/terminals/<id>/screen`` (plan R3 6.1): the terminal's screen snapshot."""
+        return {"boot_ns": self._boot(), **self._require_reads().screen(terminal_id)}
+
+    def test_writer(self, document: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /l1/test/writer``, under the test profile only (as ``/l1/test/session``): you
+        take the live terminal's writer role at once, a new operator dispatch current at its
+        gate (plan R3 6.3). The answer is the terminal's facts after the change; a terminal
+        that is not live, or whose gate refuses, is ``409 terminal_unavailable``, as is a
+        launcher not yet started."""
+        if not self.config.test_profile:
+            raise LauncherRefusalError(404, ErrorCode.INVALID_REQUEST, "There is no such route.")
+        terminal_id = document.get("terminal_id")
+        if set(document) != TEST_WRITER_KEYS or not is_uuid(terminal_id):
+            raise LauncherRefusalError(
+                400, ErrorCode.INVALID_REQUEST, "A writer change takes terminal_id alone."
+            )
+        with self._guard:
+            terminals = self._terminals
+            if terminals is None:
+                raise LauncherRefusalError(
+                    409, ErrorCode.TERMINAL_UNAVAILABLE, "The launcher is not started."
+                )
+            try:
+                facts = terminals.take_control(str(terminal_id), new_id())
+            except ValueError as exc:
+                raise LauncherRefusalError(
+                    409, ErrorCode.TERMINAL_UNAVAILABLE, f"The writer did not change: {exc}."
+                ) from None
+        return {"boot_ns": self._boot(), "terminal": facts.to_dict()}
+
+    def _require_reads(self) -> TerminalReads:
+        reads = self._terminal_reads
+        if reads is None:
+            raise LauncherRefusalError(404, ErrorCode.INVALID_REQUEST, "There is no such terminal.")
+        return reads
+
     def _require_store(self) -> LauncherStore:
         if self._store is None:
             raise RuntimeError("the launcher is not started")
@@ -5070,19 +5908,31 @@ def binding_problems(decision: OperatorDecision, grant: DispatchGrant) -> list[s
 
 
 def stored_envelope(command: LauncherCommand) -> dict[str, Any]:
-    """A command as the record keeps it: a ``start``'s prompt and tokens as digests only."""
+    """A command as the record keeps it: a ``start``'s prompt and tokens as digests only; a
+    terminal start's tokens (``terminal_start``, an interactive ``set_mode``) as
+    ``exec_token_sha256`` and ``control_token_sha256``; a ``terminal_input``'s bytes as
+    ``data_sha256``, their wire text's digest. It runs before the payload is checked, so it
+    never raises, and a copy digests alike."""
     envelope = command.to_dict()
-    if command.kind is not LauncherCommandKind.START:
-        return envelope
     payload = command.payload
-    envelope["payload"] = {
-        "dispatch_id": payload.get("dispatch_id"),
-        **{
-            f"{name}_sha256": _text_digest(payload.get(name))
-            for name in ("prompt", "exec_token", "control_token")
-        },
-        "keys": sorted(str(key) for key in payload),
-    }
+    if command.kind is LauncherCommandKind.START:
+        envelope["payload"] = {
+            "dispatch_id": payload.get("dispatch_id"),
+            **{
+                f"{name}_sha256": _text_digest(payload.get(name))
+                for name in ("prompt", "exec_token", "control_token")
+            },
+            "keys": sorted(str(key) for key in payload),
+        }
+    elif command.kind in TERMINAL_OPS and isinstance(payload.get("start"), dict):
+        start = dict(payload["start"])
+        for name in ("exec_token", "control_token"):
+            if name in start:
+                start[f"{name}_sha256"] = _text_digest(start.pop(name))
+        envelope["payload"] = {**payload, "start": start}
+    elif command.kind is LauncherCommandKind.TERMINAL_INPUT and "data" in payload:
+        kept = {key: value for key, value in payload.items() if key != "data"}
+        envelope["payload"] = {**kept, "data_sha256": _text_digest(payload["data"])}
     return envelope
 
 
@@ -5129,6 +5979,21 @@ def _cgroup_relative(path: Path) -> str | None:
         return "/" + str(path.relative_to(CGROUP_ROOT))
     except ValueError:
         return None
+
+
+def _expected_program(directory: LaunchDirectory | None, argv: tuple[str, ...]) -> bool:
+    """ORBITAL's hook command and a launch's forwarding programs (those of *directory*), each
+    run by the launcher's interpreter with ``-I`` (section 5.7)."""
+    interpreter = os.path.realpath(sys.executable)
+    scripts = {str(release_copy_dir() / HOOK_SCRIPT)}
+    if directory is not None:
+        scripts.update({str(directory.shell), str(directory.prefix), str(directory.git)})
+    return (
+        len(argv) >= 3
+        and os.path.realpath(argv[0]) == interpreter
+        and argv[1] == "-I"
+        and argv[2] in scripts
+    )
 
 
 def _skip_line(stream: Any) -> None:
