@@ -25,6 +25,18 @@ is not the stored one, the first start's included. After
 left, the channel hub computes its sections, and only then does the monitor server serve, on a
 loopback address and a thread of its own (``orbital-host-monitor``). :meth:`HostService.stop`
 ends every waiting monitor read and every kept-alive monitor connection.
+
+The terminals (R3 sections 6.1, 6.2 and 6.10, D9): after
+:meth:`SessionAuthority.resume_transitions` the launcher's terminals are seeded from its hello
+(when the link has one), so that the first request is checked against them, and are then
+followed from the launcher's record on a thread of their own (``orbital-host-terminals``),
+each page handed to the authority (:meth:`SessionAuthority.terminal_page`); the relay's are
+read every second on another (``orbital-host-relay-terminals``). The command ledger applies the
+terminal commands and the mode change (:class:`TerminalRoutes`), registered before it starts;
+the hub shows the terminals and the engagement's execution mode as stored; the monitor forwards
+each terminal's reads to its owner (:class:`ForwardedTerminalReads`), and the operator socket
+serves the mode (:class:`ExecutionModes`). The reports thread also closes the executor's
+process dispatches whose terminals ended (:meth:`SessionAuthority.close_processes`).
 """
 
 from __future__ import annotations
@@ -32,7 +44,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
@@ -44,27 +56,38 @@ from orbital_core.bridges.models.hold_kind import HoldKind
 from orbital_core.bridges.models.utils import utc_now
 from orbital_core.bridges.utils import credential_texts, read_secret_file
 from orbital_core.host.agent_server import AgentServer
-from orbital_core.host.authority_store import AuthorityStore, DecisionRow
+from orbital_core.host.authority_store import AuthorityStore, DecisionRow, TurnRow
 from orbital_core.host.authorization_epoch import begin_epoch
-from orbital_core.host.channel_hub import ChannelHub, binding_view
-from orbital_core.host.codex_link import CodexLink
+from orbital_core.host.channel_hub import (
+    ChannelHub,
+    TerminalOffsets,
+    binding_view,
+    claude_terminals,
+    codex_terminals,
+    link_lost,
+)
+from orbital_core.host.codex_link import CodexLink, RelayTerminalFollower, RelayTerminals
 from orbital_core.host.command_ledger import CommandLedger
 from orbital_core.host.decision_verifier import DecisionRefusedError, DecisionVerifier
 from orbital_core.host.event_log import FINAL_NOTICE_SECONDS, DispatchReports
 from orbital_core.host.executor_link import ExecutorLink, ExecutorStream, StateStream
 from orbital_core.host.host_config import HostConfig
 from orbital_core.host.host_lock import HostLock
-from orbital_core.host.launcher_link import LauncherLink
+from orbital_core.host.launcher_link import LauncherLink, LauncherTerminals, TerminalFollower
 from orbital_core.host.messages.hello import SandboxEntry, SandboxRole, Versions
 from orbital_core.host.messages.selection_view import SelectionView
 from orbital_core.host.messages.task_binding_view import TaskBindingView
+from orbital_core.host.messages.terminal_state import TerminalState
 from orbital_core.host.monitor_key import MonitorKeyFile, load_monitor_key
+from orbital_core.host.monitor_request_handler import ForwardedTerminalReads
 from orbital_core.host.monitor_server import MonitorServer
+from orbital_core.host.operator_request_handler import ExecutionModes
 from orbital_core.host.operator_server import OperatorServer
 from orbital_core.host.progress_relay import ProgressRelay
 from orbital_core.host.recovery_reconciler import ReconcilingAuthority
 from orbital_core.host.report_capacity import CHECKPOINT_SECONDS, CapacitySizes, StoreMeter
 from orbital_core.host.session_authority import SessionAuthority
+from orbital_core.host.terminal_routes import LIVE_TURNS_READ, TerminalRoutes
 from orbital_core.host.utils import ComponentLink, HostClock, LinkClient, LinkError
 
 RELEASE = "R3"
@@ -79,9 +102,11 @@ class HostStartError(Exception):
 
 
 class _MonitorSources:
-    """What the monitor shows beside the store's rows (R3 section 9.2): the selection, the open
-    tasks, the versions and the configured sandboxes, each read when asked, from the authority,
-    the store, the links' last ``hello`` and the configuration."""
+    """What the monitor shows beside the store's rows (R3 sections 6.1 and 9.2): the selection,
+    the open tasks, the versions, the configured sandboxes and the terminals, each read when
+    asked, from the authority, the store, the links' last ``hello``, the configuration and the
+    terminal followers' views (*launcher_terminals*, *relay_terminals*), with the output
+    offsets the host's forwarded reads saw (*offsets*)."""
 
     def __init__(
         self,
@@ -89,18 +114,32 @@ class _MonitorSources:
         store: AuthorityStore,
         links: Mapping[str, ComponentLink],
         config: HostConfig,
+        *,
+        launcher_terminals: Callable[[], LauncherTerminals | None],
+        relay_terminals: Callable[[], RelayTerminals | None],
+        offsets: TerminalOffsets,
     ) -> None:
         self._authority = authority
         self._store = store
         self._links = links
         self._config = config
+        self._launcher_terminals = launcher_terminals
+        self._relay_terminals = relay_terminals
+        self._offsets = offsets
         self._orbital = _package_version()
 
     def selection(self) -> SelectionView:
-        """The authority's selection snapshot. Every engagement runs headless until R3-02's
-        interactive mode, and a switch's activation (plan section 6.5) is R3-04d's."""
+        """The authority's selection snapshot, with the open engagement's execution mode as the
+        store keeps it (R3 D9: ``headless`` until it is switched). A switch's activation (plan
+        section 6.5) is R3-04d's."""
         snapshot = self._authority.snapshot()
-        return SelectionView.from_snapshot(snapshot, ExecutionMode.HEADLESS, None)
+        engagement_id = snapshot.engagement_id
+        mode = (
+            ExecutionMode.HEADLESS
+            if engagement_id is None
+            else self._store.execution_mode(engagement_id)
+        )
+        return SelectionView.from_snapshot(snapshot, mode, None)
 
     def bindings(self) -> tuple[TaskBindingView, ...]:
         """The open engagement's tasks not yet settled, oldest first."""
@@ -136,6 +175,25 @@ class _MonitorSources:
             SandboxEntry(SandboxRole.CODEX, config.relay_url, None),
         )
 
+    def terminals(self) -> tuple[TerminalState, ...]:
+        """Claude's terminals from the launcher's view, then Codex's from the relay's (R3
+        section 6.1), as the host shows them now; while a link is lost, its terminals keep
+        their last state, ``connection_lost``."""
+        claude = claude_terminals(
+            self._launcher_terminals(),
+            lost=link_lost(self._links["launcher"]),
+            selection=self.selection(),
+            turns_of=self._turns_of,
+            offsets=self._offsets,
+        )
+        codex = codex_terminals(self._relay_terminals(), lost=link_lost(self._links["relay"]))
+        return (*claude, *codex)
+
+    def _turns_of(self, terminal_id: str) -> list[TurnRow]:
+        """The terminal's :data:`LIVE_TURNS_READ` most recent turns, the most recently opened
+        first, as the terminal routes read them for its live ones."""
+        return self._store.turns_of_terminal(terminal_id, LIVE_TURNS_READ)
+
     def _reported(self, name: str) -> Mapping[str, Any]:
         """The ``versions`` of link *name*'s last ``hello`` while the link is up, else
         nothing."""
@@ -163,7 +221,7 @@ def _version_text(versions: Mapping[str, Any], key: str) -> str | None:
 
 class HostService:
     """Owns the lock, the store, the authority, the agent, operator and monitor servers, the
-    monitor's command ledger and channel hub, and the link upkeep."""
+    monitor's command ledger and channel hub, the terminal followers, and the link upkeep."""
 
     def __init__(self, config: HostConfig, *, log: logging.Logger | None = None) -> None:
         self.config = config
@@ -180,9 +238,12 @@ class HostService:
         self._ledger: CommandLedger | None = None
         self._hub: ChannelHub | None = None
         self._monitor: MonitorServer | None = None
+        self._followers: list[TerminalFollower | RelayTerminalFollower] = []
         self._threads: list[threading.Thread] = []
         self._stopping = threading.Event()
         self._stopped = threading.Event()
+        # The links the upkeep reported down and has not leased since; each says
+        # hello again before its next lease (see _upkeep).
         self._reported_down: set[str] = set()
 
     @property
@@ -305,6 +366,20 @@ class HostService:
         # take anything; a restore of the store detected at the first hello applies 6.6's
         # restore rule.
         authority.resume_transitions()
+        # R3 sections 6.1 and 6.2: the launcher's terminals, seeded here from its hello (when
+        # the link has one) before anything is served, so that the first request is checked
+        # against them, then followed from its record, each page handed to the authority; and
+        # the relay's terminals, read by a follower of their own. Both read on their threads
+        # once the host is ready to serve.
+        follower = TerminalFollower(launcher, authority.terminal_page)
+        relay_follower = RelayTerminalFollower(relay)
+        self._followers = [follower, relay_follower]
+        if launcher.facts is not None:
+            try:
+                follower.poll()
+            except Exception:  # its thread seeds again; the failure is logged
+                self.log.exception("the launcher's terminals could not be seeded at start")
+        offsets = TerminalOffsets()
         self._agent = AgentServer(
             (config.agent_host, config.agent_port),
             authority,
@@ -313,26 +388,43 @@ class HostService:
             socket_timeout_seconds=config.socket_timeout_seconds,
             max_waiters=config.event_bounds.max_waiters,
         )
-        self._operator = OperatorServer(
-            config.socket_path,
-            authority,
-            log=self.log,
-            socket_timeout_seconds=config.socket_timeout_seconds,
-        )
         # R3 section 9: the command ledger settles what the previous epoch left before the
-        # monitor serves; the hub reads the store, the ledger and the sources.
+        # monitor serves, and takes the routes of the terminal commands and of the mode change
+        # before it starts; the hub reads the store, the ledger and the sources.
         ledger = CommandLedger(store)
         settled = ledger.settle_at_start()
+        routes = TerminalRoutes(
+            store,
+            launcher,
+            relay,
+            executor,
+            lambda: follower.snapshot,
+            lambda: relay_follower.snapshot,
+        )
+        for command, route in routes.routes().items():
+            ledger.register(command, route)
         sources = _MonitorSources(
             authority,
             store,
             {"launcher": launcher, "executor": executor, "relay": relay},
             config,
+            launcher_terminals=lambda: follower.snapshot,
+            relay_terminals=lambda: relay_follower.snapshot,
+            offsets=offsets,
         )
         hub = ChannelHub(store, ledger, sources, host_instance_id=epoch.host_instance_id)
         ledger.add_listener(hub.poke)
         self._ledger = ledger
         self._hub = hub
+        # R3 D9: the operator socket serves the mode; R3 section 6.1: the monitor forwards
+        # each terminal's reads to its owner.
+        self._operator = OperatorServer(
+            config.socket_path,
+            authority,
+            log=self.log,
+            socket_timeout_seconds=config.socket_timeout_seconds,
+            modes=ExecutionModes(store, ledger, lambda: follower.snapshot, hub.terminal),
+        )
         self._monitor = MonitorServer(
             (config.monitor_host, config.monitor_port),
             key=monitor_key.key,
@@ -344,6 +436,14 @@ class HostService:
             log=self.log,
             max_request_bytes=config.max_request_bytes,
             socket_timeout_seconds=config.socket_timeout_seconds,
+            terminal_reads=ForwardedTerminalReads(
+                launcher,
+                relay,
+                lambda: follower.snapshot,
+                lambda: relay_follower.snapshot,
+                hub.terminal,
+                offsets,
+            ),
         )
         with store.transaction():
             store.record(
@@ -360,8 +460,11 @@ class HostService:
                     "monitor_commands_settled": settled,
                 },
             )
-        # The hub computes every section once, so that the first read finds the current
-        # state; the ledger starts a sender per endpoint a registered kind is applied at.
+        # The terminal followers read on their threads from now on; the hub computes every
+        # section once, so that the first read finds the current state; the ledger starts a
+        # sender per endpoint a registered kind is applied at.
+        for reader in self._followers:
+            reader.start()
         hub.start()
         ledger.start()
         for name, target in (
@@ -457,6 +560,10 @@ class HostService:
         # its wait, its answer unused.
         for stream in self._streams:
             stream.stop()
+        # Each terminal follower ends once its read in flight is done, before the authority
+        # and the store close.
+        for reader in self._followers:
+            reader.stop()
         # A waiting monitor read ends now, and a later one does not wait (R3 section 9).
         if self._hub is not None:
             self._hub.stop()
@@ -481,7 +588,10 @@ class HostService:
         self._stopped.set()
 
     def _close(self) -> None:
-        # The hub and the ledger stop before the store closes; a second stop does nothing.
+        # The terminal followers, the hub and the ledger stop before the store closes; a second
+        # stop does nothing.
+        for reader in self._followers:
+            reader.stop()
         if self._hub is not None:
             self._hub.stop()
         if self._ledger is not None:
@@ -517,9 +627,15 @@ class HostService:
                 self.log.exception("link upkeep failed")
 
     def _upkeep(self) -> None:
-        """One round: each link's hello (when it has none or the component restarted) and its
-        lease; then the attestation consumptions the relay has not acknowledged, and, when the
-        launcher link (re)connected, the open engagement's worker skill (R2 section 7.2)."""
+        """One round: each link's hello (when it has none, or its component may have
+        restarted) and its lease; then the attestation consumptions the relay has not
+        acknowledged, and, when the launcher link (re)connected, the open engagement's worker
+        skill (R2 section 7.2).
+
+        A component that restarted refuses the lease that names its earlier epoch, and the
+        link is reported down. Such a link says hello before its next lease even if it is up
+        by then: every answer keeps a link up, and the terminal followers read each second
+        (R3 section 6.1), so without the hello each lease would name the earlier epoch again."""
         authority = self._authority
         if authority is None:
             return
@@ -527,7 +643,7 @@ class HostService:
         launcher_connected = False
         for link in self._links:
             try:
-                connecting = link.facts is None or not link.up
+                connecting = link.facts is None or not link.up or link.name in self._reported_down
                 if connecting:
                     link.hello()
                 link.lease(epoch.value, epoch.host_instance_id)
@@ -580,6 +696,12 @@ class HostService:
                 authority.send_cancellations()
             except Exception:  # the sweep keeps running; each failure is logged
                 self.log.exception("the executor grants' reconciliation or cancellation failed")
+            # R3 section 6.2: the executor's process dispatches whose terminals ended, and those
+            # a seed of the launcher's terminals found open, are closed.
+            try:
+                authority.close_processes()
+            except Exception:  # the sweep keeps running; each failure is logged
+                self.log.exception("the closing of the executor's process dispatches failed")
             # R2 section 6.6 (D20): a passive checkpoint of the store, then its measurement;
             # below the free-space floor, the processes holding the store open are named.
             if time.monotonic() >= checkpoint_due:
