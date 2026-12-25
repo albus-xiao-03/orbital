@@ -28,9 +28,16 @@ first item waiting, however large); a read waits up to its ``wait`` for an item,
 :meth:`ChannelHub.stop` ends every wait.
 
 Phase 1 serves the ``status`` and ``events`` channels; the snapshot's selection, bindings (the
-deadlines of open tasks), versions and commands are available, and every other part is
-unavailable with ``not_offered`` until the phase that builds it. A part whose section was never
-computed is unavailable with the reason of its last failure: ``storage_unavailable``, or
+deadlines of open tasks), versions and commands are available. Phase 2 adds the ``terminal``
+section and the snapshot's terminals when the hub's sources also give the terminals
+(:class:`TerminalSources`): per agent, the live terminal and the last ended one, Claude's from
+the launcher's view (:func:`claude_terminals`) and Codex's from the relay's
+(:func:`codex_terminals`). Terminal items are removable, as bindings are, so a terminal that
+leaves the source is removed with a ``None`` item. What decides whether a terminal changed
+leaves out its offsets, so its output never floods the ring; the snapshot carries the offsets
+of its own pass. Every other part, and the terminals without that source, is unavailable with
+``not_offered`` until the phase that builds it. A part whose section was never computed is
+unavailable with the reason of its last failure: ``storage_unavailable``, or
 ``source_failed``.
 """
 
@@ -44,19 +51,23 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Final, Protocol, cast, runtime_checkable
 
+from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.event_kind import EventKind
+from orbital_core.bridges.models.execution_mode import ExecutionMode
 from orbital_core.bridges.models.task_event import TaskEvent
 from orbital_core.bridges.models.task_record import TaskRecord
-from orbital_core.bridges.models.utils import utc_now
+from orbital_core.bridges.models.utils import check_uuid, utc_now
 from orbital_core.bridges.utils import encode_json
-from orbital_core.host.authority_store import AuthorityStore, StorageUnavailableError
+from orbital_core.host.authority_store import AuthorityStore, StorageUnavailableError, TurnRow
+from orbital_core.host.codex_link import LaunchState, RelayTerminal, RelayTerminals
 from orbital_core.host.command_ledger import CommandLedger
 from orbital_core.host.event_log import _stored_event, settle_reason
+from orbital_core.host.launcher_link import LauncherTerminal, LauncherTerminals
 from orbital_core.host.messages.channel_page import (
     MAX_BYTES,
     MAX_ITEMS,
@@ -68,7 +79,8 @@ from orbital_core.host.messages.channel_page import (
     check_cursor,
     status_id,
 )
-from orbital_core.host.messages.hello import Versions
+from orbital_core.host.messages.command_request import CommandName
+from orbital_core.host.messages.hello import Agent, Versions
 from orbital_core.host.messages.selection_view import SelectionView
 from orbital_core.host.messages.snapshot import (
     NOT_OFFERED,
@@ -79,6 +91,17 @@ from orbital_core.host.messages.snapshot import (
     SnapshotCursors,
 )
 from orbital_core.host.messages.task_binding_view import TaskBindingView
+from orbital_core.host.messages.terminal_state import (
+    Offers,
+    TerminalRole,
+    TerminalState,
+    TerminalStatus,
+    Writer,
+)
+from orbital_core.host.messages.terminal_state import WriterOwner as ShownOwner
+from orbital_core.host.turn_evidence import LIVE
+from orbital_core.terminals.terminal_status import RunState
+from orbital_core.terminals.writer_state import WriterOwner, WriterState
 
 LOG = logging.getLogger(__name__)
 
@@ -100,14 +123,41 @@ STORAGE_UNAVAILABLE = "storage_unavailable"
 SOURCE_FAILED = "source_failed"
 """A part's reason when its section failed for any other reason (logged)."""
 
+START_FAILED: Final = "start_failed"
+"""A Claude terminal's reason, its status ``unavailable``, when its start failed."""
+
+STOPPED: Final = "stopped"
+"""A Codex terminal's reason once the relay ended its launch."""
+
+PROBE_WRITER: Final = "probe"
+"""The relay's writer while the probe holds the Codex terminal's handoff."""
+
+OFFSETS_KEPT: Final = 16
+"""How many terminals :class:`TerminalOffsets` keeps the offsets of, those noted most recently
+(each agent shows two)."""
+
 _CURSOR_KEYS = frozenset({"channel", "instance", "position"})
 _SECTIONS = (StatusKind.SELECTION, StatusKind.BINDING, StatusKind.VERSIONS, StatusKind.COMMAND)
+_TERMINAL_SECTIONS = (
+    StatusKind.SELECTION,
+    StatusKind.TERMINAL,
+    StatusKind.BINDING,
+    StatusKind.VERSIONS,
+    StatusKind.COMMAND,
+)
 _PART_KINDS = {
     "selection": StatusKind.SELECTION,
+    "terminals": StatusKind.TERMINAL,
     "bindings": StatusKind.BINDING,
     "versions": StatusKind.VERSIONS,
     "commands": StatusKind.COMMAND,
 }
+# The parts that are tuples of objects; each other part is one object.
+_LISTS = frozenset({StatusKind.TERMINAL, StatusKind.BINDING, StatusKind.COMMAND})
+# The sections whose objects are removed with a ``None`` item once their source drops them.
+_REMOVABLE = frozenset({StatusKind.TERMINAL, StatusKind.BINDING})
+_OFFSET_KEYS = ("earliest_offset", "next_offset")
+_LIVE_TURNS: Final = frozenset(state.value for state in LIVE)
 _Key = tuple[StatusKind, str | None]
 
 
@@ -126,6 +176,27 @@ class HubSources(Protocol):
     def versions(self) -> Versions:
         """The versions of the host and of the components it talks to."""
         ...
+
+
+@runtime_checkable
+class TerminalSources(HubSources, Protocol):
+    """Sources that also give the terminals: with them the hub serves the ``terminal`` section
+    and the snapshot's terminals (plan R3 sections 6.1 and 9.2)."""
+
+    def terminals(self) -> tuple[TerminalState, ...]:
+        """Each agent's live terminal and its last ended one, as the host shows them now
+        (:func:`claude_terminals` and :func:`codex_terminals`)."""
+        ...
+
+
+class _LinkState(Protocol):
+    """What :func:`link_lost` reads of a component link."""
+
+    @property
+    def up(self) -> bool: ...
+
+    @property
+    def facts(self) -> object: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +269,253 @@ def binding_view(task: TaskRecord) -> TaskBindingView:
     )
 
 
+class TerminalOffsets:
+    """The highest output offsets the host has seen for each terminal, from the output and
+    screen reads it forwards. The launcher's terminal facts carry no offsets, so Claude's
+    terminals take theirs from here. Each offset only moves forward, so it is never ahead of
+    the terminal's owner, and only the :data:`OFFSETS_KEPT` terminals noted most recently are
+    kept. Safe from any thread."""
+
+    def __init__(self, kept: int = OFFSETS_KEPT) -> None:
+        if isinstance(kept, bool) or not isinstance(kept, int) or kept < 1:
+            raise ValueError("kept must be a positive integer")
+        self._kept = kept
+        self._lock = threading.Lock()
+        # Each terminal's earliest and next offsets, the terminal noted least recently first.
+        self._offsets: dict[str, tuple[int, int]] = {}
+
+    def note(self, terminal_id: str, *, next_offset: int, earliest_offset: int = 0) -> None:
+        """Move *terminal_id*'s offsets forward to these, each only forward: a chunk's
+        ``earliest_offset`` and ``next_offset``, or a screen's offset as *next_offset*.
+        ``ValueError`` for an id that is not a canonical UUID, an offset below 0, or an
+        earliest offset after the next one."""
+        check_uuid(terminal_id, "terminal_id")
+        for name, value in (("earliest_offset", earliest_offset), ("next_offset", next_offset)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be an integer of at least 0")
+        if earliest_offset > next_offset:
+            raise ValueError("earliest_offset must not be after next_offset")
+        with self._lock:
+            earliest, last = self._offsets.pop(terminal_id, (0, 0))
+            self._offsets[terminal_id] = (max(earliest, earliest_offset), max(last, next_offset))
+            while len(self._offsets) > self._kept:
+                del self._offsets[next(iter(self._offsets))]
+
+    def offsets(self, terminal_id: str) -> tuple[int, int]:
+        """*terminal_id*'s earliest and next offsets as noted; 0 and 0 before any note."""
+        with self._lock:
+            return self._offsets.get(terminal_id, (0, 0))
+
+
+def link_lost(link: _LinkState) -> bool:
+    """Whether the host has lost its link to a terminal's owner: the link is down (no answer
+    for 10 s, a failed exchange, an integrity failure) or has had no hello."""
+    return not link.up or link.facts is None
+
+
+def claude_terminals(
+    view: LauncherTerminals | None,
+    *,
+    lost: bool,
+    selection: SelectionView,
+    turns_of: Callable[[str], Sequence[TurnRow]],
+    offsets: TerminalOffsets,
+) -> tuple[TerminalState, ...]:
+    """Claude's terminals as the host shows them (plan R3 sections 6.1 and 6.2): the
+    launcher view's live terminal, then its last ended one; none before the view's first read.
+
+    Each is labelled ``Claude PTY`` and the first eight characters of its id, speaks for its
+    session under the open engagement's execution mode (``None`` without an engagement), and
+    is ``selected`` while its run is not over and its session is the selected one. Its status
+    follows its run: ``starting``; while it runs, ``off_selection`` when it speaks for another
+    session than the selected one, else ``turn_running`` while a turn is live on it, else
+    ``not_ready``, as nothing establishes readiness yet; ``ended`` once its process exited,
+    with the launcher's reason when the launcher ended it; ``unavailable``, with reason
+    ``start_failed``, when its start failed. *turns_of* gives a terminal's most recent turns,
+    the most recently opened first; while it runs, the newest live one that names a task gives
+    its ``task_id``. While the link is lost (*lost*) each terminal keeps its last state, with
+    status ``connection_lost`` and reason ``launcher_unreachable``. Its offsets are those the
+    host's forwarded reads saw (*offsets*), as the launcher's facts carry none.
+
+    The current terminal (the live one, else the last ended one) carries the offers:
+    ``terminal.input`` and ``terminal.resize`` while it runs (so it has the process its fence
+    names) and its writer is ``human``; ``terminal.restart`` in interactive mode;
+    ``engagement.set_mode`` while an engagement is open. An ended terminal beside a live one
+    offers nothing.
+    """
+    if view is None:
+        return ()
+    engagement = selection.engagement
+    mode = None if engagement is None else engagement.execution_mode
+    pointer = selection.selection
+    selected = None if pointer is None else pointer.claude_session_id
+    current = view.live if view.live is not None else view.last_ended
+    return tuple(
+        _claude_state(
+            terminal,
+            current=terminal is current,
+            lost=lost,
+            selected=selected,
+            mode=mode,
+            turns_of=turns_of,
+            offsets=offsets,
+        )
+        for terminal in (view.live, view.last_ended)
+        if terminal is not None
+    )
+
+
+def _claude_state(
+    terminal: LauncherTerminal,
+    *,
+    current: bool,
+    lost: bool,
+    selected: str | None,
+    mode: ExecutionMode | None,
+    turns_of: Callable[[str], Sequence[TurnRow]],
+    offsets: TerminalOffsets,
+) -> TerminalState:
+    """One Claude terminal's state (see :func:`claude_terminals`)."""
+    run = terminal.run
+    running = run.state is RunState.RUNNING
+    live = (
+        [turn for turn in turns_of(terminal.terminal_id) if turn.state in _LIVE_TURNS]
+        if running
+        else []
+    )
+    status: TerminalStatus
+    reason: str | None = None
+    if lost:
+        status, reason = TerminalStatus.CONNECTION_LOST, ErrorCode.LAUNCHER_UNREACHABLE.value
+    elif run.state is RunState.STARTING:
+        status = TerminalStatus.STARTING
+    elif running:
+        if terminal.claude_session_id != selected:
+            status = TerminalStatus.OFF_SELECTION
+        elif live:
+            status = TerminalStatus.TURN_RUNNING
+        else:
+            status = TerminalStatus.NOT_READY
+    elif run.state is RunState.START_FAILED:
+        status, reason = TerminalStatus.UNAVAILABLE, START_FAILED
+    else:
+        status = TerminalStatus.ENDED
+        reason = None if run.reason is None else run.reason.value
+    commands: list[CommandName] = []
+    if current:
+        if running and terminal.writer.owner is WriterOwner.HUMAN:
+            commands += [CommandName.TERMINAL_INPUT, CommandName.TERMINAL_RESIZE]
+        if mode is ExecutionMode.INTERACTIVE:
+            commands.append(CommandName.TERMINAL_RESTART)
+        if mode is not None:
+            commands.append(CommandName.ENGAGEMENT_SET_MODE)
+    selected_here = not terminal.over and terminal.claude_session_id == selected
+    earliest, next_offset = offsets.offsets(terminal.terminal_id)
+    return TerminalState(
+        terminal_id=terminal.terminal_id,
+        label=f"Claude PTY {terminal.terminal_id[:8]}",
+        agent=Agent.CLAUDE,
+        sandbox=None,
+        process=terminal.process,
+        claude_session_id=terminal.claude_session_id,
+        codex_thread_id=None,
+        writer=_writer(terminal.writer),
+        control_generation=None,
+        task_id=next((turn.task_id for turn in live if turn.task_id is not None), None),
+        mode=mode,
+        status=status,
+        reason=reason,
+        role=TerminalRole.SELECTED if selected_here else TerminalRole.NONE,
+        transition_id=None,
+        switch_note=None,
+        exits=None,
+        holding=(),
+        release_qualified=None,
+        rows=terminal.rows,
+        cols=terminal.cols,
+        earliest_offset=earliest,
+        next_offset=next_offset,
+        offers=Offers(tuple(commands), None),
+    )
+
+
+def codex_terminals(view: RelayTerminals | None, *, lost: bool) -> tuple[TerminalState, ...]:
+    """The Codex terminal as the host shows it (plan R3 section 6.1): the relay's current
+    launch, then, while the current one runs, the one before it; none before the view's
+    first read. Each launch is a terminal of its own, labelled ``Codex TUI`` and its number,
+    with no process incarnation, session, task or mode; only the current launch runs.
+
+    Its status: ``detached`` for the current launch while the probe holds the handoff;
+    ``ready`` while it runs, or ``not_ready`` until the relay is connected to the app-server;
+    once it ended, ``no_process`` for the current launch while the relay starts an ended TUI
+    again, else ``ended``, with reason ``stopped`` when the relay ended it. While the link is
+    lost (*lost*) each launch keeps its last state, with status ``connection_lost`` and reason
+    ``relay_unreachable``. Its offsets are the relay's. ``terminal.input`` and
+    ``terminal.resize``, which carry no fence, are offered while it runs and its writer is
+    ``human``.
+    """
+    if view is None or not view.terminals:
+        return ()
+    current = view.terminals[0]
+    shown = [current]
+    if current.running:
+        shown += [launch for launch in view.terminals[1:] if not launch.running]
+    return tuple(
+        _codex_state(launch, view, current=launch is current, lost=lost) for launch in shown
+    )
+
+
+def _codex_state(
+    launch: RelayTerminal, view: RelayTerminals, *, current: bool, lost: bool
+) -> TerminalState:
+    """One launch's state (see :func:`codex_terminals`)."""
+    status: TerminalStatus
+    reason: str | None = None
+    if lost:
+        status, reason = TerminalStatus.CONNECTION_LOST, ErrorCode.RELAY_UNREACHABLE.value
+    elif current and view.writer == PROBE_WRITER:
+        status = TerminalStatus.DETACHED
+    elif launch.running:
+        status = TerminalStatus.READY if view.app_server_connected else TerminalStatus.NOT_READY
+    else:
+        status = TerminalStatus.NO_PROCESS if current and view.restarts else TerminalStatus.ENDED
+        reason = STOPPED if launch.state is LaunchState.STOPPED else None
+    commands: tuple[CommandName, ...] = ()
+    if launch.running and launch.writer.owner is WriterOwner.HUMAN:
+        commands = (CommandName.TERMINAL_INPUT, CommandName.TERMINAL_RESIZE)
+    return TerminalState(
+        terminal_id=launch.terminal_id,
+        label=f"Codex TUI {launch.launch}",
+        agent=Agent.CODEX,
+        sandbox=None,
+        process=None,
+        claude_session_id=None,
+        codex_thread_id=None,
+        writer=_writer(launch.writer),
+        control_generation=None,
+        task_id=None,
+        mode=None,
+        status=status,
+        reason=reason,
+        role=TerminalRole.NONE,
+        transition_id=None,
+        switch_note=None,
+        exits=None,
+        holding=(),
+        release_qualified=None,
+        rows=launch.rows,
+        cols=launch.cols,
+        earliest_offset=launch.earliest_offset,
+        next_offset=launch.next_offset,
+        offers=Offers(commands, None),
+    )
+
+
+def _writer(state: WriterState) -> Writer:
+    """A writer record as the host publishes it, from its owner's."""
+    return Writer(ShownOwner(state.owner.value), state.generation, state.label, state.since)
+
+
 @dataclass(frozen=True, slots=True)
 class _Entry:
     position: int
@@ -237,6 +555,7 @@ class ChannelHub:
         self._store = store
         self._ledger = ledger
         self._sources = sources
+        self._sections = _TERMINAL_SECTIONS if isinstance(sources, TerminalSources) else _SECTIONS
         self._instance = host_instance_id
         self._clock = clock
         self._monotonic = monotonic
@@ -337,9 +656,7 @@ class ChannelHub:
             if kind not in order:
                 continue
             objects = tuple(published[(kind, key)][1] for key in order[kind])
-            values[name] = (
-                objects if kind in {StatusKind.BINDING, StatusKind.COMMAND} else (objects[0])
-            )
+            values[name] = objects if kind in _LISTS else objects[0]
         parts = {
             name: (
                 PartStatus(PartState.AVAILABLE, None)
@@ -358,7 +675,7 @@ class ChannelHub:
             cursors=SnapshotCursors(status=status, events=events, codex=None),
             parts=parts,
             selection=values.get("selection"),
-            terminals=None,
+            terminals=values.get("terminals"),
             bindings=values.get("bindings"),
             codex=None,
             usage=None,
@@ -368,6 +685,15 @@ class ChannelHub:
             versions=values.get("versions"),
             commands=values.get("commands"),
         )
+
+    def terminal(self, terminal_id: str) -> TerminalState | None:
+        """The terminal *terminal_id* as the hub last published it, with the offsets of that
+        pass, or ``None`` when the hub holds no such terminal: the status a terminal read
+        answers with (plan R3 section 9.2)."""
+        with self._condition:
+            found = self._published.get((StatusKind.TERMINAL, terminal_id))
+        value = None if found is None else found[1]
+        return value if isinstance(value, TerminalState) else None
 
     def _page(self, channel: Channel, text: str | None, cursor: Cursor | None) -> ChannelPage:
         foreign = cursor is not None and cursor.instance != self._instance
@@ -471,7 +797,7 @@ class ChannelHub:
             changed = frozenset(self._changed_commands)
         staged: list[_Section] = []
         failures: dict[StatusKind, str] = {}
-        for kind in _SECTIONS:
+        for kind in self._sections:
             try:
                 staged.append(self._section(kind, changed))
             except StorageUnavailableError as exc:
@@ -510,14 +836,18 @@ class ChannelHub:
 
     def _section(self, kind: StatusKind, changed: frozenset[str]) -> _Section:
         """*kind*'s share of a pass, against what the hub has published; raises whatever its
-        source raises. A binding gone is removed with a ``None`` item. A command is published
-        when it changed, listed or not (*changed* names those the ledger reported); the hub
-        keeps the listed ones, and forgets one that leaves the listing without an item, its
-        final state having been published."""
-        removable = kind is StatusKind.BINDING
+        source raises. A binding or a terminal gone is removed with a ``None`` item, and a
+        terminal the source lists twice keeps its first state. A command is published when it
+        changed, listed or not (*changed* names those the ledger reported); the hub keeps the
+        listed ones, and forgets one that leaves the listing without an item, its final state
+        having been published."""
+        removable = kind in _REMOVABLE
         extra: list[StatusValue] = []
         if kind is StatusKind.SELECTION:
             listed: list[StatusValue] = [self._sources.selection()]
+        elif kind is StatusKind.TERMINAL:
+            # Listed only for sources that give the terminals (see __init__).
+            listed = _distinct(cast(TerminalSources, self._sources).terminals())
         elif kind is StatusKind.BINDING:
             listed = [*self._sources.bindings()]
         elif kind is StatusKind.VERSIONS:
@@ -553,11 +883,30 @@ class ChannelHub:
         return _Section(kind, tuple(items), publish, forget, tuple(order))
 
 
+def _distinct(terminals: Iterable[TerminalState]) -> list[StatusValue]:
+    """*terminals* with each id once, the first state listed kept: the two owners choose
+    their ids apart, so a repeat is logged."""
+    kept: dict[str, TerminalState] = {}
+    for terminal in terminals:
+        if terminal.terminal_id in kept:
+            LOG.warning(
+                "the terminals source lists %s twice; its first state is kept",
+                terminal.terminal_id,
+            )
+            continue
+        kept[terminal.terminal_id] = terminal
+    return list(kept.values())
+
+
 def _digest(value: StatusValue) -> str:
     """What decides whether an object changed: its wire form, without the selection's
-    ``as_of``, the time it was read, which is new at every read."""
+    ``as_of``, the time it was read, which is new at every read, or a terminal's offsets,
+    which move with its output (the snapshot carries them)."""
     document = value.to_dict()
     if isinstance(value, SelectionView):
         document.pop("as_of", None)
+    elif isinstance(value, TerminalState):
+        for key in _OFFSET_KEYS:
+            document.pop(key, None)
     text = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(text.encode("ascii")).hexdigest()
