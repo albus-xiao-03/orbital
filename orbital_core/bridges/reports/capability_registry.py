@@ -48,9 +48,10 @@ Each report on the worker socket is judged in this order; the methods name the s
    which only an ``open`` window gives (else
    ``capability_expired``, counted late); then the report is validated: its kind and
    payload (``400``), its size (``413``), the credentials it may not carry (``400
-   payload_contains_credential``: the executor key, a capability not yet closed, a live
-   dispatch's exec or exec control token; R2 section 6.6), the rate, the quotas and the
-   control reserve's part (``429``);
+   payload_contains_credential``: the executor key, a capability not yet closed, an
+   interactive process's credential while held, a live dispatch's exec or exec control
+   token; R2 section 6.6, R3 section 6.2), the rate, the quotas and the control reserve's
+   part (``429``);
 8. stored: one transaction writes the outbox row and the counters (``202``); the ticket
    is checked again before it commits.
 
@@ -92,6 +93,15 @@ limit less the progress share and each live reservation's reserve
 in the transaction that issues the capability, so a bound reservation always has a window
 whose final notice ends its stream; once the host's control cursor has passed that notice's
 sequence, the reservation is released (:meth:`CapabilityRegistry.release_delivered`).
+
+Interactive processes (R3 section 6.2): each process dispatch has one worker credential,
+issued at ``open_process`` (:meth:`CapabilityRegistry.issue_process`) and closed at
+``close_process`` (:meth:`CapabilityRegistry.close_process`), or at the next startup when an
+earlier executor process left it open (:meth:`CapabilityRegistry.startup_processes`): its
+token died with that process. Like a capability, it is stored as its SHA-256 only
+(``process_capabilities``); its token lives in this process's memory while the credential is
+held, and no report or reply may carry it. It opens no reporting window: a report bearing it
+names no capability (``401 capability_invalid``).
 """
 
 from __future__ import annotations
@@ -210,7 +220,8 @@ class CapabilityState(StrEnum):
 
 
 class CloseReason(StrEnum):
-    """Why a window closed; the final notice names it."""
+    """Why a window closed; the final notice names it. An interactive process's credential
+    closes ``closed`` (at ``close_process``) or ``executor_restarted``."""
 
     ROOT_ENDED = "root_ended"
     DEADLINE = "deadline"
@@ -255,6 +266,17 @@ class Ticket:
 
     capability: Capability
     state: _TicketState = _TicketState.LIVE
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessCredential:
+    """An interactive process dispatch's worker credential in this process (R3 section 6.2),
+    held from its issue to its close, and only by the process that issued it. The record
+    keeps its SHA-256 alone, and the token is left out of the representation."""
+
+    dispatch_id: str
+    digest: str
+    token: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,6 +425,21 @@ def _document(
     }
 
 
+def _process_document(
+    dispatch_id: str, opened_at: datetime, instance_id: str, epoch: str
+) -> dict[str, Any]:
+    """An interactive process's credential's document (R3 section 6.2): its dispatch, the time
+    of its issue, and the executor's store identity and epoch then; ``closed`` says when and
+    why it closed. No token."""
+    return {
+        "dispatch_id": dispatch_id,
+        "opened_at": format_time(opened_at),
+        "instance_id": instance_id,
+        "epoch": epoch,
+        "closed": None,
+    }
+
+
 def _same_content(stored: StoredReport, request: ReportRequest) -> bool:
     """Whether *request* is an identical retry of what is stored (section 6.1's digest)."""
     try:
@@ -416,12 +453,13 @@ def _same_content(stored: StoredReport, request: ReportRequest) -> bool:
 
 class CapabilityRegistry:
     """Capabilities, windows and admission over a :class:`ReportOutbox`, and the replies and
-    capacity reservations beside it. *instance_id* and *epoch* are the executor's store
-    identity and epoch, which each capability records at issue. *key_texts* (the executor
-    key's) and *token_digests* (the live dispatches' exec and exec control token digests)
-    are, with the capabilities not yet closed, the credentials no report may carry
-    (:meth:`_credential_guard`). Thread-safe; call :meth:`startup` once before serving,
-    then :meth:`start` the drain thread."""
+    capacity reservations beside it, and the interactive processes' credentials (R3 section
+    6.2). *instance_id* and *epoch* are the executor's store identity and epoch, which each
+    capability and credential records at issue. *key_texts* (the executor key's) and
+    *token_digests* (the live dispatches' exec and exec control token digests) are, with the
+    capabilities not yet closed and the process credentials held, the credentials no report
+    may carry (:meth:`_credential_guard`). Thread-safe; call :meth:`startup` and then
+    :meth:`startup_processes` once before serving, then :meth:`start` the drain thread."""
 
     def __init__(
         self,
@@ -458,6 +496,7 @@ class CapabilityRegistry:
         self._by_dispatch: dict[str, Capability] = {}
         self._by_digest: dict[str, Capability] = {}
         self._closing: dict[str, Capability] = {}
+        self._processes: dict[str, ProcessCredential] = {}
         self._thread: threading.Thread | None = None
         self._stopping = False
 
@@ -474,6 +513,23 @@ class CapabilityRegistry:
             document = decode_canonical_json(str(text).encode("utf-8"), "a capability")
             self._finalize(str(dispatch_id), document, 0, CloseReason.EXECUTOR_RESTARTED, closed_at)
         return len(rows)
+
+    def startup_processes(self) -> list[str]:
+        """Close every interactive process's credential an earlier executor process left open
+        (R3 section 6.2): its token died with that process. Call it right after
+        :meth:`startup`. Returns the dispatches whose credential it closed, in the order they
+        were issued."""
+        with self._issuing:
+            rows = self._store.query(
+                "SELECT dispatch_id, document FROM process_capabilities WHERE state = 'open' "
+                "ORDER BY rowid"
+            )
+            closed_at = self._now()
+            for dispatch_id, text in rows:
+                self._close_process(
+                    str(dispatch_id), text, CloseReason.EXECUTOR_RESTARTED, closed_at
+                )
+            return [str(dispatch_id) for dispatch_id, _ in rows]
 
     def start(self) -> None:
         with self._lock:
@@ -643,6 +699,78 @@ class CapabilityRegistry:
             "refused_late": document["refused_late"],
             "final": document["final"],
         }
+
+    # --- interactive processes (R3 section 6.2) ---------------------------------------
+
+    def issue_process(self, dispatch_id: str) -> bool:
+        """The interactive process dispatch's worker credential, issued and its SHA-256
+        persisted on first call, before ``open_process`` is receipted; the token is kept in
+        this process's memory alone. Returns whether this process holds it after the call:
+        ``False`` when the record has one this process does not hold (closed at
+        ``close_process`` or at startup), since a dispatch's credential is never issued twice.
+        :class:`ReportStoreError` when it cannot be stored: then nothing is held, and the
+        command's copy issues it."""
+        with self._issuing:
+            with self._lock:
+                if dispatch_id in self._processes:
+                    return True
+            if self._store.query_one(
+                "SELECT 1 FROM process_capabilities WHERE dispatch_id = ?", (dispatch_id,)
+            ):
+                return False
+            token, digest = new_capability()
+            opened_at = self._now()
+            at = format_time(opened_at)
+            with self._store.transaction():
+                self._store.execute(
+                    "INSERT INTO process_capabilities (dispatch_id, token_sha256, state, "
+                    "created_at, updated_at, document) VALUES (?, ?, 'open', ?, ?, ?)",
+                    (
+                        dispatch_id,
+                        digest,
+                        at,
+                        at,
+                        self._text(
+                            _process_document(
+                                dispatch_id, opened_at, self._instance_id, self._epoch
+                            )
+                        ),
+                    ),
+                )
+            with self._lock:
+                self._processes[dispatch_id] = ProcessCredential(dispatch_id, digest, token)
+            return True
+
+    def close_process(self, dispatch_id: str) -> bool:
+        """Close the interactive process dispatch's credential: its row ``closed``, then its
+        token forgotten. Returns whether this call closed it: ``False`` when it is closed
+        already or was never issued. :class:`ReportStoreError` when the row cannot be
+        written: then the credential is kept as it was, and the command's copy closes it."""
+        with self._issuing:
+            row = self._store.query_one(
+                "SELECT state, document FROM process_capabilities WHERE dispatch_id = ?",
+                (dispatch_id,),
+            )
+            if row is None or row[0] != "open":
+                return False
+            self._close_process(dispatch_id, row[1], CloseReason.CLOSED, self._now())
+            return True
+
+    def _close_process(
+        self, dispatch_id: str, text: object, reason: CloseReason, closed_at: datetime
+    ) -> None:
+        """Write the credential's row closed, when and why in its document, then forget its
+        token (this process holds none for a row an earlier process left open)."""
+        document = decode_canonical_json(str(text).encode("utf-8"), "a process credential")
+        document["closed"] = {"closed_at": format_time(closed_at), "reason": reason.value}
+        with self._store.transaction():
+            self._store.execute(
+                "UPDATE process_capabilities SET state = 'closed', updated_at = ?, document = ? "
+                "WHERE dispatch_id = ?",
+                (format_time(closed_at), self._text(document), dispatch_id),
+            )
+        with self._lock:
+            self._processes.pop(dispatch_id, None)
 
     # --- admission (steps 2 to 8 of the module's order) -------------------------------
 
@@ -821,15 +949,17 @@ class CapabilityRegistry:
     def _credential_guard(self) -> CredentialGuard:
         """The credentials this executor holds, which no report may carry (R2 sections 6.6
         and 13, K4): the executor key's text, every capability not yet closed (the reporting
-        task's own included) and the live dispatches' exec and exec control tokens, the last
-        two by the digests the record keeps. Raises :class:`ReportStoreError` when the live
-        tokens cannot be read."""
+        task's own included), every interactive process's credential this process holds (R3
+        section 6.2) and the live dispatches' exec and exec control tokens, the last two by
+        the digests the record keeps. Raises :class:`ReportStoreError` when the live tokens
+        cannot be read."""
         with self._lock:
             digests = [
                 capability.digest
                 for capability in self._by_dispatch.values()
                 if capability.state is not CapabilityState.CLOSED
             ]
+            digests.extend(credential.digest for credential in self._processes.values())
         if self._token_digests is not None:
             digests.extend(self._token_digests())
         return CredentialGuard(texts=self._key_texts, digests=digests)
@@ -997,8 +1127,9 @@ class CapabilityRegistry:
            later delivery, ``reply_redelivery_refused``, the event of that name written;
         2. another reply to the question stored: ``question_answered`` (one per question, D9);
         3. the body carrying a credential this executor holds (its key, a capability not yet
-           closed, a live dispatch's exec or exec control token; R2 section 6.6):
-           ``payload_contains_credential``, and nothing is written;
+           closed, an interactive process's credential while held, a live dispatch's exec or
+           exec control token; R2 section 6.6, R3 section 6.2): ``payload_contains_credential``,
+           and nothing is written;
         4. the task's newest capability not issued by this executor process: the store's
            history since the task's ``open_tools`` is not continuous (another store identity
            or epoch, or no capability), so its absence of a record proves nothing:
