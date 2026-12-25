@@ -6,13 +6,18 @@ the skill installations' read and the enrolment of an external worker installati
 events (the gateway's read, for you) and, with the executor link, each task's reporting stream
 (R2 section 7.1), and a reply's receipt, the gateway's read, which may wait up to 25 s (R2
 sections 6.3 and 7.1).
+
+R3 adds the engagement's execution mode (R3 D9): ``GET /v2/operator/mode`` shows it with the
+values a switch is fenced on, and ``POST /v2/operator/mode`` records a switch in the monitor's
+command ledger as the app's ``engagement.set_mode`` (:class:`ExecutionModes`), so the app's
+command list shows it too. A server built without the modes does not serve the path.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.event_page import (
@@ -41,6 +46,7 @@ from orbital_core.bridges.utils import (
     MAX_SIGNATURE_BYTES,
     OPERATOR_EXECUTOR_PATH,
     OPERATOR_LAUNCHER_PATH,
+    OPERATOR_MODE_PATH,
     OPERATOR_RELAY_PATH,
     OPERATOR_REQUESTS_PATH,
     OPERATOR_TRANSITIONS_PATH,
@@ -54,12 +60,17 @@ from orbital_core.bridges.utils import (
     decode_base64,
     path_segments,
 )
-from orbital_core.host.authority_store import StorageUnavailableError
+from orbital_core.host.authority_store import AuthorityStore, StorageUnavailableError
+from orbital_core.host.command_ledger import CommandLedger, CommandRefusedError
 from orbital_core.host.decision_verifier import MAX_DOCUMENT_BYTES
+from orbital_core.host.messages.command_request import CommandName, CommandRequest, SetModeArgs
 from orbital_core.host.session_authority import SessionAuthority
 from orbital_core.host.utils import AuthorityError, storage_refusal, unix_peer_uid
 
 if TYPE_CHECKING:
+    from orbital_core.host.launcher_link import LauncherTerminals
+    from orbital_core.host.messages.command_outcome import CommandOutcome
+    from orbital_core.host.messages.terminal_state import TerminalState
     from orbital_core.host.operator_server import OperatorServer
 
 MAX_PAGE = 500
@@ -67,6 +78,107 @@ MAX_PAGE = 500
 # independent instrument's evidence of an effect after it.
 TASK_DEADLINE = "deadline"
 TASK_INSTRUMENT_EVIDENCE = "instrument-evidence"
+
+MODE_KEYS: Final = (
+    "engagement_id",
+    "mode",
+    "claude_session_id",
+    "selection_revision",
+    "terminal_id",
+    "writer_generation",
+    "terminal",
+)
+"""The keys of ``GET /v2/operator/mode``'s document, in order."""
+_SWITCH_KEYS: Final = frozenset({"request_id", "args"})
+
+
+class ExecutionModes:
+    """The engagement's execution mode on the operator socket (R3 D9).
+
+    :meth:`document` shows the open engagement's mode with the values a switch is fenced on,
+    as the host checks them now (R3 section 6.2). :meth:`switch` records a switch in the
+    monitor's command ledger as the app's ``engagement.set_mode``, which checks those values
+    when it records the request: a switch from a state you were not shown is denied
+    ``stale_fence``. *launcher_terminals* gives the launcher's terminals as their follower last
+    read them, and *shown* a terminal's state as the hub last published it.
+    """
+
+    def __init__(
+        self,
+        store: AuthorityStore,
+        ledger: CommandLedger,
+        launcher_terminals: Callable[[], LauncherTerminals | None],
+        shown: Callable[[str], TerminalState | None],
+    ) -> None:
+        self._store = store
+        self._ledger = ledger
+        self._launcher_terminals = launcher_terminals
+        self._shown = shown
+
+    def document(self) -> dict[str, Any]:
+        """``GET /v2/operator/mode`` (:data:`MODE_KEYS`): the open engagement and its ``mode``;
+        the four other values a switch carries, as :class:`SetModeArgs` names them: the
+        selected session and the selection's revision, and the launcher's live terminal (else
+        the last one whose run was over) and its writer's generation, whether or not a session
+        is selected (a terminal can outlive the engagement it was started for, and a switch to
+        headless names it to end it); and that terminal's state as the hub shows it
+        (``terminal``). Each is ``None`` when there is none, and every one while no engagement
+        is open."""
+        store = self._store
+        with store.reading():
+            engagement = store.open_engagement()
+            if engagement is None:
+                return dict.fromkeys(MODE_KEYS)
+            engagement_id = engagement.engagement_id
+            mode = store.execution_mode(engagement_id)
+            selection = store.current_selection(engagement_id)
+        view = self._launcher_terminals()
+        current = None
+        if view is not None:
+            current = view.live if view.live is not None else view.last_ended
+        state = None if current is None else self._shown(current.terminal_id)
+        return {
+            "engagement_id": engagement_id,
+            "mode": mode.value,
+            "claude_session_id": None if selection is None else selection.session_id,
+            "selection_revision": None if selection is None else selection.revision,
+            "terminal_id": None if current is None else current.terminal_id,
+            "writer_generation": None if current is None else current.writer.generation,
+            "terminal": None if state is None else state.to_dict(),
+        }
+
+    def switch(self, body: Mapping[str, Any]) -> tuple[CommandOutcome, bool]:
+        """``POST /v2/operator/mode``: record ``engagement.set_mode`` from *body*, which holds
+        exactly ``request_id`` (a fresh lowercase UUID version 4, as every command's) and
+        ``args`` (the engagement, the mode and the four values you were shown, as
+        :meth:`document` gives them); its outcome, and whether this request created its row
+        (a copy, with the same request id and arguments, finds it). A body not in that form
+        is ``400 invalid_request``; a refusal that records nothing keeps the ledger's status,
+        code and reason (``409 request_id_conflict`` for a request id that names another
+        command)."""
+        if set(body) != _SWITCH_KEYS:
+            raise RequestError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "Invalid mode request: its keys must be exactly request_id and args.",
+            )
+        try:
+            command = CommandRequest(
+                request_id=body["request_id"],
+                command=CommandName.ENGAGEMENT_SET_MODE,
+                fence=None,
+                task_id=None,
+                args=SetModeArgs.from_dict(body["args"]),
+            )
+        except ValueError as exc:
+            raise RequestError(
+                400, ErrorCode.INVALID_REQUEST, f"Invalid mode request: {exc}."
+            ) from None
+        try:
+            return self._ledger.submit(command)
+        except CommandRefusedError as exc:
+            extra = None if exc.reason is None else {"reason": exc.reason}
+            raise RequestError(exc.status, exc.code, exc.message, extra=extra) from None
 
 
 class OperatorRequestHandler(JsonRequestHandler):
@@ -161,7 +273,22 @@ class OperatorRequestHandler(JsonRequestHandler):
                 200,
                 authority.apply_decision(raw, signature, only=DecisionOperation.CREDENTIAL_ROTATE),
             )
+        if path == OPERATOR_MODE_PATH:
+            return self._mode(request)
         return self._route_by_id(request)
+
+    def _mode(self, request: Request) -> Reply:
+        """R3 D9: ``GET`` shows the engagement's execution mode and ``POST`` records a switch,
+        answered with its command's outcome and ``created`` (``200``, as every route of this
+        socket: ``created`` tells a new request from a copy). Not served without the modes."""
+        modes = cast("OperatorServer", self.server).modes
+        if modes is None:
+            raise self.unknown_route(request)
+        self.require_method(request, "GET", "POST")
+        if request.method == "GET":
+            return Reply(200, modes.document())
+        outcome, created = modes.switch(request.json())
+        return Reply(200, {**outcome.to_dict(), "created": created})
 
     def _events(self, request: Request, task_id: str) -> dict[str, Any]:
         """R2 section 7.1: a page of the task's events after ``after``, waiting up to ``wait``
