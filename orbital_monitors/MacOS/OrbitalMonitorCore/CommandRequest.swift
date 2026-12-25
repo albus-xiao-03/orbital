@@ -14,11 +14,12 @@ public enum EngagementMode: String, Codable, CaseIterable, Sendable {
   case compatibility
 }
 
-/// The execution mode a task's capsule records.
+/// The execution mode a task's capsule records, and the engagement's mode.
 public enum ExecutionMode: String, Codable, CaseIterable, Sendable {
   /// The launcher's print mode, `claude -p` reading the brief from standard input; R2's only mode.
-  /// R3 adds `interactive`.
   case headless
+  /// One interactive Claude Code process for the selected session, in a terminal the launcher
+  /// owns (plan R3 D11). You switch the engagement to it and back (plan R3 D9).
   case interactive
 }
 
@@ -455,19 +456,42 @@ public struct DecideArgs: Codable, Hashable, Sendable {
 }
 
 /// `engagement.set_mode`: switch the engagement's execution mode (plan R3 D9).
+///
+/// Switching is a fenced action of yours (plan R3 6.2), but before a process exists its five fence
+/// values do not, so the arguments carry what you saw, as `terminal.restart` does: the selected
+/// session and the selection's revision (both `nil` when no session was shown), and the live
+/// terminal with its writer generation (both `nil` when none was shown). The two pairs are
+/// independent: a terminal can outlive the engagement whose session it was started for, so it is
+/// named whether or not a session is selected. The host refuses a pair set by half as an invalid
+/// request, and any difference from its own state as `denied: stale_fence`.
 public struct SetModeArgs: Codable, Hashable, Sendable {
   public let engagementID: String
   public let mode: ExecutionMode
+  @Nullable public var claudeSessionID: String?
+  @Nullable public var selectionRevision: Int?
+  @Nullable public var terminalID: String?
+  @Nullable public var writerGeneration: Int?
 
   /// Creates a value from its fields.
-  public init(engagementID: String, mode: ExecutionMode) {
+  public init(
+    engagementID: String, mode: ExecutionMode, claudeSessionID: String?, selectionRevision: Int?,
+    terminalID: String?, writerGeneration: Int?
+  ) {
     self.engagementID = engagementID
     self.mode = mode
+    self.claudeSessionID = claudeSessionID
+    self.selectionRevision = selectionRevision
+    self.terminalID = terminalID
+    self.writerGeneration = writerGeneration
   }
 
   enum CodingKeys: String, CodingKey {
     case engagementID = "engagement_id"
     case mode
+    case claudeSessionID = "claude_session_id"
+    case selectionRevision = "selection_revision"
+    case terminalID = "terminal_id"
+    case writerGeneration = "writer_generation"
   }
 }
 
