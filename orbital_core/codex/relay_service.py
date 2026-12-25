@@ -5,7 +5,9 @@ At start, in this order: its state directory (``0700``), its lock (a second rela
 state refuses to start, D8), non-dumpable (D18), its store bound to thread C, and a fresh
 epoch. What the relay's earlier life left open ends first: its pending server requests and its
 connections (``relay_restarted``), and its TUI's record. A TUI of that life still running (the
-same process: this boot, its pid with its start time) is ended, so the relay runs one TUI.
+same process: this boot, its pid with its start time) is ended, so the relay runs one TUI. The
+terminal commands that life left ``intended`` are settled ``application_unknown``, since how
+much of their input reached its TUI is not known (R3 6.10).
 Then Codex's app-server under a fresh capability token; the relay's own connection, resumed on
 thread C; the TUI proxy (``tui.sock``) and the approval guard, which first settles the answers
 a crash left ``intended`` (R3 6.10); the genuine TUI in the relay's PTY, through the proxy
@@ -30,12 +32,16 @@ the TUI's starts and ends, the connections) are kept in bounded feeds for ``/r1`
 long-polls, in memory only; the log holds ids, methods and verdicts, never text. An
 upkeep loop restarts the app-server if it exits, and then the TUI, and reconnects the relay's
 connection if it drops; each connection is a new incarnation. :meth:`RelayService.handoff`
-switches the writer (R3 7.3): ``probe`` stops the TUI, so only the structured path writes, and
-``tui`` starts it again with ``resume C``; requests pending on the relay's own connection stay
-on the board. ``/r1/`` serves
+switches the writer (R3 7.3): ``probe`` stops the TUI, so only the structured path writes and
+no one is its terminal's writer from then on, and ``tui`` starts it again with ``resume C``;
+requests pending on the relay's own connection stay on the board. ``/r1/`` serves
 the structured path (``relay_request_handler``): the status, the feeds' long-polls, the pending
 set, answers through the guard, the allow-listed calls through ``thread_attachment`` (each turn
-and interrupt once), outcome queries, the handoff, and in probe mode the raw answer.
+and interrupt once), outcome queries, the handoff, and in probe mode the raw answer. It serves
+the TUI as a terminal too (R3 6.1, 6.6): each launch is one, with its facts, its output from an
+offset and its screen; the host's input and resizes go in only through the TUI's arbiter
+(``RelayTui``), each command one at a time, applied once per request id and recorded with its
+outcome, a refusal too, so the outcome query answers it.
 :meth:`RelayService.stop` stops ``/r1/`` taking requests, ends the TUI, closes the attach socket,
 the proxy and the relay's connection, stops the app-server (each end recorded), then closes
 the store and releases the lock.
@@ -44,6 +50,7 @@ the store and releases the lock.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -56,7 +63,8 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -64,8 +72,14 @@ from orbital_core.bridges.auth.message_authenticator import MessageAuthenticator
 from orbital_core.bridges.auth.nonce_cache import NonceCache
 from orbital_core.bridges.models.attestation import Attestation
 from orbital_core.bridges.models.error_code import ErrorCode
-from orbital_core.bridges.models.utils import format_time, is_uuid, utc_now
-from orbital_core.bridges.utils import ExclusiveLock, boot_clock_ns, make_non_dumpable
+from orbital_core.bridges.models.utils import format_time, is_uuid, parse_time, utc_now
+from orbital_core.bridges.utils import (
+    ExclusiveLock,
+    boot_clock_ns,
+    decode_base64,
+    encode_base64,
+    make_non_dumpable,
+)
 from orbital_core.codex.app_server_link import (
     RELAY_CONNECTION,
     TUI_CONNECTION,
@@ -83,11 +97,17 @@ from orbital_core.codex.app_server_process import (
     AppServerProcess,
     RelayTui,
     RestartPolicy,
+    TuiLaunch,
+    TuiScreen,
+    TuiWrite,
     codex_version,
     tui_argv,
 )
 from orbital_core.codex.approval_guard import (
+    APPLICATION_UNKNOWN,
+    APPLIED,
     INTENDED,
+    NOT_APPLIED,
     Answer,
     AnswerRefusedError,
     ApprovalGuard,
@@ -97,8 +117,10 @@ from orbital_core.codex.relay_config import RelayConfig
 from orbital_core.codex.relay_request_handler import RelayRefusalError
 from orbital_core.codex.relay_server import RelayServer
 from orbital_core.codex.relay_store import (
+    CommandRecord,
     LedgerEntry,
     OccurrenceRecord,
+    RecordExistsError,
     RelayStore,
     RelayStoreError,
     TuiProcessRecord,
@@ -107,8 +129,9 @@ from orbital_core.codex.server_request_board import ServerRequestBoard
 from orbital_core.codex.thread_attachment import ThreadAttachment
 from orbital_core.codex.tui_proxy import AttachServer, ProxyError, ThreadLock, TuiProxy
 from orbital_core.codex.utils import RELAY_SERVICE, RELEASE
+from orbital_core.terminals.output_ring import DEFAULT_READ_LIMIT, RingRead
 from orbital_core.terminals.pty_session import PtyProcess
-from orbital_core.terminals.utils import boot_id, process_running
+from orbital_core.terminals.utils import boot_id, check_window_size, process_running
 
 LOG = logging.getLogger(__name__)
 
@@ -123,6 +146,18 @@ not found, invalid params): the same request is refused again. Codex 0.172.0 ref
 WRITER_TUI = "tui"
 WRITER_PROBE = "probe"
 WRITERS = frozenset({WRITER_TUI, WRITER_PROBE})
+# The TUI as a terminal (R3 6.1, 6.6, 6.10): the host's two commands, the keys of each body
+# (beside them, only the host's clock stamp, which the relay does not read), how long after the
+# host recorded a command it may still apply (host and relay share one machine in R3, so the
+# relay's clock stands for the host's), and the most bytes one output read returns (256 KiB)
+TERMINAL_INPUT_ACTION = "terminal_input"
+TERMINAL_RESIZE_ACTION = "terminal_resize"
+TERMINAL_ACTIONS = frozenset({TERMINAL_INPUT_ACTION, TERMINAL_RESIZE_ACTION})
+INPUT_KEYS = frozenset({"request_id", "data", "recorded_at", "pending_version"})
+RESIZE_KEYS = frozenset({"request_id", "rows", "cols", "recorded_at", "pending_version"})
+WINDOW_SECONDS = 10.0
+WINDOW_PASSED = "window_passed"
+TERMINAL_READ_LIMIT = DEFAULT_READ_LIMIT
 NOTIFICATION_FEED_ENTRIES = 4096
 NOTIFICATION_FEED_BYTES = 16 * 1024 * 1024
 EVENT_FEED_ENTRIES = 2048
@@ -141,6 +176,20 @@ _T = TypeVar("_T")
 
 class RelayStartError(Exception):
     """The relay cannot start (its state, the app-server or thread C)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _TerminalCommand:
+    """A terminal command as the host recorded it (R3 6.6, 6.10): its request id, its action
+    and its digest, which a copy repeats (the terminal's id with the bytes' SHA-256 and length,
+    or with the size; never the time or the pending version, so a retry is a copy), and what
+    its admission reads."""
+
+    request_id: str
+    action: str
+    digest: str
+    recorded_at: datetime
+    pending_version: int | None
 
 
 class Feed:
@@ -454,6 +503,8 @@ class RelayService:
         self._stopping = threading.Event()
         self._handoff = threading.Lock()
         self._records = threading.Lock()
+        self._terminal_commands = threading.Lock()
+        """Makes the host's terminal commands one at a time, so a copy waits for its first."""
         self._tui_records: dict[tuple[int, int | None], str] = {}
         self._boot_id = ""
         self._writer = WRITER_TUI
@@ -581,9 +632,7 @@ class RelayService:
             self.log.info("%d server requests of the relay's earlier life ended", ended)
         self._end_previous_tuis(store)
         # Read before /r1/ serves, when every command still intended is an earlier life's
-        self._crash_left = tuple(
-            command.request_id for command in store.commands(state=INTENDED, limit=None)
-        )
+        self._crash_left = self._left_commands(store)
         self.started_at = utc_now()
         self._codex_version = codex_version(config.codex_bin, self._environment)
         try:
@@ -632,6 +681,7 @@ class RelayService:
                 config.tui_restart_reset_seconds,
             ),
             ready=self._tui_ready,
+            answers=self._tui_answers,
         )
         self._tui = tui
         attach = AttachServer(
@@ -740,6 +790,34 @@ class RelayService:
         self._take_thread(thread)
         self.log.info("probe mode: scratch thread %s started, the store bound to it", thread)
         self._event({"event": "scratch_thread_bound", "codex_thread_id": thread})
+
+    def _left_commands(self, store: RelayStore) -> tuple[str, ...]:
+        """The commands the relay's earlier life left ``intended``, read before ``/r1/``
+        serves: the request ids of its answers and writes, which the reconcilers settle (R3
+        6.10). Its terminal commands are settled here, ``application_unknown`` with no result,
+        since how many of their bytes reached that life's TUI is not known; on a store failure
+        they stay ``intended`` until a later start."""
+        left = store.commands(state=INTENDED, limit=None)
+        terminal = [command.request_id for command in left if command.action in TERMINAL_ACTIONS]
+        if terminal:
+            now = utc_now()
+            try:
+                with store.transaction():
+                    for request_id in terminal:
+                        store.settle_command(request_id, APPLICATION_UNKNOWN, now)
+            except RelayStoreError:
+                self.log.exception(
+                    "%d terminal commands left intended stay so: settling them failed",
+                    len(terminal),
+                )
+            else:
+                self.log.info(
+                    "%d terminal commands left intended settled as application unknown",
+                    len(terminal),
+                )
+        return tuple(
+            command.request_id for command in left if command.action not in TERMINAL_ACTIONS
+        )
 
     def _reconcile(self) -> None:
         """Settle the answers and the turns and interrupts a crash left ``intended`` (R3 6.10),
@@ -939,11 +1017,27 @@ class RelayService:
         self._event({"event": "tui_socket_replaced"})
         return False
 
+    def _tui_answers(self) -> bool:
+        """Whether the TUI's screen model answers its queries (the cursor's position, the
+        terminal's attributes): not while a terminal is attached, which answers them itself
+        (R3 6.6). Asked under the output ring's lock; takes the attach server's guard."""
+        attach = self._attach
+        return attach is None or not attach.attached
+
     def _tui_started(self, facts: PtyProcess) -> None:
+        """A start of the TUI: the proxy admits its process, and the store records it under
+        its launch's id, the terminal's (R3 6.1), with the launch's publication time."""
         proxy = self._proxy
         if proxy is not None:
             proxy.admit(facts.pid, facts.start_time)
-        record_id = str(uuid.uuid4())
+        tui = self._tui
+        launch = None if tui is None else tui.launch_of(facts)
+        started_at = None if launch is None else launch.started_at
+        if launch is None or started_at is None:  # a launch is published before it is reported
+            self.log.warning("the TUI (pid %s) is no launch the relay knows", facts.pid)
+            record_id, started_at = str(uuid.uuid4()), utc_now()
+        else:
+            record_id = launch.terminal_id
         with self._records:
             self._tui_records[(facts.pid, facts.start_time)] = record_id
         store = self._store
@@ -954,7 +1048,7 @@ class RelayService:
                 pid=facts.pid,
                 start_time=facts.start_time or 0,  # 0: it ended before its start time was read
                 boot_id=self._boot_id,
-                started_at=utc_now(),
+                started_at=started_at,
                 ended_at=None,
                 exit_status=None,
                 end_reason=None,
@@ -1017,8 +1111,9 @@ class RelayService:
             )
 
     def handoff(self, writer: str) -> dict[str, Any]:
-        """Switch the writer: ``probe`` stops the TUI, so only the structured path writes;
-        ``tui`` starts it again with ``resume C`` (R3 7.3). The switch is an event. Requests
+        """Switch the writer: ``probe`` stops the TUI, so only the structured path writes, and
+        no one is its terminal's writer from then on; ``tui`` starts it again with ``resume C``
+        as a new terminal (R3 7.3). The switch is an event. Requests
         pending on the relay's own connection stay on the board; one seen on the TUI's alone
         ends ``connection_ended`` as the TUI stops, so after a switch to ``probe`` the
         structured path answers an approval only if the app-server sent it on the relay's
@@ -1031,7 +1126,7 @@ class RelayService:
             tui = self.tui
             previous, self._writer = self._writer, writer
             if writer == WRITER_PROBE:
-                tui.stop()
+                tui.stop(release_at=utc_now())
             else:
                 tui.start()
         self.log.info("writer handoff: %s to %s", previous, writer)
@@ -1363,6 +1458,288 @@ class RelayService:
             "incarnation": incarnation,
         }
 
+    # --- /r1/terminals: the TUI as a terminal (R3 6.1, 6.6, 6.10) ----------------------------
+
+    def terminals_document(self) -> dict[str, Any]:
+        """The TUI's terminals: its current launch (running, or just ended) and the one before,
+        each with its facts, and what the host derives their status from: the writer, whether
+        the TUI restarts, how many launches there were and the app-server's state."""
+        tui, link = self._tui, self._link
+        return {
+            "boot_ns": boot_clock_ns(),
+            "epoch": self.epoch,
+            "writer": self._writer,
+            "restarts": tui is not None and tui.restarts,
+            "launches": 0 if tui is None else tui.launches,
+            "app_server": {
+                "running": self._app_server.running,
+                "connected": link is not None and link.connected,
+            },
+            "terminals": [] if tui is None else [launch.document() for launch in tui.terminals()],
+        }
+
+    def terminal_output(self, terminal_id: str, offset: int, wait_seconds: float) -> dict[str, Any]:
+        """The terminal's output from *offset* (R3 6.1), after waiting up to *wait_seconds* for
+        a byte at or after it, at most 256 KiB, with the terminal's facts. An expired offset
+        gets the screen model's snapshot and the offset it reproduces, taken together under the
+        ring's lock, and no bytes, so the snapshot and the bytes from there reproduce the
+        terminal; once the model has failed no snapshot matches the bytes, ``410
+        cursor_expired``. An offset past the end is ``400``, since no read gave it."""
+        launch = self._terminal(terminal_id)
+        ring = launch.session.ring
+        end = ring.end
+        if offset > end:
+            raise RelayRefusalError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                f"The offset {offset} is past the end of terminal {terminal_id}'s output "
+                f"({end}); no read gave it.",
+            )
+        if wait_seconds > 0:
+            ring.wait(offset, wait_seconds)
+        screen: dict[str, Any] | None = None
+        with ring.locked():
+            read = ring.read(offset, TERMINAL_READ_LIMIT)
+            if read.gap:
+                shown = launch.screen()
+                if shown is None:
+                    raise RelayRefusalError(
+                        410,
+                        ErrorCode.CURSOR_EXPIRED,
+                        f"The offset {offset} of terminal {terminal_id} has expired, and its "
+                        "screen model has failed, so no snapshot covers what was missed; read "
+                        f"on from {read.earliest}.",
+                    )
+                screen = _screen_state(terminal_id, shown, utc_now())
+                read = RingRead(b"", shown.offset, shown.offset, ring.earliest, True, ring.ended)
+        return {
+            "boot_ns": boot_clock_ns(),
+            "terminal_id": terminal_id,
+            "data": encode_base64(read.data),
+            "offset": read.offset,
+            "next_offset": read.next_offset,
+            "earliest_offset": read.earliest,
+            "gap": read.gap,
+            "ended": read.ended,
+            "screen": screen,
+            "terminal": launch.document(),
+        }
+
+    def terminal_screen(self, terminal_id: str) -> dict[str, Any]:
+        """The terminal's screen: the model's snapshot and the offset it reproduces (R3 6.1);
+        ``409 terminal_unavailable`` once the model has failed."""
+        launch = self._terminal(terminal_id)
+        shown = launch.screen()
+        if shown is None:
+            raise RelayRefusalError(
+                409,
+                ErrorCode.TERMINAL_UNAVAILABLE,
+                f"The screen model of terminal {terminal_id} has failed, so no snapshot "
+                "matches its output.",
+            )
+        return {"boot_ns": boot_clock_ns(), **_screen_state(terminal_id, shown, utc_now())}
+
+    def terminal_input(self, terminal_id: str, document: Mapping[str, Any]) -> dict[str, Any]:
+        """The host's input for the terminal *terminal_id* (R3 6.6): ``{request_id, data,
+        recorded_at, pending_version}``, ``data`` in canonical base64. Its bytes go in through
+        the TUI's arbiter (:meth:`RelayTui.write_input`); the command's record, with the bytes
+        accepted and discarded (:meth:`_terminal_command`)."""
+        request_id, recorded_at, pending_version = _command_fields(document, INPUT_KEYS)
+        try:
+            data = decode_base64(document["data"], "The input's data")
+        except ValueError as exc:
+            raise RelayRefusalError(400, ErrorCode.INVALID_REQUEST, f"{exc}.") from None
+        if not data:
+            raise RelayRefusalError(
+                400, ErrorCode.INVALID_REQUEST, "A terminal's input has at least one byte."
+            )
+        digest = canonical_digest(
+            {
+                "terminal_id": terminal_id,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "bytes": len(data),
+            }
+        )
+        command = _TerminalCommand(
+            request_id, TERMINAL_INPUT_ACTION, digest, recorded_at, pending_version
+        )
+
+        def apply(admit: Callable[[], str | None], begin: Callable[[], None]) -> TuiWrite:
+            return self.tui.write_input(terminal_id, data, admit=admit, begin=begin)
+
+        def outcome(write: TuiWrite) -> tuple[str, str | None, dict[str, Any]]:
+            result: dict[str, Any] = {
+                "terminal_id": terminal_id,
+                "total_bytes": write.total_bytes,
+                "accepted_bytes": write.accepted_bytes,
+                "discarded_bytes": write.discarded_bytes,
+            }
+            if write.reason is None:
+                return APPLIED, None, result
+            if write.accepted_bytes == 0:
+                return NOT_APPLIED, write.reason, result
+            return APPLIED, None, {**result, "discard_reason": write.reason}
+
+        return self._terminal_command(command, apply, outcome)
+
+    def terminal_resize(self, terminal_id: str, document: Mapping[str, Any]) -> dict[str, Any]:
+        """The host's resize of the terminal *terminal_id* (R3 6.6): ``{request_id, rows, cols,
+        recorded_at, pending_version}``, through the TUI's arbiter
+        (:meth:`RelayTui.resize_terminal`); one that applied holds for the TUI's next launches
+        too. The command's record (:meth:`_terminal_command`)."""
+        request_id, recorded_at, pending_version = _command_fields(document, RESIZE_KEYS)
+        rows, cols = _window_fields(document)
+        digest = canonical_digest({"terminal_id": terminal_id, "rows": rows, "cols": cols})
+        command = _TerminalCommand(
+            request_id, TERMINAL_RESIZE_ACTION, digest, recorded_at, pending_version
+        )
+        result: dict[str, Any] = {"terminal_id": terminal_id, "rows": rows, "cols": cols}
+
+        def apply(admit: Callable[[], str | None], begin: Callable[[], None]) -> TuiWrite:
+            return self.tui.resize_terminal(terminal_id, rows, cols, admit=admit, begin=begin)
+
+        def outcome(write: TuiWrite) -> tuple[str, str | None, dict[str, Any]]:
+            if write.reason is None:
+                return APPLIED, None, result
+            return NOT_APPLIED, write.reason, result
+
+        return self._terminal_command(command, apply, outcome)
+
+    def _terminal_command(
+        self,
+        command: _TerminalCommand,
+        apply: Callable[[Callable[[], str | None], Callable[[], None]], TuiWrite],
+        outcome: Callable[[TuiWrite], tuple[str, str | None, dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Run a terminal command (R3 6.6, 6.10), one at a time, so a copy waits for its first.
+        A request id recorded before answers with its record when the action and the digest
+        are the same, else ``409 request_id_conflict``. Then *apply* goes through the TUI's
+        arbiter, which refuses for the size, then for the admission (:meth:`_admission`), then
+        unless the terminal is the current launch and runs, and records the intent before the
+        first byte. A refusal is recorded ``not_applied`` in one transaction, so the outcome
+        query answers it too; a command that began is settled as *outcome* says. A store
+        failure before the intent answers ``503 storage_unavailable`` and nothing is written;
+        one at the settlement is logged, and the command answered as recorded."""
+        store = self.store
+        with self._terminal_commands:
+            existing = self._stored_command(store, command.request_id)
+            if existing is not None:
+                record = _repeated_command(existing, command)
+                return {"boot_ns": boot_clock_ns(), "command": record.to_dict()}
+
+            def admit() -> str | None:
+                return self._admission(command)
+
+            def begin() -> None:
+                store.insert_command(command.request_id, command.action, command.digest, utc_now())
+
+            try:
+                write = apply(admit, begin)
+            except RecordExistsError:  # recorded meanwhile on another path, such as /r1/rpc
+                record = _repeated_command(
+                    self._recorded_command(store, command.request_id), command
+                )
+                return {"boot_ns": boot_clock_ns(), "command": record.to_dict()}
+            except RelayStoreError as exc:
+                raise RelayRefusalError(
+                    503,
+                    ErrorCode.STORAGE_UNAVAILABLE,
+                    f"The relay cannot record the command ({exc}); nothing was written.",
+                ) from None
+            state, reason, result = outcome(write)
+            if write.begun:
+                record = self._settled_command(store, command.request_id, state, reason, result)
+            else:
+                record = self._refused_command(store, command, reason, result)
+        return {"boot_ns": boot_clock_ns(), "command": record.to_dict()}
+
+    def _admission(self, command: _TerminalCommand) -> str | None:
+        """Why *command* may no longer apply (R3 6.6): ``window_passed`` once ten seconds have
+        passed since the host recorded it, by the relay's clock; then ``stale_pending`` when it
+        was shown a pending set other than the current one. ``None`` while it may apply."""
+        if utc_now() >= command.recorded_at + timedelta(seconds=WINDOW_SECONDS):
+            return WINDOW_PASSED
+        version = command.pending_version
+        if version is not None and version != self.board.version:
+            return ErrorCode.STALE_PENDING.value
+        return None
+
+    def _terminal(self, terminal_id: str) -> TuiLaunch:
+        """The current launch or the one before, by id; else ``404``."""
+        launch = self.tui.terminal(terminal_id)
+        if launch is None:
+            raise RelayRefusalError(
+                404,
+                ErrorCode.INVALID_REQUEST,
+                f"No terminal with id {terminal_id} has output here.",
+            )
+        return launch
+
+    def _stored_command(self, store: RelayStore, request_id: str) -> CommandRecord | None:
+        """The command recorded under *request_id*, if any; ``503`` if the store fails."""
+        try:
+            return store.command(request_id)
+        except RelayStoreError as exc:
+            raise RelayRefusalError(
+                503, ErrorCode.STORAGE_UNAVAILABLE, f"The relay cannot read its store ({exc})."
+            ) from None
+
+    def _recorded_command(self, store: RelayStore, request_id: str) -> CommandRecord:
+        """The command recorded under *request_id*; ``503`` if it cannot be read."""
+        found = self._stored_command(store, request_id)
+        if found is None:
+            raise RelayRefusalError(
+                503,
+                ErrorCode.STORAGE_UNAVAILABLE,
+                "The relay cannot read the command it recorded.",
+            )
+        return found
+
+    def _refused_command(
+        self,
+        store: RelayStore,
+        command: _TerminalCommand,
+        reason: str | None,
+        result: dict[str, Any],
+    ) -> CommandRecord:
+        """Record *command* refused before its intent: inserted and settled ``not_applied`` in
+        one transaction. Recorded meanwhile on another path, the recorded command answers, as
+        a copy's would."""
+        now = utc_now()
+        try:
+            with store.transaction():
+                store.insert_command(command.request_id, command.action, command.digest, now)
+                store.settle_command(
+                    command.request_id, NOT_APPLIED, now, reason=reason, result=result
+                )
+        except RecordExistsError:
+            return _repeated_command(self._recorded_command(store, command.request_id), command)
+        except RelayStoreError as exc:
+            raise RelayRefusalError(
+                503,
+                ErrorCode.STORAGE_UNAVAILABLE,
+                f"The relay cannot record the refusal ({exc}).",
+            ) from None
+        return self._recorded_command(store, command.request_id)
+
+    def _settled_command(
+        self,
+        store: RelayStore,
+        request_id: str,
+        state: str,
+        reason: str | None,
+        result: dict[str, Any],
+    ) -> CommandRecord:
+        """Settle a terminal command whose intent is recorded; a store failure is logged, and
+        the command answered as recorded (``intended``)."""
+        try:
+            store.settle_command(request_id, state, utc_now(), reason=reason, result=result)
+        except RelayStoreError:
+            self.log.exception(
+                "the outcome of terminal command %s (%s) was not recorded", request_id, state
+            )
+        return self._recorded_command(store, request_id)
+
 
 class _ProxyEvents:
     """What the TUI proxy reports, as the relay takes it (``tui_proxy.ProxyObserver``): each
@@ -1441,3 +1818,79 @@ def _end_process(pid: int, start_time: int) -> None:
             time.sleep(0.05)
     if process_running(pid, start_time):
         LOG.error("the TUI of the relay's earlier life (pid %s) still runs after SIGKILL", pid)
+
+
+def _command_fields(
+    document: Mapping[str, Any], keys: frozenset[str]
+) -> tuple[str, datetime, int | None]:
+    """A terminal command's request id, the time the host recorded it and the pending set's
+    version it was shown (or ``None``), from a body with exactly *keys* and, beside them, at
+    most the clock stamp each host command carries (D29): an object, not read, as host and
+    relay share one machine in R3. Raises :class:`RelayRefusalError` (``400``), and nothing is
+    recorded."""
+    if set(document) - {"clock"} != keys:
+        raise RelayRefusalError(
+            400,
+            ErrorCode.INVALID_REQUEST,
+            f"A terminal command has exactly the keys {', '.join(sorted(keys))}, and at most "
+            "the host's clock stamp beside them.",
+        )
+    if not isinstance(document.get("clock", {}), dict):
+        raise RelayRefusalError(
+            400, ErrorCode.INVALID_REQUEST, "A terminal command's clock stamp is an object."
+        )
+    request_id = document["request_id"]
+    if not is_uuid(request_id):
+        raise RelayRefusalError(400, ErrorCode.INVALID_REQUEST, "A request id is a canonical UUID.")
+    try:
+        recorded_at = parse_time(document["recorded_at"], "The command's recorded_at")
+    except ValueError as exc:
+        raise RelayRefusalError(400, ErrorCode.INVALID_REQUEST, f"{exc}.") from None
+    version = document["pending_version"]
+    if version is not None and (not _integer(version) or version < 0):
+        raise RelayRefusalError(
+            400, ErrorCode.INVALID_REQUEST, "A pending version is a non-negative integer or null."
+        )
+    return str(request_id), recorded_at, version
+
+
+def _window_fields(document: Mapping[str, Any]) -> tuple[int, int]:
+    """A resize's rows and columns: integers within the terminals' bounds; raises
+    :class:`RelayRefusalError` (``400``), and nothing is recorded."""
+    rows, cols = document["rows"], document["cols"]
+    if not _integer(rows) or not _integer(cols):
+        raise RelayRefusalError(
+            400, ErrorCode.INVALID_REQUEST, "A resize's rows and cols are integers."
+        )
+    try:
+        check_window_size(rows, cols)
+    except ValueError as exc:
+        raise RelayRefusalError(400, ErrorCode.INVALID_REQUEST, f"A resize's {exc}.") from None
+    return rows, cols
+
+
+def _integer(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _repeated_command(existing: CommandRecord, command: _TerminalCommand) -> CommandRecord:
+    """A retry returns the recorded outcome; another command under the same id is refused."""
+    if existing.action != command.action or existing.payload_digest != command.digest:
+        raise RelayRefusalError(
+            409,
+            ErrorCode.REQUEST_ID_CONFLICT,
+            "This request id was used before for another command.",
+        )
+    return existing
+
+
+def _screen_state(terminal_id: str, screen: TuiScreen, taken_at: datetime) -> dict[str, Any]:
+    """*screen* in the host's ``ScreenState`` form."""
+    return {
+        "terminal_id": terminal_id,
+        "offset": screen.offset,
+        "data": encode_base64(screen.snapshot.data),
+        "rows": screen.rows,
+        "cols": screen.cols,
+        "taken_at": format_time(taken_at),
+    }
