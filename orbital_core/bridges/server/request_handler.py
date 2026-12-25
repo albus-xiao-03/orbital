@@ -9,8 +9,9 @@ worker side answers the host's executor link only:
 - ``POST /x1/lease``: the host's lease; one naming an earlier epoch of the executor is refused
   ``409 epoch_superseded`` (fenced).
 - ``POST /x1/commands``: one command (``open_tools``, ``freeze_tools``, ``terminate_tools``,
-  ``close_tools``, ``deadline_prepare``, ``deadline_commit``, and R2's ``deliver_reply``,
-  ``reserve_capacity`` and ``cancel_reservation``), idempotent by its id:
+  ``close_tools``, ``deadline_prepare``, ``deadline_commit``, R2's ``deliver_reply``,
+  ``reserve_capacity`` and ``cancel_reservation``, and R3's ``open_process`` and
+  ``close_process`` for an interactive Claude Code process's dispatch), idempotent by its id:
   ``{"receipt": ..., "outbox_free": ...}``, R2 adding the outbox's free capacity after it.
 - ``GET /x1/commands/<id>``: the receipt of a command (``404`` when none was received).
 - ``GET /x1/state?dispatch=&after=&limit=``: each dispatch's tool tree (commands started,
@@ -28,6 +29,12 @@ worker side answers the host's executor link only:
   ``404 reply_not_found`` when no such reply is stored.
 - ``GET /x1/reservations/<reservation_id>`` (R2 sections 6.6, 7.2): the executor's record of
   a capacity reservation, ``null`` when none is stored, and the outbox's free capacity.
+- ``GET /x1/processes`` (R3 section 6.2): the executor's records of the interactive
+  processes' dispatches that are not closed, most recently changed first, at most 100;
+  closing them reaches the rest.
+- ``GET /x1/processes/<dispatch_id>`` (R3 section 6.2): the executor's record of one such
+  dispatch, closed ones included, ``null`` when none is stored. No record holds a token or a
+  digest.
 
 Every answer carries the executor's boot-clock time ``boot_ns``; every lease and command from
 the host carries its clock stamp, from which the executor keeps its time bound (D29). Every
@@ -49,7 +56,10 @@ from orbital_core.bridges.models.event_page import (
     MAX_PAGE_EVENTS,
     MAX_WAIT_SECONDS,
 )
-from orbital_core.bridges.models.executor_command import EXECUTOR_RESERVATIONS_PATH
+from orbital_core.bridges.models.executor_command import (
+    EXECUTOR_PROCESSES_PATH,
+    EXECUTOR_RESERVATIONS_PATH,
+)
 from orbital_core.bridges.models.reply_receipt import EXECUTOR_REPLIES_PATH
 from orbital_core.bridges.models.utils import format_time, is_task_id, is_uuid, utc_now
 from orbital_core.bridges.server.errors import ExecutorRefusalError
@@ -101,6 +111,10 @@ class ExecutorApi(Protocol):
     def reply_receipt(self, reply_id: str) -> dict[str, Any]: ...
 
     def reservation_document(self, reservation_id: str) -> dict[str, Any]: ...
+
+    def processes_document(self) -> dict[str, Any]: ...
+
+    def process_document(self, dispatch_id: str) -> dict[str, Any]: ...
 
 
 class ExecutorServing(Protocol):
@@ -184,6 +198,9 @@ class ExecutorRequestHandler(JsonRequestHandler):
                     wait=_wait(request),
                 ),
             )
+        if path == EXECUTOR_PROCESSES_PATH:
+            self.require_method(request, "GET")
+            return Reply(200, executor.processes_document())
         segments = path_segments(path, EXECUTOR_COMMANDS_PATH + "/")
         if segments is not None:
             if len(segments) != 1 or not is_uuid(segments[0]):
@@ -204,6 +221,14 @@ class ExecutorRequestHandler(JsonRequestHandler):
                 )
             self.require_method(request, "GET")
             return Reply(200, executor.reservation_document(segments[0]))
+        segments = path_segments(path, EXECUTOR_PROCESSES_PATH + "/")
+        if segments is not None:
+            if len(segments) != 1 or not is_uuid(segments[0]):
+                raise RequestError(
+                    400, ErrorCode.INVALID_REQUEST, "The path needs one dispatch id."
+                )
+            self.require_method(request, "GET")
+            return Reply(200, executor.process_document(segments[0]))
         raise self.unknown_route(request)
 
 
