@@ -13,6 +13,11 @@ which shares the inode), and only while that link exists. A single file can also
 for the rights that apply to files (the interpreter and the dynamic loader, which the kernel
 opens for execution when a script or an ELF program starts).
 
+A device node may carry a rule as a device: the interactive process's ``/dev/tty`` (plan R3
+sections 6.1 and 6.2) may be opened, read, written and sent terminal requests
+(``IOCTL_DEV``), which a file rule's rights do not include. The terminal it inherits on its
+standard streams was opened before the ruleset, which does not restrict it.
+
 Only the filesystem is handled: network reach is the sandbox's policy (S-LG2). The handled
 rights are those of the kernel's ABI, up to the ones this module knows.
 """
@@ -73,6 +78,9 @@ WRITE_RIGHTS = (
     | REFER
     | TRUNCATE
 )
+#: Using a device node: open it, read and write it, and send it requests (``ioctl``, handled
+#: from ABI 5); never create one.
+DEVICE_RIGHTS = READ_FILE | WRITE_FILE | IOCTL_DEV
 
 
 class LandlockError(OSError):
@@ -81,25 +89,30 @@ class LandlockError(OSError):
 
 @dataclass(frozen=True, slots=True)
 class LandlockRules:
-    """What a launched process may execute, read and write (absolute paths)."""
+    """What a launched process may execute, read and write, and the device nodes it may use
+    as devices (*devices*, :data:`DEVICE_RIGHTS`); absolute paths."""
 
     execute: tuple[Path, ...] = ()
     read: tuple[Path, ...] = ()
     write: tuple[Path, ...] = ()
+    devices: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
-        for name in ("execute", "read", "write"):
+        for name in ("execute", "read", "write", "devices"):
             for path in getattr(self, name):
                 if not isinstance(path, Path) or not path.is_absolute():
                     raise ValueError(f"landlock {name} paths must be absolute Paths")
 
     def to_dict(self) -> dict[str, list[str]]:
-        """The form the pre-exec helper receives."""
-        return {
+        """The form the pre-exec helper receives; ``devices`` only when there are any."""
+        document = {
             "execute": [str(path) for path in self.execute],
             "read": [str(path) for path in self.read],
             "write": [str(path) for path in self.write],
         }
+        if self.devices:
+            document["devices"] = [str(path) for path in self.devices]
+        return document
 
     @classmethod
     def from_dict(cls, document: dict[str, object]) -> LandlockRules:
@@ -111,7 +124,7 @@ class LandlockRules:
                 raise ValueError(f"landlock {name} must be a list of paths")
             return tuple(Path(item) for item in value)
 
-        return cls(paths("execute"), paths("read"), paths("write"))
+        return cls(paths("execute"), paths("read"), paths("write"), paths("devices"))
 
     def entries(self) -> list[tuple[Path, int]]:
         """Each path with the rights asked for it (a path named twice gets the union)."""
@@ -120,6 +133,7 @@ class LandlockRules:
             (READ_RIGHTS, self.read),
             (EXECUTE_RIGHTS, self.execute),
             (WRITE_RIGHTS, self.write),
+            (DEVICE_RIGHTS, self.devices),
         ):
             for path in paths:
                 merged[path] = merged.get(path, 0) | rights
