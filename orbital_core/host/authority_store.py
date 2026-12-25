@@ -49,7 +49,9 @@ monitor's ``events`` channel reads every task's events in ``ingest_seq`` order; 
 event shows as a hole in that order, or, past the last event held, as a sequence SQLite
 allocated (``sqlite_sequence``) and no row holds. R3 sections 6.3, 6.4 and 8.1: a task's
 binding to its terminal, task turns and your own turns, the operator dispatch while you hold a
-writer role, and usage readings with their counter segments.
+writer role, and usage readings with their counter segments. R3 D9: the engagement's execution
+mode is a ``store_meta`` key that names the engagement it was set for (:data:`EXECUTION_MODE`),
+since the engagement's own record is read with exact keys; each change appends a timeline entry.
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ from typing import Any
 
 from orbital_core.bridges.models.claude_session import ClaudeSession
 from orbital_core.bridges.models.engagement import Engagement
+from orbital_core.bridges.models.execution_mode import ExecutionMode
 from orbital_core.bridges.models.recovery_hold import RecoveryHold
 from orbital_core.bridges.models.selection_transition import SelectionTransition
 from orbital_core.bridges.models.session_request import SessionRequest
@@ -102,6 +105,11 @@ EVENT_BYTES = "event_bytes"
 MONITOR_KEY_SHA256 = "monitor_key_sha256"
 """The ``store_meta`` key of the SHA-256 of the monitor key the host last started with (R3
 D15), so that a replaced key file is noticed and recorded."""
+
+EXECUTION_MODE = "execution_mode"
+"""The ``store_meta`` key of the engagement's execution mode (R3 D9), and the kind of the
+timeline entry each change of it appends. Its value, ``{engagement_id, mode, request_id,
+set_at}`` as JSON, names the engagement it was set for, so a new engagement starts headless."""
 
 MONITOR_FINAL_STATES = ("denied", "applied", "not_applied")
 """The states a monitor command never leaves (R3 section 9.2): reaching one takes the next
@@ -622,6 +630,27 @@ def _load(text: str) -> dict[str, Any]:
     value = json.loads(text)
     if not isinstance(value, dict):
         raise StorageUnavailableError("a stored document is not a JSON object")
+    return value
+
+
+_MODE_KEYS = frozenset({"engagement_id", "mode", "request_id", "set_at"})
+
+
+def _stored_mode(text: str) -> dict[str, Any]:
+    """The value :meth:`AuthorityStore.set_execution_mode` stored, every key checked; one it
+    could not have written raises :class:`StorageUnavailableError` (R3 D9)."""
+    try:
+        value = json.loads(text)
+        if (
+            not isinstance(value, dict)
+            or set(value) != _MODE_KEYS
+            or not all(isinstance(part, str) for part in value.values())
+        ):
+            raise ValueError("not the stored form")
+        ExecutionMode(value["mode"])
+        _required_time(value["set_at"])
+    except ValueError:
+        raise StorageUnavailableError("the stored execution mode is unreadable") from None
     return value
 
 
@@ -2704,6 +2733,45 @@ class AuthorityStore:
 
     def set_monitor_key_digest(self, digest: str) -> None:
         self._set_meta(MONITOR_KEY_SHA256, digest)
+
+    def execution_mode(self, engagement_id: str) -> ExecutionMode:
+        """The execution mode of the engagement *engagement_id* (R3 D9): ``interactive`` only
+        when the stored mode names that engagement with it, else ``headless``, so a new
+        engagement starts headless. A stored value :meth:`set_execution_mode` could not have
+        written raises :class:`StorageUnavailableError`."""
+        value = self._meta(EXECUTION_MODE)
+        if value is None:
+            return ExecutionMode.HEADLESS
+        stored = _stored_mode(value)
+        if stored["engagement_id"] != engagement_id:
+            return ExecutionMode.HEADLESS
+        return ExecutionMode(stored["mode"])
+
+    def set_execution_mode(
+        self, engagement_id: str, mode: ExecutionMode, request_id: str, at: datetime
+    ) -> None:
+        """Set the engagement's execution mode for the monitor command *request_id*, at *at*
+        (R3 D9), and append a timeline entry of kind ``execution_mode`` with the engagement as
+        its subject and ``{mode, request_id}`` as its detail. Both are written in the caller's
+        transaction; an unknown mode raises ``ValueError`` before anything is written."""
+        chosen = ExecutionMode(mode)
+        self._set_meta(
+            EXECUTION_MODE,
+            _dump(
+                {
+                    "engagement_id": engagement_id,
+                    "mode": chosen.value,
+                    "request_id": request_id,
+                    "set_at": format_time(at),
+                }
+            ),
+        )
+        self.record(
+            EXECUTION_MODE,
+            at,
+            subject=engagement_id,
+            detail={"mode": chosen.value, "request_id": request_id},
+        )
 
     # --- terminal bindings, turns and operator dispatches (R3 sections 6.3 and 6.4) ------
 
