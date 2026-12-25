@@ -21,6 +21,7 @@ from orbital_core.control import (
     executor_command,
     history_command,
     launcher_command,
+    mode_command,
     receipt_command,
     recover_command,
     requests_command,
@@ -45,8 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "ORBITAL's operator command line: the engagement, the sessions, Codex's requests, "
             "your signed decisions, the worker skill's enrolment, the tasks' events, the "
-            "replies' receipts and the executor's reports, through the host service's "
-            "operator socket."
+            "replies' receipts, the executor's reports and the execution mode, through the "
+            "host service's operator socket."
         ),
     )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
@@ -68,6 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     events_command.register(commands)
     receipt_command.register(commands)
     executor_command.register(commands)
+    mode_command.register(commands)
     return parser
 
 
