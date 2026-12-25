@@ -63,6 +63,21 @@ back and served by the task's or the request's read while no record holds the id
 13): a delegation refused or closed ``stale_selection`` leaves its brief's digest for 24 hours,
 and a task later taken in with that brief is marked in the timeline
 (``redelegated_after_selection_change``): detection only.
+
+R3 (sections 5.4, 6.2 and 6.4): the engagement's execution mode and the launcher's terminals.
+In interactive mode a delegation needs its Claude Code terminal live and ready with Codex as
+its writer, and nothing falls back to headless: a delegation is refused at intake, and a task
+waiting for its dispatch is closed, ``terminal_unavailable`` while no process runs,
+``human_in_control`` while you hold the writer role, and ``terminal_not_ready`` otherwise, as
+no delegated turn is delivered to the terminal. A selection or session change you decide waits
+for headless mode, refused with the same codes before anything is recorded. The launcher's
+terminal records reach the authority page by page (:meth:`SessionAuthority.terminal_page`):
+each page's turn entries are applied to the host's turns in one transaction, and at each seed
+of that view a turn the host holds as not ended whose terminal is not the live one is settled
+``unknown`` (``process_ended``). The executor dispatch of each terminal whose run ended is
+closed (``close_process``), and after each seed so is every process dispatch the executor lists
+that is neither the live terminal's nor opened by the host in the last two minutes
+(:meth:`SessionAuthority.close_processes`).
 """
 
 from __future__ import annotations
@@ -72,6 +87,7 @@ import logging
 import secrets
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -102,6 +118,7 @@ from orbital_core.bridges.models.error_code import ErrorCode
 from orbital_core.bridges.models.error_detail import ErrorDetail
 from orbital_core.bridges.models.event_class import EventClass
 from orbital_core.bridges.models.event_kind import EventKind
+from orbital_core.bridges.models.execution_mode import ExecutionMode
 from orbital_core.bridges.models.executor_command import (
     CapacityReservation,
     DeliverReply,
@@ -205,6 +222,7 @@ from orbital_core.host.authority_store import (
     ReservationRow,
     SelectionRow,
     StorageUnavailableError,
+    TurnRow,
 )
 from orbital_core.host.authorization_epoch import AuthorizationEpoch
 from orbital_core.host.codex_link import ATTESTATION_WAIT_SECONDS, CodexLink
@@ -223,13 +241,15 @@ from orbital_core.host.event_log import (
     EventLog,
     ReplyConflictError,
 )
-from orbital_core.host.executor_link import ExecutorLink, command_to_send
+from orbital_core.host.executor_link import MAX_LISTED_PROCESSES, ExecutorLink, command_to_send
 from orbital_core.host.host_config import (
     DEFAULT_DEFERRED_TASK_MAX_SECONDS,
     DEFAULT_EVENT_STORE_LIMIT,
 )
 from orbital_core.host.launcher_link import (
     LauncherLink,
+    LauncherTerminal,
+    LauncherTerminals,
     executor_report,
     grant_skill_fields,
     intake_worker_skill,
@@ -254,6 +274,7 @@ from orbital_core.host.transition_coordinator import (
     check_resolution,
     is_waiting,
 )
+from orbital_core.host.turn_evidence import LIVE, TurnState, apply_turns
 from orbital_core.host.utils import (
     COMMAND_BUDGET_SECONDS,
     DISPATCH_POLL_SECONDS,
@@ -268,6 +289,7 @@ from orbital_core.host.utils import (
     new_credential,
     token_digest,
 )
+from orbital_core.terminals.writer_state import WriterOwner
 
 LOG = logging.getLogger("orbital.host.authority")
 
@@ -349,6 +371,20 @@ FAILED_CLOSURES = frozenset(
         TransitionClosure.UNKNOWN,
     }
 )
+# R3 (section 5.4): what an interactive-mode refusal says, by its code.
+INTERACTIVE_REASONS = {
+    ErrorCode.TERMINAL_UNAVAILABLE: "its Claude Code terminal is not running",
+    ErrorCode.HUMAN_IN_CONTROL: "you hold its Claude Code terminal's writer role",
+    ErrorCode.TERMINAL_NOT_READY: "its Claude Code terminal is not ready for a delegated turn",
+}
+# R3 (section 6.4): the states of a turn that has not ended, as the store reads them, and why
+# the host settles such a turn at a seed of the launcher's terminals: its terminal is not the
+# live one, so its process has ended.
+LIVE_TURN_STATES = tuple(sorted(state.value for state in LIVE))
+TURN_PROCESS_ENDED = "process_ended"
+# R3 (section 6.2): a process dispatch the host opened this recently is not closed for missing
+# from the launcher's terminals, whose record of its start may not be read yet.
+PROCESS_GRACE = timedelta(minutes=2)
 
 
 class CoordinatorKey(MessageAuthenticator):
@@ -795,6 +831,16 @@ class SessionAuthority(TransitionCoordinator):
         self._key_texts = tuple(key_texts)
         CredentialGuard(texts=self._key_texts)
         self._live_tokens = LiveTokens()
+        # R3 (sections 6.2 and 6.4): the launcher's terminals as this authority last accepted
+        # them (:meth:`terminal_page`; ``None`` before the follower's first seed); the executor
+        # dispatches to close, in the order noted; how many listings of the executor's
+        # processes the seeds asked for, and how many were done (:meth:`close_processes`). One
+        # pass of the sweep runs at a time (``_process_lock``, never taken under ``_lock``).
+        self._terminals: LauncherTerminals | None = None
+        self._to_close: dict[str, None] = {}
+        self._listings_wanted = 0
+        self._listings_done = 0
+        self._process_lock = threading.Lock()
         self._reload_key()
 
     @property
@@ -1678,6 +1724,15 @@ class SessionAuthority(TransitionCoordinator):
             if working.state is WorkingState.HELD or working.reason == REPORT_CAPACITY:
                 reason = working.reason
             raise AuthorityError(code, _refusal_message(working), task_id=task_id, reason=reason)
+        # 6a. R3 (section 5.4): in interactive mode the terminal takes the delegation, or nothing
+        # does.
+        interactive = self._interactive_refusal(eid)
+        if interactive is not None:
+            raise AuthorityError(
+                interactive,
+                _interactive_message(interactive, "nothing falls back to headless"),
+                task_id=task_id,
+            )
         # 7. The links are up and the CLI mode is qualified.
         self._require_links(bound=bound, task_id=task_id)
         # 8. Intake, with the capsule's intake values (R2 section 6.5).
@@ -3710,6 +3765,7 @@ class SessionAuthority(TransitionCoordinator):
         engagement = self._require_engagement(decision.engagement_id)
         eid = engagement.engagement_id
         self._require_quiet(engagement)
+        self._require_headless(engagement)
         if self._store.transition(transition_id) is not None or self._store.is_retired(
             transition_id
         ):
@@ -3774,6 +3830,7 @@ class SessionAuthority(TransitionCoordinator):
         engagement = self._require_engagement(decision.engagement_id)
         eid = engagement.engagement_id
         self._require_quiet(engagement)
+        self._require_headless(engagement)
         if self._store.transition(transition_id) is not None or self._store.is_retired(
             transition_id
         ):
@@ -3891,6 +3948,7 @@ class SessionAuthority(TransitionCoordinator):
                 ErrorCode.TRANSITION_PENDING,
                 f"Transition {waiting.transition_id} is open ({waiting.event}).",
             )
+        self._require_headless(engagement)
         if self._store.transition(transition_id) is not None or self._store.is_retired(
             transition_id
         ):
@@ -4945,10 +5003,11 @@ class SessionAuthority(TransitionCoordinator):
 
     def _revalidate(self, task: TaskRecord) -> tuple[ErrorCode, str] | None:
         """The stored authorization still holds (section 8.1 step 3): the engagement open, the
-        coordinator credential not rotated since intake, no hold, the selection current; and
-        the host's clock synchronized, without which no deadline is enforced. The drain hold
-        of the engagement's open transition is not one (:meth:`_holding`): the task waits for
-        that transition's outcome (:meth:`_commit_wait`)."""
+        coordinator credential not rotated since intake, no hold, the selection current, no
+        refusal for the engagement's execution mode (R3 section 5.4,
+        :meth:`_interactive_refusal`); and the host's clock synchronized, without which no
+        deadline is enforced. The drain hold of the engagement's open transition is not one
+        (:meth:`_holding`): the task waits for that transition's outcome (:meth:`_commit_wait`)."""
         engagement = self._store.open_engagement()
         if engagement is None or engagement.engagement_id != task.engagement_id:
             return ErrorCode.AUTHORITY_REVOKED, "The task's engagement is no longer open."
@@ -4967,6 +5026,9 @@ class SessionAuthority(TransitionCoordinator):
                 f"The task targets session {task.claude_session_id} at revision "
                 f"{task.selection_revision}; the selection changed before its dispatch.",
             )
+        interactive = self._interactive_refusal(engagement.engagement_id)
+        if interactive is not None:
+            return interactive, _interactive_message(interactive, "the task was not dispatched")
         if not self._synchronized():
             return (
                 ErrorCode.TIME_BOUND_UNAVAILABLE,
@@ -6435,6 +6497,247 @@ class SessionAuthority(TransitionCoordinator):
         if self._closing.wait(seconds):
             raise StoppingError
 
+    # --- R3: the launcher's terminals (sections 6.2 and 6.4) -----------------------------
+
+    def terminal_page(
+        self,
+        snapshot: LauncherTerminals,
+        turns: tuple[Mapping[str, Any], ...],
+        ended: tuple[LauncherTerminal, ...],
+    ) -> None:
+        """The launcher terminal follower's listener (R3 sections 6.2 and 6.4): one page of the
+        launcher's record, or one seed of the view, taken whole in one transaction.
+
+        At a seed (the follower's first, and each after a rebase of the launcher's record), each
+        turn the host holds as not ended whose terminal is not the seed's live one is settled
+        ``unknown`` (:meth:`_settle_turns`): the follower reads on from the launcher's head, so
+        what the launcher recorded of such a turn before it is never read, and a turn ends with
+        its process at the latest. The page's ``turn`` entries are then applied to the host's
+        turns (:func:`apply_turns`). Once that is committed, the snapshot is this authority's
+        view, the executor dispatch of each terminal whose run the page saw end is noted to
+        close, as is the last ended terminal's at a seed, and a seed asks for a listing of the
+        executor's processes (:meth:`close_processes`). A failure of the store raises, so the
+        follower hands the same page again, and nothing is noted."""
+        with self._lock:
+            previous = self._terminals
+            seeded = previous is None or snapshot.seeds != previous.seeds
+            now = self._now()
+            with self._store.transaction():
+                if seeded:
+                    self._settle_turns(snapshot, now)
+                apply_turns(
+                    self._store,
+                    turns,
+                    now,
+                    link=self._launcher.name,
+                    record_instance=snapshot.instance_id,
+                )
+            self._terminals = snapshot
+            closing = [terminal.exec_dispatch_id for terminal in ended]
+            if seeded:
+                self._listings_wanted += 1
+                if snapshot.last_ended is not None:
+                    closing.append(snapshot.last_ended.exec_dispatch_id)
+            for dispatch_id in closing:
+                self._to_close.setdefault(dispatch_id, None)
+
+    def _settle_turns(self, snapshot: LauncherTerminals, now: datetime) -> None:
+        """At a seed of the launcher's terminals, in the caller's transaction: each turn the host
+        holds as not ended whose terminal is not *snapshot*'s live one moves to ``unknown``
+        (``process_ended``), ended at *now* or at its opening if that is later, its document
+        the launcher's record form with those facts; the timeline notes each
+        (``turn_settled``)."""
+        live = None if snapshot.live is None else snapshot.live.terminal_id
+        for row in self._store.turns_in(LIVE_TURN_STATES):
+            if row.terminal_id == live:
+                continue
+            ended_at = max(now, row.opened_at)
+            if not self._store.advance_turn(
+                row.turn_id,
+                (row.state,),
+                state=TurnState.UNKNOWN.value,
+                at=now,
+                document=_settled_turn(row, ended_at),
+                ended_at=ended_at,
+            ):
+                continue
+            self._store.record(
+                "turn_settled",
+                now,
+                epoch=self._epoch.value,
+                subject=row.turn_id,
+                detail={
+                    "terminal_id": row.terminal_id,
+                    "from": row.state,
+                    "reason": TURN_PROCESS_ENDED,
+                },
+            )
+            LOG.warning(
+                "turn %s of terminal %s was %s, and its terminal is not the live one: settled "
+                "unknown (%s)",
+                row.turn_id,
+                row.terminal_id,
+                row.state,
+                TURN_PROCESS_ENDED,
+            )
+
+    def close_processes(self) -> int:
+        """R3 section 6.2, the host's sweep (the reports thread): ``close_process`` for each
+        executor dispatch noted to close, oldest first: a terminal's whose run ended
+        (:meth:`terminal_page`), and, listed after each seed of the launcher's terminals, each
+        process dispatch the executor holds open (or lost to its restart) that is neither the
+        live terminal's nor opened by the host within :data:`PROCESS_GRACE`. A list as long as
+        the executor gives, which named a dispatch to close, is read again at the next pass.
+        Each close is recorded before it is sent, under an id derived from the dispatch and the
+        executor's epoch, so it is recorded once per epoch however often the end is seen; one
+        recorded before is asked for by that id first, and sent again only when the executor
+        has no record of it under the epoch it was recorded with. A dispatch stays noted until
+        the executor closed it or refused to; an answer under an earlier epoch is followed by
+        a new close under the new one. The sweep waits while the executor's link is down, and
+        stops at the first close the executor does not answer; one pass runs at a time. How
+        many dispatches it closed."""
+        with self._process_lock:
+            return self._close_processes()
+
+    def _close_processes(self) -> int:
+        """One pass of :meth:`close_processes`, its caller holding ``_process_lock``."""
+        executor = self._executor
+        if not executor.up:
+            return 0
+        try:
+            executor.prepare()
+            self._list_processes()
+        except LinkError as exc:
+            LOG.info("the executor's process dispatches are closed later: %s", exc)
+            return 0
+        with self._lock:
+            noted = list(self._to_close)
+        closed = 0
+        for dispatch_id in noted:
+            if self._closing.is_set():
+                break
+            try:
+                outcome = self._close_dispatch(dispatch_id)
+            except LinkError as exc:
+                LOG.info("the executor's process dispatches are closed later: %s", exc)
+                break
+            if outcome is None:
+                continue
+            with self._lock:
+                self._to_close.pop(dispatch_id, None)
+            closed += outcome
+        return closed
+
+    def _list_processes(self) -> None:
+        """Note the process dispatches to close that the executor lists (:meth:`close_processes`),
+        when a seed of the launcher's terminals asked for a listing not yet done and the
+        launcher's link is up. The list is read before the view, so a terminal started
+        meanwhile is seen live, and a dispatch the host opened within :data:`PROCESS_GRACE` is
+        passed over. The listing is done unless the list was as long as the executor gives and
+        named a dispatch to close. Raises :class:`LinkError` when the executor cannot be
+        asked."""
+        with self._lock:
+            wanted = self._listings_wanted
+            if wanted == self._listings_done or not self._launcher.up:
+                return
+        listed = self._executor.processes()
+        with self._lock:
+            view = self._terminals
+            if view is None:
+                return
+            live = None if view.live is None else view.live.exec_dispatch_id
+            since = self._now() - PROCESS_GRACE
+            noted = False
+            for process in listed:
+                found = process.dispatch_id
+                if found == live or found in self._to_close or self._opened_since(found, since):
+                    continue
+                self._to_close[found] = None
+                noted = True
+            if not (noted and len(listed) >= MAX_LISTED_PROCESSES):
+                self._listings_done = wanted
+
+    def _opened_since(self, dispatch_id: str, since: datetime) -> bool:
+        """Whether the host recorded the executor's ``open_process`` for *dispatch_id* at *since*
+        or later."""
+        return any(
+            row.link == "executor"
+            and row.kind == ExecutorCommandKind.OPEN_PROCESS.value
+            and row.recorded_at >= since
+            for row in self._store.commands_for(dispatch_id)
+        )
+
+    def _close_dispatch(self, dispatch_id: str) -> int | None:
+        """One noted dispatch's ``close_process`` (:meth:`close_processes`) under the executor's
+        epoch, recorded before it is sent: 1 when the executor closed it, 0 when it refused to
+        (it holds no such dispatch) or its answer is not one, ``None`` while it is still to be
+        closed (an answer under an earlier epoch). Raises :class:`LinkError` when the executor
+        did not answer."""
+        executor = self._executor
+        payload: dict[str, Any] = {"dispatch_id": dispatch_id}
+        command: ExecutorCommand | None = None
+        with self._lock, self._store.transaction():
+            facts = executor.facts
+            if facts is None:
+                raise LinkError("the executor has answered no hello yet")
+            command_id = _close_command_id(dispatch_id, facts.epoch)
+            found = self._store.command(command_id)
+            if found is None:
+                command = executor.record(
+                    ExecutorCommandKind.CLOSE_PROCESS, payload, command_id=command_id
+                )
+        receipt = None if found is None else _final_receipt(found)
+        if found is not None and receipt is None:
+            receipt = executor.command_status(command_id)
+            if receipt is None:
+                if found.receiver_epoch != facts.epoch:
+                    return None
+                try:
+                    command = command_to_send(found.document)
+                except ValueError as exc:
+                    LOG.warning(
+                        "the close of process dispatch %s cannot be sent: %s", dispatch_id, exc
+                    )
+                    return 0
+        if command is not None:
+            receipt = executor.resend(command)
+        if receipt is None:
+            raise LinkError(
+                f"the executor did not answer the close of process dispatch {dispatch_id}"
+            )
+        return self._process_closed(dispatch_id, receipt, payload)
+
+    def _process_closed(
+        self, dispatch_id: str, receipt: CommandReceipt, payload: dict[str, Any]
+    ) -> int | None:
+        """The executor's answer to ``close_process`` for *dispatch_id* (:meth:`_close_dispatch`):
+        1 for ``applied`` (closed), ``None`` for an answer not final yet or ``not_applied``
+        (recorded under an earlier executor epoch: closed again under the new one), 0 for a
+        refusal (``dispatch_unknown``: the executor holds no such dispatch) or an answer that
+        is not one."""
+        if not receipt.state.is_final:
+            return None
+        try:
+            self._executor.process_answer(receipt, payload)
+        except LinkError as exc:
+            LOG.warning("%s; process dispatch %s is not asked about again", exc, dispatch_id)
+            return 0
+        if receipt.state is ReceiptState.APPLIED:
+            LOG.info("the executor closed process dispatch %s", dispatch_id)
+            return 1
+        if receipt.state is ReceiptState.NOT_APPLIED:
+            LOG.info(
+                "the close of process dispatch %s was not applied (%s); it is closed again "
+                "under the executor's epoch",
+                dispatch_id,
+                _reason(receipt),
+            )
+            return None
+        LOG.info(
+            "the executor did not close process dispatch %s (%s)", dispatch_id, _reason(receipt)
+        )
+        return 0
+
     # --- state ---------------------------------------------------------------------------
 
     def _require_engagement(self, engagement_id: str | None) -> Engagement:
@@ -6463,6 +6766,32 @@ class SessionAuthority(TransitionCoordinator):
         if request is not None:
             raise AuthorityError(
                 ErrorCode.REQUEST_PENDING, f"Request {request.request_id} is open; decide it first."
+            )
+
+    def _interactive_refusal(self, engagement_id: str) -> ErrorCode | None:
+        """Why a delegation of the engagement *engagement_id* is refused for its execution mode
+        (R3 section 5.4): ``None`` in headless mode; in interactive mode
+        ``terminal_unavailable`` when the launcher's terminals, as this authority last accepted
+        them, have no live process, ``human_in_control`` when you hold its writer role, and
+        ``terminal_not_ready`` otherwise, as no delegated turn is delivered to the terminal."""
+        if self._store.execution_mode(engagement_id) is not ExecutionMode.INTERACTIVE:
+            return None
+        view = self._terminals
+        live = None if view is None else view.live
+        if live is None or live.process is None:
+            return ErrorCode.TERMINAL_UNAVAILABLE
+        if live.writer.owner is WriterOwner.HUMAN:
+            return ErrorCode.HUMAN_IN_CONTROL
+        return ErrorCode.TERMINAL_NOT_READY
+
+    def _require_headless(self, engagement: Engagement) -> None:
+        """A selection or session change you decide waits for headless mode (R3 section 5.4): in
+        interactive mode it is refused with the code a delegation gets
+        (:meth:`_interactive_refusal`), before anything is recorded."""
+        code = self._interactive_refusal(engagement.engagement_id)
+        if code is not None:
+            raise AuthorityError(
+                code, _interactive_message(code, "a session change waits for headless mode")
             )
 
     def _open_holds(self, engagement_id: str) -> list[RecoveryHold]:
@@ -7227,6 +7556,39 @@ def _refusal_message(working: WorkingSummary) -> str:
             return "The last task's processes are still being ended."
         case _:
             return f"Another task ({working.task_id}) is in flight; this host runs one at a time."
+
+
+def _interactive_message(code: ErrorCode, tail: str) -> str:
+    """The message of the interactive-mode refusal *code* (R3 section 5.4), ending in *tail*."""
+    return f"The engagement is in interactive mode and {INTERACTIVE_REASONS[code]}; {tail}."
+
+
+def _settled_turn(row: TurnRow, ended_at: datetime) -> dict[str, Any]:
+    """*row*'s document as the host settles the turn ``unknown`` (``process_ended``) at
+    *ended_at*: the launcher's record form, with that state, end time and reason."""
+    return {
+        **row.document,
+        "state": TurnState.UNKNOWN.value,
+        "ended_at": format_time(ended_at),
+        "reason": TURN_PROCESS_ENDED,
+    }
+
+
+def _close_command_id(dispatch_id: str, epoch: str) -> str:
+    """The id of the host's ``close_process`` for *dispatch_id* under the executor's *epoch*
+    (R3 section 6.2): derived, so it is recorded once per epoch however often it is noted."""
+    return str(uuid.uuid5(uuid.UUID(dispatch_id), f"close_process {epoch}"))
+
+
+def _final_receipt(row: CommandRow) -> CommandReceipt | None:
+    """*row*'s recorded receipt when it is readable and final; ``None`` otherwise."""
+    if row.receipt is None:
+        return None
+    try:
+        receipt = CommandReceipt.from_dict(row.receipt)
+    except ValueError:
+        return None
+    return receipt if receipt.state.is_final else None
 
 
 def _text(document: Mapping[str, Any], key: str) -> str:
