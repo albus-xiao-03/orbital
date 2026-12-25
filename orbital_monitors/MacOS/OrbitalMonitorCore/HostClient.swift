@@ -163,14 +163,18 @@ public enum HostClientError: Error, Hashable, Sendable, CustomStringConvertible 
 /// The calls to the host's monitor interface.
 ///
 /// Every request is signed and every response verified before its body is read. Every verified
-/// body must carry protocol version 1 and the host instance's id. Channel reads use their own
-/// transport, so that no command or other short request waits behind a long-poll.
+/// body must carry protocol version 1 and the host instance's id. Channel reads and terminal
+/// output reads, the long-polls, use their own transport, so that no command or other short
+/// request waits behind one.
 public struct HostClient: Sendable {
   /// The host's monitor address unless configured otherwise.
   public static let defaultAddress = "127.0.0.1:8770"
 
-  /// The longest a channel read may wait for an item, in seconds.
+  /// The longest a channel read or a terminal's output read may wait, in seconds.
   public static let longestWait = 25
+
+  /// The largest offset a terminal's output read may name: 2^53, the host's bound.
+  public static let largestOffset = 1 << 53
 
   private let origin: String
   private let signing: RequestSigning
@@ -178,7 +182,7 @@ public struct HostClient: Sendable {
   private let commandTransport: any HostTransport
 
   /// A client of the host at `address` (`host:port`), with the given transports: channel reads
-  /// on `channelTransport`, every other call on `commandTransport`.
+  /// and terminal output reads on `channelTransport`, every other call on `commandTransport`.
   ///
   /// - Throws: ``HostClientError/unsendable(_:)`` when `address` is not `host:port`.
   public init(
@@ -272,6 +276,61 @@ public struct HostClient: Sendable {
   public func outcome(of requestID: String) async throws -> HostReply<CommandOutcome> {
     let target = try Self.target(["m1", "commands", requestID], query: [])
     return try await exchange("GET", target, on: commandTransport, accepting: [200])
+  }
+
+  /// The output of terminal `terminalID` from `offset`, waiting up to `wait` seconds for a byte at
+  /// or after it (plan R3 6.1).
+  ///
+  /// The chunk starts at `offset`, or, when `gap` is true, after it: the bytes before it have
+  /// expired, and its screen snapshot stands for them. Offsets count from the terminal's first
+  /// byte and never restart. Read on the channel transport, as a long-poll.
+  ///
+  /// - Throws: ``HostClientError/unsendable(_:)`` for a terminal id that is not a canonical,
+  ///   lowercase UUID, an offset outside 0 to 2^53, or a wait outside 0 to 25 seconds.
+  public func terminalOutput(
+    id terminalID: String,
+    offset: Int,
+    wait: Int
+  ) async throws -> HostReply<TerminalChunk> {
+    try Self.checkTerminal(terminalID)
+    guard (0...Self.largestOffset).contains(offset) else {
+      throw HostClientError.unsendable("a terminal's offset is 0 to 2^53, not \(offset)")
+    }
+    guard (0...Self.longestWait).contains(wait) else {
+      throw HostClientError.unsendable("a terminal read waits 0 to 25 seconds, not \(wait)")
+    }
+    let target = try Self.target(
+      ["m1", "terminals", terminalID, "output"],
+      query: [("offset", String(offset)), ("wait", String(wait))]
+    )
+    return try await exchange(
+      "GET",
+      target,
+      on: channelTransport,
+      accepting: [200],
+      timeout: TimeInterval(wait + 15)
+    )
+  }
+
+  /// The screen of terminal `terminalID` as one snapshot, and the offset in its output that the
+  /// snapshot reproduces (plan R3 6.1).
+  ///
+  /// - Throws: ``HostClientError/unsendable(_:)`` for a terminal id that is not a canonical,
+  ///   lowercase UUID.
+  public func terminalScreen(id terminalID: String) async throws -> HostReply<ScreenState> {
+    try Self.checkTerminal(terminalID)
+    let target = try Self.target(["m1", "terminals", terminalID, "screen"], query: [])
+    return try await exchange("GET", target, on: commandTransport, accepting: [200])
+  }
+
+  /// Refuses a terminal id the host could not have given: one that is not a canonical,
+  /// lowercase UUID.
+  private static func checkTerminal(_ terminalID: String) throws {
+    guard isCanonicalUUID(terminalID) else {
+      throw HostClientError.unsendable(
+        "\(terminalID.debugDescription) is not a canonical, lowercase UUID"
+      )
+    }
   }
 
   /// One signed exchange: the answer's message for a status in `statuses`, else its refusal.
