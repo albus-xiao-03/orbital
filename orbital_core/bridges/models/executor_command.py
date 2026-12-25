@@ -1,6 +1,8 @@
 """Commands the host sends to the executor on ``/x1/`` (R1a section 7.4), and R2's payloads:
 ``deliver_reply``'s, and the capacity reservation that ``reserve_capacity`` and
-``cancel_reservation`` carry, with the executor's record of it (R2 sections 6.6 and 7.2)."""
+``cancel_reservation`` carry, with the executor's record of it (R2 sections 6.6 and 7.2).
+R3 adds ``open_process``'s payload and the executor's record of an interactive process's
+dispatch (R3 section 6.2)."""
 
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ from orbital_core.bridges.models.reply_receipt import check_body
 from orbital_core.bridges.models.task_event import check_event_id
 from orbital_core.bridges.models.utils import (
     check_non_negative_int,
+    check_time,
     check_uuid,
     format_time,
     is_epoch,
@@ -23,6 +26,7 @@ from orbital_core.bridges.models.utils import (
     read_enum,
     read_int,
     read_object,
+    read_sha256,
     read_str,
     read_time,
     read_uuid,
@@ -38,7 +42,13 @@ class ExecutorCommandKind(StrEnum):
 
     ``deadline_prepare`` and ``deadline_commit`` are the host's copies of an extension's two
     messages (section 6.6, D30: "the host sends the same over the executor link"), idempotent
-    by the extension's decision id whichever path brings them first."""
+    by the extension's decision id whichever path brings them first.
+
+    R3 adds ``open_process`` and ``close_process`` (R3 section 6.2): the one executor dispatch
+    of an interactive Claude Code process, whose exec token and exec control token serve all
+    its turns. A process has neither a task nor a deadline (each turn brings its task), so
+    these are not forms of ``open_tools`` and ``close_tools``; both are idempotent by the
+    dispatch id too."""
 
     OPEN_TOOLS = "open_tools"
     FREEZE_TOOLS = "freeze_tools"
@@ -49,14 +59,18 @@ class ExecutorCommandKind(StrEnum):
     DELIVER_REPLY = "deliver_reply"
     RESERVE_CAPACITY = "reserve_capacity"
     CANCEL_RESERVATION = "cancel_reservation"
+    # R3 (section 6.2): an interactive process's dispatch
+    OPEN_PROCESS = "open_process"
+    CLOSE_PROCESS = "close_process"
 
 
 @dataclass(frozen=True, slots=True)
 class ExecutorCommand:
     """One instruction to the executor: id, sequence and the executor's epoch.
 
-    ``open_tools`` carries the dispatch id, the exec token's digest and ``deadline_at``; the
-    executor answers with a :class:`~orbital_core.bridges.models.launcher_command.CommandReceipt`.
+    ``open_tools`` carries the dispatch id, the exec token's digest and ``deadline_at``, and
+    ``open_process`` an interactive process's (:class:`OpenProcess`); the executor answers with
+    a :class:`~orbital_core.bridges.models.launcher_command.CommandReceipt`.
     The executor's records are evidence only: matching sequences never prove that a command
     did not run (section 8.6).
     """
@@ -415,6 +429,157 @@ class ExecutorReservation:
             ),
             read_enum(document, "state", ReservationState, what),
             dispatch_id,
+            read_time(document, "created_at", what),
+            read_time(document, "updated_at", what),
+        )
+
+
+EXECUTOR_PROCESSES_PATH = "/x1/processes"
+"""The executor's records of interactive processes' dispatches (R3 section 6.2):
+``GET /x1/processes`` answers ``{"boot_ns", "processes"}``, those not closed, and
+``GET /x1/processes/<dispatch_id>`` answers ``{"boot_ns", "process"}``, the process ``null``
+when the executor stores none by that id."""
+
+
+class ExecutorProcessState(StrEnum):
+    """An interactive process's executor dispatch (R3 section 6.2).
+
+    * ``open``: ``open_process`` was applied: the process's tokens name this dispatch, and its
+      worker credential was issued and persisted before the answer;
+    * ``closed``: ``close_process`` was applied; the tokens and the credential name nothing
+      that runs;
+    * ``lost``: an earlier executor process opened it, so its credential died with that
+      process and was closed at this one's start, and its tokens are refused;
+      ``close_process`` still answers ``applied`` and closes it.
+    """
+
+    OPEN = "open"
+    CLOSED = "closed"
+    LOST = "lost"
+
+
+class ProcessRefusal(StrEnum):
+    """Why the executor refused ``open_process`` or ``close_process`` (R3 section 6.2): the
+    reason of its ``refused`` receipt. A payload that does not parse is ``invalid_payload``,
+    as for every command.
+
+    * ``dispatch_conflict``: ``open_process`` names a dispatch id the executor holds for a
+      task's dispatch, or for a process's with other fields; nothing is opened;
+    * ``dispatch_lost``: ``open_process`` repeats the fields of a dispatch that is closed, or
+      lost to an executor restart; it is answered with the dispatch's record and never opened
+      again;
+    * ``token_reused``: a digest ``open_process`` carries already names another dispatch;
+    * ``dispatch_unknown``: ``close_process`` names no process dispatch the executor holds.
+    """
+
+    DISPATCH_CONFLICT = "dispatch_conflict"
+    DISPATCH_LOST = "dispatch_lost"
+    TOKEN_REUSED = "token_reused"  # noqa: S105 - a refusal reason, not a token
+    DISPATCH_UNKNOWN = "dispatch_unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class OpenProcess:
+    """``open_process``'s payload (R3 section 6.2): an interactive Claude Code process's
+    dispatch id, the session it runs, and the SHA-256 digests of its exec token and exec
+    control token, which serve all its turns (R1a section 7.4). It has no task and no
+    deadline: each turn brings its task (R3 section 6.3).
+
+    The host sends it before the launcher starts the process, so the tokens are known before
+    the process exists. It carries no worker credential: the executor issues the process's
+    own and stores only its digest, since the exec service gives it to each command. A copy
+    with the same fields is answered with the dispatch's record; other fields under the same
+    dispatch id are a conflict (:class:`ProcessRefusal`)."""
+
+    dispatch_id: str
+    session_id: str
+    exec_token_sha256: str
+    control_token_sha256: str
+
+    KEYS: ClassVar[frozenset[str]] = frozenset(
+        {"dispatch_id", "session_id", "exec_token_sha256", "control_token_sha256"}
+    )
+
+    def __post_init__(self) -> None:
+        what = "open_process"
+        check_uuid(self.dispatch_id, f"{what}.dispatch_id")
+        check_uuid(self.session_id, f"{what}.session_id")
+        for name in ("exec_token_sha256", "control_token_sha256"):
+            if not is_sha256(getattr(self, name)):
+                raise ValueError(f"{what}.{name} must be a lowercase hex SHA-256 digest")
+        if self.exec_token_sha256 == self.control_token_sha256:
+            raise ValueError(f"{what}: the two tokens must differ")
+
+    def to_dict(self) -> dict[str, Any]:
+        """The payload as sent, and as recorded: it holds digests only."""
+        return {
+            "dispatch_id": self.dispatch_id,
+            "session_id": self.session_id,
+            "exec_token_sha256": self.exec_token_sha256,
+            "control_token_sha256": self.control_token_sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object, what: str = "open_process") -> Self:
+        """Strictly parse the payload."""
+        document = require_object(value, what)
+        require_exact_keys(document, cls.KEYS, what)
+        return cls(
+            dispatch_id=read_uuid(document, "dispatch_id", what),
+            session_id=read_uuid(document, "session_id", what),
+            exec_token_sha256=read_sha256(document, "exec_token_sha256", what),
+            control_token_sha256=read_sha256(document, "control_token_sha256", what),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutorProcess:
+    """The executor's record of an interactive process's dispatch (R3 section 6.2): its
+    dispatch and session, its state and its times, as :class:`ExecutorReservation` has them.
+    It is ``GET /x1/processes/<dispatch_id>``'s answer and the detail of a process command's
+    receipt. It holds no token and no digest: the host holds the tokens' digests, and only
+    the executor needs the credential's."""
+
+    dispatch_id: str
+    session_id: str
+    state: ExecutorProcessState
+    created_at: datetime
+    updated_at: datetime
+
+    KEYS: ClassVar[frozenset[str]] = frozenset(
+        {"dispatch_id", "session_id", "state", "created_at", "updated_at"}
+    )
+
+    def __post_init__(self) -> None:
+        what = "executor_process"
+        check_uuid(self.dispatch_id, f"{what}.dispatch_id")
+        check_uuid(self.session_id, f"{what}.session_id")
+        if not isinstance(self.state, ExecutorProcessState):
+            raise ValueError(f"{what}.state must be an ExecutorProcessState")
+        check_time(self.created_at, f"{what}.created_at")
+        check_time(self.updated_at, f"{what}.updated_at")
+        if self.updated_at < self.created_at:
+            raise ValueError("a process dispatch is not updated before it was created")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Wire form."""
+        return {
+            "dispatch_id": self.dispatch_id,
+            "session_id": self.session_id,
+            "state": self.state.value,
+            "created_at": format_time(self.created_at),
+            "updated_at": format_time(self.updated_at),
+        }
+
+    @classmethod
+    def from_dict(cls, value: object, what: str = "executor_process") -> Self:
+        """Strictly parse the wire form."""
+        document = require_object(value, what)
+        require_exact_keys(document, cls.KEYS, what)
+        return cls(
+            read_uuid(document, "dispatch_id", what),
+            read_uuid(document, "session_id", what),
+            read_enum(document, "state", ExecutorProcessState, what),
             read_time(document, "created_at", what),
             read_time(document, "updated_at", what),
         )
