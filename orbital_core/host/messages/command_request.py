@@ -857,21 +857,59 @@ class DecideArgs:
 
 @dataclass(frozen=True, slots=True)
 class SetModeArgs:
-    """``engagement.set_mode``: switch the engagement's execution mode (plan R3 D9)."""
+    """``engagement.set_mode``: switch the engagement's execution mode (plan R3 D9).
+
+    Switching is a fenced action of yours (plan R3 6.2), but before a process exists its five
+    fence values do not, so the arguments carry what the operator saw, as ``terminal.restart``
+    does: the selected session and the selection's revision (both ``None`` when no session was
+    shown), and the live terminal with its writer generation (both ``None`` when none was
+    shown). The two pairs are independent: a terminal can outlive the engagement whose session
+    it was started for, so it is named whether or not a session is selected. The host refuses
+    any difference from its own state (``denied: stale_fence``).
+    """
 
     engagement_id: str
     mode: ExecutionMode
+    claude_session_id: str | None
+    selection_revision: int | None
+    terminal_id: str | None
+    writer_generation: int | None
 
-    KEYS: ClassVar[frozenset[str]] = frozenset({"engagement_id", "mode"})
+    KEYS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "engagement_id",
+            "mode",
+            "claude_session_id",
+            "selection_revision",
+            "terminal_id",
+            "writer_generation",
+        }
+    )
 
     def __post_init__(self) -> None:
         check_uuid(self.engagement_id, "args.engagement_id")
         if not isinstance(self.mode, ExecutionMode):
             raise ValueError("args.mode must be an ExecutionMode")
+        check_uuid(self.claude_session_id, "args.claude_session_id", optional=True)
+        if self.selection_revision is not None:
+            check_non_negative_int(self.selection_revision, "args.selection_revision")
+        check_uuid(self.terminal_id, "args.terminal_id", optional=True)
+        _check_generation(self.writer_generation, "args.writer_generation", optional=True)
+        if (self.claude_session_id is None) != (self.selection_revision is None):
+            raise ValueError("args.selection_revision is set exactly with args.claude_session_id")
+        if (self.terminal_id is None) != (self.writer_generation is None):
+            raise ValueError("args.writer_generation is set exactly with args.terminal_id")
 
     def to_dict(self) -> dict[str, Any]:
         """Wire form."""
-        return {"engagement_id": self.engagement_id, "mode": self.mode.value}
+        return {
+            "engagement_id": self.engagement_id,
+            "mode": self.mode.value,
+            "claude_session_id": self.claude_session_id,
+            "selection_revision": self.selection_revision,
+            "terminal_id": self.terminal_id,
+            "writer_generation": self.writer_generation,
+        }
 
     @classmethod
     def from_dict(cls, value: object) -> Self:
@@ -880,8 +918,12 @@ class SetModeArgs:
         document = require_object(value, what)
         require_exact_keys(document, cls.KEYS, what)
         return cls(
-            read_uuid(document, "engagement_id", what),
-            read_enum(document, "mode", ExecutionMode, what),
+            engagement_id=read_uuid(document, "engagement_id", what),
+            mode=read_enum(document, "mode", ExecutionMode, what),
+            claude_session_id=read_optional_uuid(document, "claude_session_id", what),
+            selection_revision=read_optional_int(document, "selection_revision", what),
+            terminal_id=read_optional_uuid(document, "terminal_id", what),
+            writer_generation=read_optional_int(document, "writer_generation", what),
         )
 
 
