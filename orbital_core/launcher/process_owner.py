@@ -6,23 +6,40 @@ process from the launcher's main thread, which lives as long as the launcher. Th
 short pre-exec helper run with the launcher's own interpreter, single-threaded, which in this
 order:
 
-1. joins the dispatch's cgroup (still as the launcher's user, the cgroup's owner);
+1. joins the dispatch's cgroup (still as the launcher's user, the cgroup's owner), and for a
+   terminal launch then makes the terminal its controlling terminal (below);
 2. builds the Landlock ruleset;
 3. drops to ``claude-run`` with the ``CAP_SETUID`` and ``CAP_SETGID`` of the launcher's grant
    (``CAP_SETUID``, ``CAP_SETGID`` and ``CAP_KILL``: S-LG2 as ``notes/R1a-amendment.md``
    amends it);
 4. clears its ambient capabilities and empties its other sets, so the executed program holds
    none (a change between two non-root users keeps them otherwise);
-5. only then sets ``PR_SET_PDEATHSIG`` to SIGKILL, since a change of user clears it, and checks
+5. for a terminal launch, marks its project trusted in Claude Code's own state (below);
+6. only then sets ``PR_SET_PDEATHSIG`` to SIGKILL, since a change of user clears it, and checks
    that its parent is still the launcher, exiting otherwise;
-6. sets ``no_new_privs`` and applies the ruleset;
-7. executes the binary through the per-launch link, with the explicit environment and flags it
+7. sets ``no_new_privs`` and applies the ruleset;
+8. executes the binary through the per-launch link, with the explicit environment and flags it
    was given.
 
 No trampoline runs under the ruleset: the helper applies it and executes the binary. A status
 pipe tells the launcher whether the binary was executed or which step failed. The link is
 removed once the process has started (at its first sign of life: a hook call or a line of
 output; for a script the interpreter must still open it by that path).
+
+A terminal launch starts the interactive process (plan R3 sections 6.1 and 6.2). Its caller
+opens the terminal and gives its slave side, which the process gets as its standard input,
+output and error, with no pipes. The helper, the leader of a new session, makes that terminal
+its controlling terminal (``TIOCSCTTY``) right after it joins the cgroup, before it changes
+user or applies the ruleset, so Ctrl-C and a resize reach the process as signals, as in a
+real terminal. A print launch has its pipes and no terminal step.
+
+A terminal launch also marks its project, the plan's working directory, trusted, as the
+interactive program asks before it works in a folder. After the capability drop, as the run
+user, the helper sets ``projects[<project>].hasTrustDialogAccepted`` in the run user's
+``~/.claude.json``, Claude Code's own state (:func:`accept_trust`). It writes that file in
+place, never a new file renamed over it: the ruleset, built before the user change, names the
+file by the inode it opened then. An absent file fails the launch (``trust``): a file made
+now would be outside the ruleset, which leaves out the paths that do not exist.
 
 The kernel's ``cgroup.events`` confirms a freeze (``frozen 1``) and an exit (``populated 0``).
 At its own start the launcher kills every dispatch cgroup a previous incarnation left, and
@@ -39,6 +56,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import fcntl
 import json
 import logging
 import os
@@ -47,6 +65,7 @@ import select
 import signal
 import stat
 import subprocess
+import termios
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -83,6 +102,10 @@ START_TIMEOUT_SECONDS = 30.0
 CHILD_UMASK = 0o002
 POLL_SECONDS = 0.005
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+# A terminal launch's trust (``accept_trust``): the key Claude Code keeps per folder in its
+# own state, and the largest state file the helper changes.
+TRUST_KEY = "hasTrustDialogAccepted"
+TRUST_FILE_LIMIT = 32 * 1024 * 1024
 
 _BOOTSTRAP = (
     "import sys\n"
@@ -105,8 +128,9 @@ WRAPPERS = {
 
 
 class LaunchError(Exception):
-    """The process did not start; *step* names the step that failed (``cgroup``, ``landlock``,
-    ``user``, ``capabilities``, ``parent``, ``ruleset``, ``exec``, ``helper``)."""
+    """The process did not start; *step* names the step that failed (``cgroup``, ``terminal``
+    for a terminal launch, ``landlock``, ``user``, ``capabilities``, ``trust`` for a terminal
+    launch, ``parent``, ``ruleset``, ``exec``, ``helper``)."""
 
     def __init__(self, step: str, message: str) -> None:
         super().__init__(f"{step}: {message}")
@@ -366,7 +390,15 @@ class LaunchDirectory:
 
 @dataclass(frozen=True, slots=True)
 class LaunchPlan:
-    """Everything one launch needs; ``argv[0]`` is the per-launch link."""
+    """Everything one launch needs; ``argv[0]`` is the per-launch link.
+
+    ``terminal_fd`` is set for a terminal launch only: the slave side of the terminal the caller
+    opened, which the process gets as its standard input, output and error and as its
+    controlling terminal. The caller keeps it, and closes it once the launch has returned or
+    failed.
+
+    ``trust_file``, for a terminal launch only, is the run user's ``~/.claude.json``, where the
+    helper marks ``cwd`` trusted before the binary starts (:func:`accept_trust`)."""
 
     dispatch_id: str
     argv: tuple[str, ...]
@@ -375,11 +407,26 @@ class LaunchPlan:
     rules: LandlockRules
     run_user: RunUser
     cgroup: Cgroup
+    terminal_fd: int | None = None
+    trust_file: Path | None = None
+
+    def __post_init__(self) -> None:
+        fd = self.terminal_fd
+        if fd is not None and (isinstance(fd, bool) or not isinstance(fd, int) or fd < 0):
+            raise ValueError("a launch plan's terminal_fd is a descriptor or None")
+        trust = self.trust_file
+        if trust is not None:
+            if not isinstance(trust, Path) or not trust.is_absolute():
+                raise ValueError("a launch plan's trust_file is an absolute Path or None")
+            if fd is None:
+                raise ValueError("a launch plan's trust_file is for a terminal launch only")
 
 
 @dataclass(slots=True)
 class Launched:
-    """A process the helper executed: its handle, incarnation and cgroup."""
+    """A process the helper executed: its handle, incarnation and cgroup. A terminal launch's
+    process has no pipes (its ``stdin``, ``stdout`` and ``stderr`` are ``None``): its caller
+    holds the terminal's master side."""
 
     process: subprocess.Popen[bytes]
     incarnation: ProcessIncarnation
@@ -526,6 +573,11 @@ class ProcessOwner:
             return self._launch(plan)
 
     def _launch(self, plan: LaunchPlan) -> Launched:
+        stdio = subprocess.PIPE
+        if plan.terminal_fd is not None:
+            if not os.isatty(plan.terminal_fd):
+                raise LaunchError("terminal", f"descriptor {plan.terminal_fd} is not a terminal")
+            stdio = plan.terminal_fd
         read_fd, write_fd = os.pipe()
         spec = {
             "status_fd": write_fd,
@@ -537,6 +589,10 @@ class ProcessOwner:
             "parent_pid": os.getpid(),
             "argv": list(plan.argv),
         }
+        if plan.terminal_fd is not None:
+            spec["terminal"] = True
+        if plan.trust_file is not None:
+            spec["trust"] = {"file": str(plan.trust_file), "project": str(plan.cwd)}
         argv = [
             self.python,
             "-I",
@@ -547,9 +603,9 @@ class ProcessOwner:
         try:
             process = subprocess.Popen(  # noqa: S603 - the launcher's own interpreter and helper
                 argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdin=stdio,
+                stdout=stdio,
+                stderr=stdio,
                 env=dict(plan.environment),
                 cwd=plan.cwd,
                 pass_fds=(write_fd,),
@@ -634,7 +690,7 @@ def _remove_tree(path: Path) -> None:
 
 
 def child_main(spec_text: str) -> NoReturn:
-    """Steps 1-7 of the module docstring; never returns."""
+    """Steps 1-8 of the module docstring; never returns."""
     step = "spec"
     status_fd = -1
     try:
@@ -642,6 +698,11 @@ def child_main(spec_text: str) -> NoReturn:
         status_fd = int(spec["status_fd"])
         step = "cgroup"
         Path(spec["cgroup"], "cgroup.procs").write_text(str(os.getpid()), encoding="ascii")
+        if spec.get("terminal") is True:
+            step = "terminal"
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            if os.tcgetpgrp(0) != os.getpgrp():
+                raise OSError("the terminal did not become the controlling terminal")
         step = "landlock"
         ruleset, _ = create_ruleset(LandlockRules.from_dict(spec["rules"]))
         step = "user"
@@ -657,6 +718,10 @@ def child_main(spec_text: str) -> NoReturn:
         if libc.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0:
             raise OSError(ctypes.get_errno(), "PR_CAP_AMBIENT_CLEAR_ALL failed")
         _drop_capabilities(libc)
+        trust = spec.get("trust")
+        if trust is not None:
+            step = "trust"
+            accept_trust(Path(trust["file"]), str(trust["project"]))
         step = "parent"
         if libc.prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
             raise OSError(ctypes.get_errno(), "PR_SET_PDEATHSIG failed")
@@ -696,6 +761,80 @@ def _drop_capabilities(libc: ctypes.CDLL) -> None:
     data = (_CapData * 2)()
     if libc.capset(ctypes.byref(header), data) != 0:
         raise OSError(ctypes.get_errno(), "capset failed")
+
+
+def accept_trust(path: Path, project: str) -> bool:
+    """Mark *project* trusted in Claude Code's own state at *path*, the run user's
+    ``~/.claude.json``: ``projects[project].hasTrustDialogAccepted`` becomes ``true``, every
+    other key kept. Returns whether the file was written: nothing is written when the key is
+    already ``true``.
+
+    The file is never opened through a link, and is changed only when it is a regular file of
+    at most :data:`TRUST_FILE_LIMIT` bytes holding a JSON object whose ``projects``, and whose
+    entry for *project*, are objects when present; otherwise :class:`OSError` (an absent file
+    too) or :class:`ValueError`, and the file is left as it was. It is written back in place,
+    keeping its inode and mode, with two-space indentation, then synced; a failure while it
+    writes (a full disk) can leave it damaged."""
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        if info.st_size > TRUST_FILE_LIMIT:
+            raise OSError(f"{path} is larger than {TRUST_FILE_LIMIT} bytes")
+        data = b""
+        while len(data) <= TRUST_FILE_LIMIT:
+            chunk = os.pread(fd, TRUST_FILE_LIMIT + 1 - len(data), len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > TRUST_FILE_LIMIT:
+            raise OSError(f"{path} is larger than {TRUST_FILE_LIMIT} bytes")
+        try:
+            encoded = _trusted_state(data, path, project)
+        except RecursionError:
+            raise ValueError(f"{path} nests too deeply") from None
+        if encoded is None:
+            return False
+        if len(encoded) > TRUST_FILE_LIMIT:
+            raise ValueError(f"{path} would be larger than {TRUST_FILE_LIMIT} bytes")
+        view = memoryview(encoded)
+        written = 0
+        while written < len(view):
+            count = os.pwrite(fd, view[written:], written)
+            if count <= 0:
+                raise OSError(f"{path}: the write made no progress")
+            written += count
+        os.ftruncate(fd, len(view))
+        os.fsync(fd)
+        return True
+    finally:
+        os.close(fd)
+
+
+def _trusted_state(data: bytes, path: Path, project: str) -> bytes | None:
+    """*data*, the state file's bytes, with *project* marked trusted, as written back, or
+    ``None`` when it is marked already; :class:`ValueError` when *data* is not such a file."""
+    document = json.loads(data.decode("utf-8"), parse_constant=_no_constant)
+    if not isinstance(document, dict):
+        raise ValueError(f"{path} does not hold a JSON object")
+    projects = document.setdefault("projects", {})
+    if not isinstance(projects, dict):
+        raise ValueError(f"{path}: its projects are not an object")
+    entry = projects.setdefault(project, {})
+    if not isinstance(entry, dict):
+        raise ValueError(f"{path}: the entry for {project} is not an object")
+    if entry.get(TRUST_KEY) is True:
+        return None
+    entry[TRUST_KEY] = True
+    text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+    # A lone surrogate, which JSON (and the CLI) writes as an escape, goes back as its escape.
+    return text.encode("utf-8", "backslashreplace")
+
+
+def _no_constant(name: str) -> NoReturn:
+    raise ValueError(f"{name} is not a JSON value")
 
 
 def is_regular_executable(path: Path) -> bool:
