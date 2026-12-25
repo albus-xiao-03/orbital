@@ -9,7 +9,9 @@ here is the executor of Claude Code's tool commands, one per worker sandbox user
   hello, the host's lease, the host's tool commands, their receipts and the executor's state,
   and from R2 the replies the host delivers (``deliver_reply``) and their receipts, and the
   capacity reservations it asks for (``reserve_capacity``, ``cancel_reservation``) with the
-  outbox's free capacity;
+  outbox's free capacity, and from R3 (section 6.2) each interactive Claude Code process's
+  dispatch (``open_process``, ``close_process``) and the executor's record of it
+  (``GET /x1/processes``, :mod:`.monitor_endpoints`);
 - ``/e1/``, the exec service, under each dispatch's own tokens (:mod:`.exec_service`): the
   commands the launcher's exec client sends, and its control operations;
 - the worker socket (R2 sections 6.4, 7.3; :mod:`.worker_server`), where ``orbital-report``
@@ -23,8 +25,10 @@ answer that depends on it; its evidence stream is the host's to read (``GET /x1/
 from R2 the worker's events too: the control events with the state, the milestones at
 ``GET /x1/progress``. At start the executor sweeps what an earlier incarnation left (its
 dispatch cgroups killed, every dispatch it had stated ``lost``, every reporting window it left
-open closed ``executor_restarted``) before it answers anyone, under a new epoch, and notes its
-outbox's newest sequence then: every event the epoch writes is numbered above it.
+open closed ``executor_restarted``, and from R3 every interactive process's dispatch it left
+open ``lost`` and its worker credential closed) before it answers anyone, under a new epoch,
+and notes its outbox's newest sequence then: every event the epoch writes is numbered above
+it.
 
 R2's layout: the ``orbital-report`` shim is written to ``<state>/bin`` at start. When the
 commands run as another user than the executor, the state directory is ``0711`` and ``bin/``
@@ -69,6 +73,8 @@ from orbital_core.bridges.models.executor_command import (
     DeliverReply,
     ExecutorCommand,
     ExecutorCommandKind,
+    OpenProcess,
+    ProcessRefusal,
 )
 from orbital_core.bridges.models.launcher_command import (
     CommandReceipt,
@@ -80,6 +86,8 @@ from orbital_core.bridges.models.utils import (
     format_time,
     is_epoch,
     is_uuid,
+    read_uuid,
+    require_exact_keys,
     utc_now,
 )
 from orbital_core.bridges.reports.capability_registry import (
@@ -92,10 +100,19 @@ from orbital_core.bridges.reports.report_outbox import ReportOutbox, ReportStore
 from orbital_core.bridges.server.errors import ExecutorRefusalError, ExecutorStartError
 from orbital_core.bridges.server.exec_service import ExecServer
 from orbital_core.bridges.server.executor_store_schema import ExecutorStoreError
+from orbital_core.bridges.server.monitor_endpoints import ProcessReads
 from orbital_core.bridges.server.request_handler import ExecutorLinkServer
 from orbital_core.bridges.server.scope_lock import LockHeldError, ScopeLock
 from orbital_core.bridges.server.server_config import ServerConfig
-from orbital_core.bridges.server.task_registry import TaskRegistry
+from orbital_core.bridges.server.task_registry import (
+    PROCESS_CLOSED,
+    PROCESS_LOST,
+    PROCESS_OPEN,
+    PROCESS_STATES,
+    TaskRegistry,
+    process_fields,
+    process_record,
+)
 from orbital_core.bridges.server.task_supervisor import (
     LIVE_STATES,
     ClockSample,
@@ -298,6 +315,14 @@ class BridgeServer:
                 f"the reporting windows an earlier executor left open cannot be closed ({exc})"
             ) from None
         try:
+            # R3: so did each interactive process's worker credential; its dispatch is marked
+            # lost once the supervisor runs (below).
+            credentials_closed = reports.startup_processes()
+        except ReportStoreError as exc:
+            raise ExecutorStartError(
+                f"the process credentials an earlier executor left open cannot be closed ({exc})"
+            ) from None
+        try:
             # R2 L427: every event this epoch writes is numbered above it, so the host reads
             # a store restored from a copy on from here (the closures above wrote no event).
             self._epoch_start_seq = outbox.latest_seq()
@@ -390,6 +415,7 @@ class BridgeServer:
         )
         self._supervisor = supervisor
         lost = supervisor.reconcile(swept)
+        self._lose_processes(credentials_closed)
         self._append(
             "executor_started",
             detail={
@@ -615,8 +641,10 @@ class BridgeServer:
             self._append("time_bound_restored", detail={"boot_ns": measurement.boot_ns})
         return kept
 
-    def _append(self, kind: str, *, detail: Mapping[str, Any] | None = None) -> int:
-        return self._require_supervisor().append(kind, detail=detail)
+    def _append(
+        self, kind: str, *, dispatch_id: str | None = None, detail: Mapping[str, Any] | None = None
+    ) -> int:
+        return self._require_supervisor().append(kind, dispatch_id=dispatch_id, detail=detail)
 
     def _report_cutoff(self, dispatch_id: str) -> CloseReason | None:
         """The capability registry's hook at each admission instant: the supervisor's
@@ -627,7 +655,8 @@ class BridgeServer:
 
     def _live_token_digests(self) -> list[str]:
         """The capability registry's credential guard's hook (R2 section 6.6): the exec and
-        exec control token digests of the live dispatches, as ``open_tools`` recorded them.
+        exec control token digests of the live dispatches, as ``open_tools`` recorded them,
+        and from R3 those of each open interactive process's dispatch (``open_process``).
         Raises :class:`ReportStoreError` when the record cannot be read, so the report
         waiting for them is refused whole (``503``)."""
         registry = self._registry
@@ -635,11 +664,35 @@ class BridgeServer:
             return []
         try:
             rows = registry.dispatches(states=LIVE_STATES)
+            rows += registry.process_dispatches(states=(PROCESS_OPEN,))
         except ExecutorStoreError as exc:
             raise ReportStoreError(str(exc)) from None
         return [
             digest for row in rows for digest in (row.exec_token_sha256, row.control_token_sha256)
         ]
+
+    def _lose_processes(self, credentials_closed: list[str]) -> None:
+        """At start, once the supervisor runs (R3 section 6.2): every interactive process's
+        dispatch an earlier executor process left open is ``lost``, its row and the record
+        ``process_lost`` written together. Its worker credential died with that process:
+        :meth:`CapabilityRegistry.startup_processes` closed it just before
+        (*credentials_closed* names those), unless that process stopped before writing it or
+        after closing it. Its exec token serves no command from now on, as R1a refuses an
+        earlier incarnation's dispatch."""
+        registry = self._require_registry()
+        closed = set(credentials_closed)
+        now = utc_now()
+        for row in registry.process_dispatches(states=(PROCESS_OPEN,)):
+            with registry.transaction():
+                registry.set_process_state(row, PROCESS_LOST, now, lost_cause="executor_restarted")
+                self._append(
+                    "process_lost",
+                    dispatch_id=row.dispatch_id,
+                    detail={
+                        "cause": "executor_restarted",
+                        "credential_closed": row.dispatch_id in closed,
+                    },
+                )
 
     # --- /x1/hello and lease ---------------------------------------------------------------------
 
@@ -791,6 +844,15 @@ class BridgeServer:
         supervisor = self._require_supervisor()
         kind = command.kind
         if kind is ExecutorCommandKind.OPEN_TOOLS:
+            if self._names_process(command.payload):
+                # R3: the id is an interactive process's dispatch, which the supervisor
+                # never reads; it would meet the record's key.
+                return _receipt(
+                    command,
+                    ReceiptState.REFUSED,
+                    "dispatch_conflict",
+                    {"dispatch_id": command.payload["dispatch_id"]},
+                )
             state, reason, detail = supervisor.open_tools(command.command_id, command.payload)
         elif kind is ExecutorCommandKind.FREEZE_TOOLS:
             state, reason, detail = supervisor.freeze_tools(command.payload)
@@ -807,6 +869,10 @@ class BridgeServer:
             ExecutorCommandKind.CANCEL_RESERVATION,
         ):
             return self._reservation_command(command)
+        elif kind is ExecutorCommandKind.OPEN_PROCESS:
+            return self._open_process(command)
+        elif kind is ExecutorCommandKind.CLOSE_PROCESS:
+            return self._close_process(command)
         else:  # pragma: no cover - every kind is handled
             return _receipt(command, ReceiptState.REFUSED, "not_implemented", {"kind": kind.value})
         return _receipt(command, ReceiptState(state), reason, detail)
@@ -855,6 +921,141 @@ class BridgeServer:
         reason = None if outcome.reason is None else outcome.reason.value
         return _receipt(command, outcome.state, reason, outcome.detail)
 
+    def _names_process(self, payload: Mapping[str, Any]) -> bool:
+        """Whether *payload*'s ``dispatch_id`` names an interactive process's dispatch (R3
+        section 6.2), which the supervisor never sees: its accessors return task dispatches
+        only."""
+        dispatch_id = payload.get("dispatch_id")
+        if not isinstance(dispatch_id, str):
+            return False
+        return self._require_registry().process_dispatch(dispatch_id) is not None
+
+    def _open_process(self, command: ExecutorCommand) -> CommandReceipt:
+        """``open_process`` (R3 section 6.2): the one dispatch of an interactive Claude Code
+        process, which serves all its turns under the exec token and exec control token whose
+        digests it names; idempotent by its dispatch id too. Before anything is written:
+
+        - a dispatch by that id with other fields, or a task's: ``dispatch_conflict``;
+        - the same fields for one closed or lost: ``dispatch_lost``, with its record;
+        - the same fields for one open: ``applied``, with its record, its worker credential
+          issued if a failed write left it missing;
+        - a digest that another dispatch holds: ``token_reused``.
+
+        Otherwise its row (``open``) and the record ``process_opened`` are written together,
+        then the capability registry issues its worker credential, the digest stored before
+        the receipt (:meth:`CapabilityRegistry.issue_process`). A credential that cannot be
+        stored refuses the command whole (``503 storage_unavailable``, no receipt), so the
+        host sends it again and the copy issues it; should the executor stop first, its next
+        start finds the dispatch open and marks it lost."""
+        try:
+            opened = OpenProcess.from_dict(command.payload)
+        except ValueError as exc:
+            return _receipt(command, ReceiptState.REFUSED, "invalid_payload", {"message": str(exc)})
+        registry = self._require_registry()
+        dispatch_id = opened.dispatch_id
+        row = registry.process_dispatch(dispatch_id)
+        if row is None:
+            if registry.dispatch(dispatch_id) is not None:
+                return _receipt(
+                    command,
+                    ReceiptState.REFUSED,
+                    ProcessRefusal.DISPATCH_CONFLICT.value,
+                    {"dispatch_id": dispatch_id},
+                )
+            if registry.token_in_use(opened.exec_token_sha256, opened.control_token_sha256):
+                return _receipt(command, ReceiptState.REFUSED, ProcessRefusal.TOKEN_REUSED.value)
+            with registry.transaction():
+                registry.insert_process_dispatch(
+                    opened, command_id=command.command_id, at=utc_now()
+                )
+                self._append(
+                    "process_opened",
+                    dispatch_id=dispatch_id,
+                    detail={"session_id": opened.session_id},
+                )
+        elif process_fields(row) != opened:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                ProcessRefusal.DISPATCH_CONFLICT.value,
+                {"dispatch_id": dispatch_id},
+            )
+        elif row.state != PROCESS_OPEN:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                ProcessRefusal.DISPATCH_LOST.value,
+                process_record(row).to_dict(),
+            )
+        self._issue_process(dispatch_id)
+        return _receipt(command, ReceiptState.APPLIED, None, self._process_record(dispatch_id))
+
+    def _issue_process(self, dispatch_id: str) -> None:
+        """The open process dispatch's worker credential, issued once
+        (:meth:`CapabilityRegistry.issue_process`); a write that fails refuses the command
+        whole."""
+        try:
+            held = self.reports.issue_process(dispatch_id)
+        except ReportStoreError as exc:
+            raise ExecutorStoreError(f"the process credential could not be stored ({exc})") from exc
+        if not held:
+            # A close_process whose row write failed closed it; its copy closes the row.
+            self.log.warning(
+                "process dispatch %s is open, but its worker credential is closed", dispatch_id
+            )
+
+    def _close_process(self, command: ExecutorCommand) -> CommandReceipt:
+        """``close_process`` (R3 section 6.2): the interactive process's dispatch closed, its
+        worker credential first (:meth:`CapabilityRegistry.close_process`), then its row and
+        the record ``process_closed`` together; ``applied`` with its record, for a dispatch
+        closed already too, and a lost one is closed as well. No interactive process's
+        dispatch by that id (none, or a task's): ``dispatch_unknown``. A write that fails
+        refuses the command whole (``503 storage_unavailable``, no receipt), so the host sends
+        it again; should the executor stop between the two writes, its next start marks the
+        dispatch lost and the copy closes it."""
+        try:
+            require_exact_keys(command.payload, frozenset({"dispatch_id"}), "close_process")
+            dispatch_id = read_uuid(command.payload, "dispatch_id", "close_process")
+        except ValueError as exc:
+            return _receipt(command, ReceiptState.REFUSED, "invalid_payload", {"message": str(exc)})
+        registry = self._require_registry()
+        row = registry.process_dispatch(dispatch_id)
+        if row is None:
+            return _receipt(
+                command,
+                ReceiptState.REFUSED,
+                ProcessRefusal.DISPATCH_UNKNOWN.value,
+                {"dispatch_id": dispatch_id},
+            )
+        if row.state != PROCESS_CLOSED:
+            try:
+                credential_closed = self.reports.close_process(dispatch_id)
+            except ReportStoreError as exc:
+                raise ExecutorStoreError(
+                    f"the process credential could not be closed ({exc})"
+                ) from exc
+            with registry.transaction():
+                registry.set_process_state(
+                    row, PROCESS_CLOSED, utc_now(), closed_by=command.command_id
+                )
+                self._append(
+                    "process_closed",
+                    dispatch_id=dispatch_id,
+                    detail={
+                        "previous_state": PROCESS_STATES[row.state].value,
+                        "credential_closed": credential_closed,
+                    },
+                )
+        return _receipt(command, ReceiptState.APPLIED, None, self._process_record(dispatch_id))
+
+    def _process_record(self, dispatch_id: str) -> dict[str, Any]:
+        """The executor's record of a process dispatch as stored: a process command's receipt
+        detail."""
+        row = self._require_registry().process_dispatch(dispatch_id)
+        if row is None:  # pragma: no cover - a process dispatch's row is never removed
+            raise ExecutorStoreError(f"the process dispatch {dispatch_id} has no row")
+        return process_record(row).to_dict()
+
     def _outbox_free(self) -> int | None:
         """The outbox's free capacity now, for a command's answer (R2 section 7.2); ``None``,
         logged, when the record cannot be read, so the answer still goes out."""
@@ -891,6 +1092,17 @@ class BridgeServer:
             "reservation": None if stored is None else stored.to_dict(),
             "outbox_free": free,
         }
+
+    def processes_document(self) -> dict[str, Any]:
+        """``GET /x1/processes`` (R3 section 6.2): the interactive processes' dispatches not
+        closed (:meth:`.monitor_endpoints.ProcessReads.processes_document`)."""
+        return ProcessReads(self._require_registry(), boot=self._boot).processes_document()
+
+    def process_document(self, dispatch_id: str) -> dict[str, Any]:
+        """``GET /x1/processes/<dispatch_id>`` (R3 section 6.2): the executor's record of
+        that interactive process's dispatch, ``null`` when there is none."""
+        reads = ProcessReads(self._require_registry(), boot=self._boot)
+        return reads.process_document(dispatch_id)
 
     def command_status(self, command_id: str) -> dict[str, Any]:
         row = self._require_registry().command(command_id)
