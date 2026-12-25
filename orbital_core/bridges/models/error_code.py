@@ -97,6 +97,11 @@ class ErrorCode(StrEnum):
     THREAD_CHANGE_REFUSED = "thread_change_refused"
     STALE_REQUEST = "stale_request"
     STALE_PENDING = "stale_pending"
+    # rejected, v2 (R3 section 5.4): a delegation in interactive mode needs a live and ready
+    # terminal with Codex as its writer, and nothing falls back to headless
+    TERMINAL_UNAVAILABLE = "terminal_unavailable"
+    TERMINAL_NOT_READY = "terminal_not_ready"
+    HUMAN_IN_CONTROL = "human_in_control"
     # communication_error: no authoritative answer was obtained; the outcome is unknown
     CONNECTION_FAILED = "connection_failed"
     CONNECTION_INTERRUPTED = "connection_interrupted"
@@ -209,6 +214,9 @@ class ErrorCode(StrEnum):
                 | ErrorCode.THREAD_CHANGE_REFUSED
                 | ErrorCode.STALE_REQUEST
                 | ErrorCode.STALE_PENDING
+                | ErrorCode.TERMINAL_UNAVAILABLE
+                | ErrorCode.TERMINAL_NOT_READY
+                | ErrorCode.HUMAN_IN_CONTROL
             ):
                 return TaskStatus.REJECTED
             case (
@@ -271,8 +279,8 @@ class ErrorCode(StrEnum):
 
         ``outcome_unknown`` becomes a verified ``server_error``; a failure only v2 can name
         becomes ``executor_failed``, except ``execution_interrupted``, which is
-        ``internal_error``; a v2 refusal of the selection's state becomes ``server_busy`` and
-        any other v2 refusal ``invalid_request``.
+        ``internal_error``; a v2 refusal of the selection's or the terminal's state becomes
+        ``server_busy`` and any other v2 refusal ``invalid_request``.
         """
         if self.is_v1:
             return self
@@ -330,6 +338,9 @@ _V1_BUSY_CODES = frozenset(
         ErrorCode.RELAY_UNREACHABLE,
         ErrorCode.RELEASE_GATE_UNQUALIFIED,
         ErrorCode.TIME_BOUND_UNAVAILABLE,
+        ErrorCode.TERMINAL_UNAVAILABLE,
+        ErrorCode.TERMINAL_NOT_READY,
+        ErrorCode.HUMAN_IN_CONTROL,
     }
 )
 
@@ -339,7 +350,8 @@ _V1_BUSY_CODES = frozenset(
 # missing, unknown or expired credential or capability, 403 an authority that does not hold,
 # 404 an unknown id, 409 a state that refuses the request, 410 a cursor whose events are gone,
 # 413 a body over its bound, 429 a rate, quota or waiter bound reached, 503 a dependency that
-# is unavailable, so nothing was done. R3's relay codes are states that refuse a request (409).
+# is unavailable, so nothing was done. R3's relay and terminal codes are states that refuse a
+# request (409).
 _HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.INVALID_REQUEST: 400,
     ErrorCode.UNAUTHORIZED: 401,
@@ -409,4 +421,7 @@ _HTTP_STATUS: dict[ErrorCode, int] = {
     ErrorCode.THREAD_CHANGE_REFUSED: 409,
     ErrorCode.STALE_REQUEST: 409,
     ErrorCode.STALE_PENDING: 409,
+    ErrorCode.TERMINAL_UNAVAILABLE: 409,
+    ErrorCode.TERMINAL_NOT_READY: 409,
+    ErrorCode.HUMAN_IN_CONTROL: 409,
 }
