@@ -5,9 +5,10 @@ import SwiftUI
 /// host and links panels.
 ///
 /// Every panel is present and labelled. Both terminals can be shown together, each in its own
-/// resizable pane, or collapsed from the toolbar, and the conversation stays usable with both
-/// collapsed. A panel not built yet is a labelled placeholder that says what the host reports for
-/// its part.
+/// resizable pane with its own focus, scrollback and size, or collapsed from the toolbar, and the
+/// conversation stays usable with both collapsed. Collapsing a pane only stops reading its
+/// terminal, and sends the host nothing of its own. A panel not built yet is a labelled
+/// placeholder that says what the host reports for its part.
 struct WorkspaceView: View {
   @Environment(AppModel.self) private var model
   @SceneStorage("workspace.showsCodexTerminal") private var showsCodexTerminal = true
@@ -23,17 +24,17 @@ struct WorkspaceView: View {
             .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
             .layoutPriority(1)
           if showsCodexTerminal {
-            PlaceholderPanel(title: "Codex terminal", part: "terminals")
+            TerminalPaneView(pane: model.codexPane)
               .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
           }
           if showsClaudeTerminal {
-            PlaceholderPanel(title: "Claude terminal", part: "terminals")
+            TerminalPaneView(pane: model.claudePane)
               .frame(minWidth: 240, maxWidth: .infinity, maxHeight: .infinity)
           }
         }
         .frame(minHeight: 280, maxHeight: .infinity)
         HStack(spacing: 0) {
-          PlaceholderPanel(title: "Bridge reports", part: nil)
+          BridgeReportsView()
           Divider()
           PlaceholderPanel(title: "Git: Claude | Codex", part: "git")
           Divider()
@@ -50,11 +51,11 @@ struct WorkspaceView: View {
         Toggle(isOn: $showsCodexTerminal) {
           Label("Codex terminal", systemImage: "terminal")
         }
-        .help("Show or hide the Codex terminal")
+        .help("Show or hide the Codex terminal; hiding it only stops reading it")
         Toggle(isOn: $showsClaudeTerminal) {
           Label("Claude terminal", systemImage: "terminal.fill")
         }
-        .help("Show or hide the Claude terminal")
+        .help("Show or hide the Claude terminal; hiding it only stops reading it")
       }
     }
     .onAppear {
