@@ -13,9 +13,24 @@ that pid with its start time (``/proc/<pid>/stat``), which together name the pro
 ``PR_SET_PDEATHSIG`` follows the thread that created the child, so start a session from a
 thread that lives as long as the session should (the relay's TUI thread, R3 7.1).
 
+``PtySession.adopt`` takes instead a program another owner started with the slave as its
+controlling terminal and its standard input, output and error (the launcher's interactive
+process, R3 6.2). The session takes the master and reads it as above, but signals that
+program only through a pidfd taken at adoption, so a signal never reaches a process that
+reused the pid, and the owner's ``kill`` (its cgroup) ends what a signal does not. That kill
+is asked for once, by whichever of the session's two ends asks first: ``terminate``, or the
+reader when the PTY closes while the program still runs.
+
+A ``listener``, when given, gets each chunk right after the ring took it, under the ring's
+lock (``OutputRing.locked``), so a screen model it feeds has always consumed exactly the
+ring's bytes so far (R3 D10). A listener that fails is logged and gets no more output; the
+program and the ring carry on.
+
 The session ends when the program has exited and the PTY's output is drained: the ring is
 closed, then ``on_exit`` is called with the exit status (``Popen.returncode``: the exit code,
-or the negated signal number).
+or the negated signal number). If the PTY closes while the program still runs (it closed its
+terminal), the session first ends the program, once ``EXIT_SECONDS`` have passed without its
+exit showing.
 """
 
 from __future__ import annotations
@@ -51,6 +66,11 @@ POLL_SECONDS = 0.2
 DRAIN_SECONDS = 0.5
 """How long the reader keeps reading after the program exited while another process still
 holds the PTY's slave open (a child the program left behind)."""
+EXIT_SECONDS = 0.5
+"""How long the reader waits for the program's exit once the PTY has closed, before it takes
+the program as still running: a dying program's descriptors, the PTY's slave among them, close
+a moment before its exit can be waited for, and ``Popen.poll`` answers ``None`` while another
+thread waits for the process (``terminate``)."""
 STOP_GRACE_SECONDS = 5.0
 
 
@@ -66,7 +86,7 @@ class PtyProcess:
     start_time: int | None
     argv: tuple[str, ...]
     started_at: float
-    """``time.time()`` when it was started."""
+    """``time.time()`` when it was started (or adopted)."""
 
 
 class PtySession:
@@ -83,6 +103,7 @@ class PtySession:
         capacity: int = DEFAULT_CAPACITY,
         python: str = sys.executable,
         on_exit: Callable[[int], None] | None = None,
+        listener: Callable[[bytes], None] | None = None,
     ) -> None:
         if not argv:
             raise ValueError("no program to run")
@@ -102,6 +123,16 @@ class PtySession:
         self._reader: threading.Thread | None = None
         self._returncode: int | None = None
         self._ended = threading.Event()
+        self._listener = listener
+        self._listener_failed = False
+        self._pidfd: int | None = None
+        """An adopted program's pidfd, through which it is signalled; ``None`` otherwise."""
+        self._kill: Callable[[], bool] | None = None
+        """An adopted program's owner's kill (its cgroup); ``None`` otherwise."""
+        self._kill_asked = False
+        """Whether the owner's kill has been asked for, which happens once at most."""
+        self._signals = threading.Lock()
+        """Held while the pidfd is used or closed, and while ``_kill_asked`` is read and set."""
 
     # The program -------------------------------------------------------------------------
 
@@ -151,6 +182,80 @@ class PtySession:
             LOG.info("terminal program started (pid %s)", process.pid)
             return self._facts
 
+    @classmethod
+    def adopt(
+        cls,
+        process: subprocess.Popen[bytes],
+        master: int,
+        *,
+        argv: Sequence[str],
+        start_time: int | None,
+        rows: int,
+        columns: int,
+        kill: Callable[[], bool],
+        capacity: int = DEFAULT_CAPACITY,
+        on_exit: Callable[[int], None] | None = None,
+        listener: Callable[[bytes], None] | None = None,
+    ) -> PtySession:
+        """A running session for *process*, which another owner started with this PTY's slave
+        as its controlling terminal and standard input, output and error, after it set the
+        window size to *rows* by *columns*. The session takes *master*, which it closes at
+        the end, and reaps *process*, which nothing may have waited for. *argv* and
+        *start_time* are the program's facts; a process at that pid with another start time
+        is refused. *kill* ends the program and whatever it left (the owner's cgroup):
+        ``True`` once that is confirmed. On a failure nothing is taken: the caller still
+        holds *master* and *process*."""
+        session = cls(
+            argv,
+            environment={},
+            rows=rows,
+            columns=columns,
+            capacity=capacity,
+            on_exit=on_exit,
+            listener=listener,
+        )
+        if process.returncode is not None:
+            raise PtySessionError("the program has already been waited for")
+        try:
+            pidfd = os.pidfd_open(process.pid)
+        except OSError as exc:
+            raise PtySessionError(f"cannot take the program's process ({exc})") from None
+        if start_time is not None and proc_start_time(process.pid) != start_time:
+            os.close(pidfd)
+            raise PtySessionError("the process at the program's pid is another one")
+        with session._lock:
+            try:
+                os.set_blocking(master, False)
+            except OSError as exc:
+                os.close(pidfd)
+                raise PtySessionError(f"cannot take the terminal ({exc})") from None
+            session._master = master
+            session._process = process
+            session._pidfd = pidfd
+            session._kill = kill
+            session._facts = PtyProcess(
+                pid=process.pid, start_time=start_time, argv=tuple(argv), started_at=time.time()
+            )
+            reader = threading.Thread(
+                target=session._read_until_end,
+                args=(master, process),
+                name=f"pty-reader-{process.pid}",
+                daemon=True,
+            )
+            try:
+                reader.start()
+            except RuntimeError as exc:
+                session._master = None
+                session._process = None
+                session._pidfd = None
+                session._kill = None
+                session._facts = None
+                os.close(pidfd)
+                raise PtySessionError(f"cannot start the terminal's reader ({exc})") from None
+            session._reader = reader
+        LOG.info("terminal program adopted (pid %s)", process.pid)
+        return session
+
     def _resolve(self, program: str) -> str:
         if os.sep in program:
             return program
@@ -177,6 +282,11 @@ class PtySession:
     @property
     def running(self) -> bool:
         return self._process is not None and not self._ended.is_set()
+
+    @property
+    def listener_failed(self) -> bool:
+        """Whether the listener failed; it has had no output since."""
+        return self._listener_failed
 
     def wait(self, timeout: float | None = None) -> int | None:
         """Wait for the session to end; the exit status, or ``None`` at the timeout."""
@@ -225,26 +335,44 @@ class PtySession:
 
     def signal(self, signum: int) -> bool:
         """Send *signum* to the program's process group (the program leads it, since it
-        started a session); ``False`` when it has ended."""
+        started a session), or to an adopted program itself through its pidfd, which never
+        reaches a process that reused the pid; ``False`` when it has ended, or the kernel
+        refused the signal."""
         process = self._process
         if process is None or process.poll() is not None:
             return False
         try:
-            os.killpg(process.pid, signum)
+            with self._signals:
+                pidfd = self._pidfd
+                if pidfd is not None:
+                    signal.pidfd_send_signal(pidfd, signum)
+                elif self._kill is not None:
+                    return False
+                else:
+                    os.killpg(process.pid, signum)
         except ProcessLookupError:
+            return False
+        except PermissionError:
+            LOG.warning(
+                "signal %s to the terminal program was refused (pid %s)", signum, process.pid
+            )
             return False
         return True
 
     def terminate(self, grace: float = STOP_GRACE_SECONDS) -> int | None:
-        """``SIGTERM`` to the program's group, ``SIGKILL`` after *grace* seconds; the exit
-        status once the session has ended."""
+        """``SIGTERM`` as :meth:`signal` sends it, then ``SIGKILL`` to the program's group if it
+        still runs after *grace* seconds, or at once when the ``SIGTERM`` could not be sent (an
+        adopted program: its owner's ``kill``); the exit status once the session has ended."""
         if self._process is None:
             return None
         if self.signal(signal.SIGTERM) and self._process.poll() is None:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self._process.wait(grace)
         if self._process.poll() is None:
-            self.signal(signal.SIGKILL)
+            if self._kill is not None:
+                self._end_adopted(self._process.pid)
+            else:
+                self.signal(signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self._process.wait(grace)
         return self.wait(grace + DRAIN_SECONDS + POLL_SECONDS)
@@ -273,23 +401,67 @@ class PtySession:
                     raise
                 if not chunk:
                     break
-                self.ring.append(chunk)
+                with self.ring.locked():
+                    self.ring.append(chunk)
+                    self._notify(chunk, process.pid)
         except Exception:  # pragma: no cover - logged, then the session ends
             LOG.exception("the terminal reader failed (pid %s)", process.pid)
         finally:
             self._finish(master, process)
 
+    def _notify(self, chunk: bytes, pid: int) -> None:
+        """Give *chunk* to the listener (under the ring's lock); a listener that fails gets no
+        more output."""
+        listener = self._listener
+        if listener is None or self._listener_failed:
+            return
+        try:
+            listener(chunk)
+        except Exception:
+            self._listener_failed = True
+            LOG.exception("the terminal's listener failed (pid %s); it gets no more output", pid)
+
+    def _end_adopted(self, pid: int) -> None:
+        """End an adopted program that still runs: its owner's ``kill``, then ``SIGKILL``
+        through its pidfd if the kill is not confirmed. Asked once: :meth:`terminate` and the
+        reader at the PTY's close may both ask, and the later one does nothing, since the first
+        ends the program."""
+        with self._signals:
+            if self._kill_asked:
+                return
+            self._kill_asked = True
+        kill = self._kill
+        confirmed = False
+        if kill is not None:
+            try:
+                confirmed = kill()
+            except Exception:
+                LOG.exception("the terminal program's kill failed (pid %s)", pid)
+        if not confirmed:
+            self.signal(signal.SIGKILL)
+
     def _finish(self, master: int, process: subprocess.Popen[bytes]) -> None:
         returncode = process.poll()
         if returncode is None:
+            # Unknown so far is not running: the exit may only be late to show (EXIT_SECONDS).
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                returncode = process.wait(EXIT_SECONDS)
+        if returncode is None:
             # The PTY closed while the program still runs (it closed its terminal): end it.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+            if self._kill is not None:
+                self._end_adopted(process.pid)
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
             returncode = process.wait()
         with self._lock:
             self._returncode = returncode
             self._master = None
             os.close(master)
+        with self._signals:
+            pidfd, self._pidfd = self._pidfd, None
+        if pidfd is not None:
+            os.close(pidfd)
         self.ring.close()
         self._ended.set()
         LOG.info("terminal program ended (pid %s, status %s)", process.pid, returncode)
