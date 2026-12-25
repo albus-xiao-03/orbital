@@ -4,16 +4,28 @@ From R2 it also reads what a dispatch's record establishes for the task's capsul
 6.5): the executor report from the outcome's ``result`` fields and exit status
 (:func:`executor_report`), and the worker skill's three labels (:func:`worker_skill_labels`);
 and it states the worker skill a task is taken in with (:func:`intake_worker_skill`).
+
+From R3 (section 6.1) it records a terminal command in the caller's store transaction
+(:meth:`LauncherLink.record`), keeping a terminal start's tokens and your input's bytes as
+digests only (:func:`recorded_form`); it reads a terminal's output and screen without holding up
+commands (:meth:`CheckedLink.long_read`); and it follows the launcher's record for its
+terminals (:class:`TerminalFollower`), whose facts it reads strictly, without the launcher's
+code (:func:`read_terminal`).
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import logging
+import threading
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, ClassVar, NoReturn
 from urllib.parse import urlencode
 
+from orbital_core.bridges.models.event_page import MAX_WAIT_SECONDS
 from orbital_core.bridges.models.executor_report import (
     MAX_TERMINAL_REASON,
     ExecutorReport,
@@ -25,9 +37,21 @@ from orbital_core.bridges.models.launcher_command import (
     LauncherCommand,
     LauncherCommandKind,
 )
+from orbital_core.bridges.models.process_incarnation import ProcessIncarnation
 from orbital_core.bridges.models.skill_installation import SkillInstallation, WorkerSkillFacts
 from orbital_core.bridges.models.task_record import SkillLabel, WorkerSkillEvidence
-from orbital_core.bridges.models.utils import is_uuid, new_id, utc_now
+from orbital_core.bridges.models.utils import (
+    check_non_negative_int,
+    is_uuid,
+    new_id,
+    read_bool,
+    read_int,
+    read_object,
+    read_uuid,
+    require_exact_keys,
+    require_object,
+    utc_now,
+)
 from orbital_core.bridges.models.worker_skill_mode import WorkerSkillMode, WorkerSkillScope
 from orbital_core.bridges.utils import (
     LAUNCHER_COMMANDS_PATH,
@@ -36,7 +60,10 @@ from orbital_core.bridges.utils import (
     LAUNCHER_EXTENSIONS_PATH,
     LAUNCHER_PREFIX,
     LAUNCHER_STATE_PATH,
+    LAUNCHER_TERMINALS_PATH,
     LAUNCHER_TRANSITIONS_PATH,
+    TERMINAL_OUTPUT,
+    TERMINAL_SCREEN,
     join_path,
 )
 from orbital_core.host.authority_store import AuthorityStore, LinkState
@@ -50,17 +77,53 @@ from orbital_core.host.utils import (
     LinkReply,
     error_code,
 )
+from orbital_core.terminals.screen_model import window_fits
+from orbital_core.terminals.terminal_fence import TerminalFence
+from orbital_core.terminals.terminal_status import RunState, TerminalRun
+from orbital_core.terminals.writer_state import WriterOwner, WriterState
 
 # Called with the link's name, the problem, the component's facts and whether it reported a
 # command the host has no record of (row 6), once per failure (section 8.6).
 IntegrityListener = Callable[[str, str, Mapping[str, Any], bool], None]
 # The launcher's records the host keeps as notices before it acts on them (section 8.6).
 NOTICE_KINDS = frozenset({"admission", "gate_refused"})
+# R3 (section 6.1): how much longer than the component may hold a long read the host waits for
+# its answer; the launcher's record kinds a terminal follower reads; its pace and its page.
+LONG_READ_MARGIN_SECONDS = 5.0
+TERMINAL_RECORD = "terminal"
+TURN_RECORD = "turn"
+FOLLOW_INTERVAL_SECONDS = 1.0
+FOLLOW_PAGE = 100
+
+LOG = logging.getLogger(__name__)
 
 
 class LinkIntegrityError(LinkError):
     """The component's record is not intact (section 8.6, record integrity): the link
     refuses every exchange until you resolve the ``integrity_failure`` hold it opened."""
+
+
+class TerminalReadRefusedError(LinkRefusedError):
+    """A terminal read its owner refused (R3 section 6.1): the owner's status and code, as
+    :class:`LinkRefusedError` gives them, and its own message, *detail* (``None`` when it gave
+    none), which the host passes on to the monitor: for ``410 cursor_expired`` it names the
+    offset to read on from."""
+
+    def __init__(self, message: str, status: int, code: str | None, detail: str | None) -> None:
+        super().__init__(message, status, code)
+        self.detail = detail
+
+    @classmethod
+    def of(cls, message: str, reply: LinkReply) -> TerminalReadRefusedError:
+        """The refusal *reply* carries, under the link's own *message*."""
+        error = reply.document.get("error")
+        detail = error.get("message") if isinstance(error, Mapping) else None
+        return cls(
+            message,
+            reply.status,
+            error_code(reply.document),
+            detail if isinstance(detail, str) else None,
+        )
 
 
 class CheckedLink(ComponentLink):
@@ -84,6 +147,7 @@ class CheckedLink(ComponentLink):
         self._store = store
         self._integrity: str | None = None
         self._unknown_to_host = False
+        self._rebases = 0
         self.on_integrity: IntegrityListener | None = None
         self._store_condition: dict[str, Any] | None = None
 
@@ -95,6 +159,13 @@ class CheckedLink(ComponentLink):
     def integrity_problem(self) -> str | None:
         """Why the link refuses its component's answers, until :meth:`rebase`."""
         return self._integrity
+
+    @property
+    def rebases(self) -> int:
+        """How many times :meth:`rebase` made the component's record, as it then was, the
+        host's baseline again, so that a reader of that record knows to start again from the
+        component's own head (R3 section 6.1)."""
+        return self._rebases
 
     @property
     def record_unavailable(self) -> bool:
@@ -131,6 +202,16 @@ class CheckedLink(ComponentLink):
             raise LinkIntegrityError(self._integrity)
         return super().exchange(method, path, document, timeout_seconds=timeout_seconds)
 
+    def long_read(self, path: str, *, wait_seconds: float = 0.0) -> LinkReply:
+        """``GET path``, which the component may hold for up to *wait_seconds* (R3 section
+        6.1): sent outside :meth:`exchange`, so it never holds up a command, marks the link
+        down or measures the component's clock, with *wait_seconds* plus 5 s to answer. It is
+        refused while an integrity failure is open, as an exchange is."""
+        self._refuse_if_failed()
+        return self.client.call(
+            "GET", path, timeout_seconds=max(0.0, wait_seconds) + LONG_READ_MARGIN_SECONDS
+        )
+
     def hello(self) -> LinkFacts:
         facts = super().hello()
         self._note_store(facts.document)
@@ -147,14 +228,15 @@ class CheckedLink(ComponentLink):
                 at=utc_now(),
                 document=facts.document,
             )
-            if self.RECORD_CHECKED and head is not None and head > state.last_record_sequence:
-                self._store.set_record_sequence(self.name, head)
+            if self.RECORD_CHECKED and head is not None:
+                self._raise_record_head(head)
         return facts
 
     def rebase(self) -> LinkFacts:
         """Your resolution of the link's ``integrity_failure``: the component's record as it
         now is becomes the host's baseline (its instance, its record sequence), and the
-        host's next command is numbered after the component's last."""
+        host's next command is numbered after the component's last. Once that is recorded,
+        :attr:`rebases` counts it."""
         self._integrity = None
         self._unknown_to_host = False
         facts = ComponentLink.hello(self)
@@ -169,6 +251,7 @@ class CheckedLink(ComponentLink):
                 at=utc_now(),
                 document=document,
             )
+        self._rebases += 1
         return facts
 
     def _refuse_if_failed(self) -> None:
@@ -212,8 +295,15 @@ class CheckedLink(ComponentLink):
                     at=now,
                     document=record,
                 )
-            if head is not None and head > seen:
-                self._store.set_record_sequence(self.name, head)
+            if head is not None:
+                self._raise_record_head(head)
+
+    def _raise_record_head(self, head: int) -> None:
+        """Keep *head* as the last record sequence the host has seen, if it is beyond the one
+        kept, which is read again in the caller's transaction: a read on another thread that
+        answered earlier never lowers it (only :meth:`rebase` does)."""
+        if head > self._store.link_state(self.name).last_record_sequence:
+            self._store.set_record_sequence(self.name, head)
 
     def _fail(
         self, problem: str, document: Mapping[str, Any], *, unknown_to_host: bool
@@ -236,7 +326,10 @@ class LauncherLink(CheckedLink):
     command's id before anything else is sent. A ``start`` is recorded with the digests of its
     prompt and tokens only: the prompt stays in the task's row until the dispatch has it, and
     the tokens are never stored. The launcher's record is checked at every hello and read
-    (:class:`CheckedLink`), its admissions and gate refusals kept as notices.
+    (:class:`CheckedLink`), its admissions and gate refusals kept as notices. From R3 a command
+    can be recorded in the caller's transaction (:meth:`record`), and a terminal's output and
+    screen are read without holding up commands (:meth:`terminal_output`,
+    :meth:`terminal_screen`).
     """
 
     def __init__(self, client: LinkClient, clock: HostClock, store: AuthorityStore) -> None:
@@ -326,13 +419,63 @@ class LauncherLink(CheckedLink):
         self._observe(reply.document)
         return reply.document
 
+    def terminal_output(
+        self, terminal_id: str, offset: int, wait_seconds: int = 0
+    ) -> dict[str, Any]:
+        """``GET /l1/terminals/<id>/output?offset=&wait=`` (R3 section 6.1): the terminal's
+        output from *offset*, the launcher waiting up to *wait_seconds* (at most 25) for a byte
+        at or after it, as a long read (:meth:`CheckedLink.long_read`). A refusal raises
+        :class:`TerminalReadRefusedError` with the launcher's status, code and message: ``410
+        cursor_expired`` for an expired offset once no screen snapshot can stand for the bytes
+        it missed (the message names the offset to read on from), ``400 invalid_request`` for
+        an offset past the output's end, ``404`` for a terminal the launcher does not serve
+        (only the live one and the last that ended)."""
+        check_non_negative_int(offset, "offset")
+        wait = min(max(wait_seconds, 0), MAX_WAIT_SECONDS)
+        path = join_path(LAUNCHER_TERMINALS_PATH, terminal_id, TERMINAL_OUTPUT)
+        query = urlencode({"offset": str(offset), "wait": str(wait)})
+        return self._terminal_read(f"{path}?{query}", terminal_id, "output", wait)
+
+    def terminal_screen(self, terminal_id: str) -> dict[str, Any]:
+        """``GET /l1/terminals/<id>/screen`` (R3 section 6.1): the terminal's screen snapshot
+        and the offset it reproduces, as a long read the launcher does not hold; ``409
+        terminal_unavailable`` once the terminal's screen model failed."""
+        path = join_path(LAUNCHER_TERMINALS_PATH, terminal_id, TERMINAL_SCREEN)
+        return self._terminal_read(path, terminal_id, "screen", 0)
+
+    def _terminal_read(self, path: str, terminal_id: str, what: str, wait: int) -> dict[str, Any]:
+        reply = self.long_read(path, wait_seconds=wait)
+        if reply.status != 200:
+            raise TerminalReadRefusedError.of(
+                f"the launcher refused terminal {terminal_id}'s {what} ({reply.status})", reply
+            )
+        if reply.document.get("terminal_id") != terminal_id:
+            raise LinkError(f"the launcher answered for another terminal than {terminal_id}")
+        return reply.document
+
     def send(
         self, kind: LauncherCommandKind, payload: dict[str, Any]
     ) -> tuple[LauncherCommand, CommandReceipt | None]:
         """Record and send one command; the receipt is ``None`` when the answer was lost."""
         self._refuse_if_failed()
-        facts = self.facts if self.facts is not None else self.hello()
-        command_id = new_id()
+        if self.facts is None:
+            self.hello()
+        command = self.record(kind, payload, command_id=new_id())
+        return command, self.resend(command)
+
+    def record(
+        self, kind: LauncherCommandKind, payload: dict[str, Any], *, command_id: str
+    ) -> LauncherCommand:
+        """Record one command under *command_id*, with the link's next sequence number and the
+        launcher's epoch, in the caller's store transaction (in one of its own outside one),
+        and return it for :meth:`resend` once that transaction has committed. Refused while an
+        integrity failure is open (:class:`LinkIntegrityError`) and before the first hello
+        (:class:`LinkError`), so a caller that checked the link first finds nothing refused
+        here, unless the link failed in between."""
+        self._refuse_if_failed()
+        facts = self.facts
+        if facts is None:
+            raise LinkError("the launcher link has had no hello yet")
         stamp = HostClockStamp.from_dict(self.clock_stamp())
         built: list[LauncherCommand] = []
 
@@ -345,8 +488,7 @@ class LauncherLink(CheckedLink):
             self._store.insert_command(
                 command_id, "launcher", facts.epoch, kind.value, document_for, utc_now()
             )
-        command = built[0]
-        return command, self.resend(command)
+        return built[0]
 
     def resend(self, command: LauncherCommand) -> CommandReceipt | None:
         """Send a recorded command (again: same id, same sequence); ``None`` when the answer
@@ -427,25 +569,64 @@ class LauncherLink(CheckedLink):
         return receipt
 
 
+# R3 (section 6.1): the commands whose ``payload.start`` holds a terminal start's tokens.
+TERMINAL_START_KINDS = frozenset({LauncherCommandKind.TERMINAL_START, LauncherCommandKind.SET_MODE})
+_TOKENS = frozenset({"exec_token", "control_token"})
+
+
 def recorded_form(command: LauncherCommand) -> dict[str, Any]:
-    """A command as the host's record keeps it: a ``start``'s prompt and tokens as digests."""
+    """A command as the host's record keeps it: a ``start``'s prompt and tokens as digests; a
+    terminal start's tokens (a ``terminal_start``'s, an interactive ``set_mode``'s
+    ``payload.start``) as ``exec_token_sha256`` and ``control_token_sha256``, in their places;
+    a ``terminal_input``'s bytes as ``data_sha256`` and ``data_bytes``, as a prompt's are kept.
+    Every other command is kept as sent, and the command itself is never changed."""
     document = command.to_dict()
-    if command.kind is not LauncherCommandKind.START:
-        return document
     payload = command.payload
-    prompt = payload.get("prompt")
-    try:
-        prompt_bytes = base64.b64decode(prompt, validate=True) if isinstance(prompt, str) else None
-    except ValueError:
-        prompt_bytes = None
-    document["payload"] = {
-        "dispatch_id": payload.get("dispatch_id"),
-        "prompt_sha256": None if prompt_bytes is None else hashlib.sha256(prompt_bytes).hexdigest(),
-        "prompt_bytes": None if prompt_bytes is None else len(prompt_bytes),
-        "exec_token_sha256": _digest(payload.get("exec_token")),
-        "control_token_sha256": _digest(payload.get("control_token")),
-    }
+    if command.kind is LauncherCommandKind.START:
+        prompt_bytes = _decoded(payload.get("prompt"))
+        document["payload"] = {
+            "dispatch_id": payload.get("dispatch_id"),
+            "prompt_sha256": _bytes_digest(prompt_bytes),
+            "prompt_bytes": None if prompt_bytes is None else len(prompt_bytes),
+            "exec_token_sha256": _digest(payload.get("exec_token")),
+            "control_token_sha256": _digest(payload.get("control_token")),
+        }
+    elif command.kind in TERMINAL_START_KINDS and isinstance(payload.get("start"), Mapping):
+        document["payload"] = {**payload, "start": _start_form(payload["start"])}
+    elif command.kind is LauncherCommandKind.TERMINAL_INPUT and "data" in payload:
+        data = _decoded(payload["data"])
+        kept = {key: value for key, value in payload.items() if key != "data"}
+        document["payload"] = {
+            **kept,
+            "data_sha256": _bytes_digest(data),
+            "data_bytes": None if data is None else len(data),
+        }
     return document
+
+
+def _start_form(start: Mapping[str, Any]) -> dict[str, Any]:
+    """A terminal start as recorded: each token as its digest, in its place."""
+    form: dict[str, Any] = {}
+    for key, value in start.items():
+        if key in _TOKENS:
+            form[f"{key}_sha256"] = _digest(value)
+        else:
+            form[key] = value
+    return form
+
+
+def _decoded(value: object) -> bytes | None:
+    """Standard base64 text as its bytes; ``None`` for anything else."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return base64.b64decode(value, validate=True)
+    except ValueError:
+        return None
+
+
+def _bytes_digest(data: bytes | None) -> str | None:
+    return None if data is None else hashlib.sha256(data).hexdigest()
 
 
 def _digest(value: object) -> str | None:
@@ -585,3 +766,416 @@ def grant_skill_fields(
 
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) else None
+
+
+# --- the launcher's terminals (R3 section 6.1) ----------------------------------------------------
+
+_TERMINAL_KEYS = frozenset(
+    {
+        "terminal_id",
+        "exec_dispatch_id",
+        "claude_session_id",
+        "selection_revision",
+        "fresh",
+        "process",
+        "writer",
+        "run",
+        "rows",
+        "cols",
+        "cgroup_empty",
+        "refused_bytes",
+        "answers",
+        "screen",
+    }
+)
+_OWNERS = frozenset(owner.value for owner in WriterOwner)
+_ANSWER_KEYS = frozenset({"queued", "written", "dropped", "failed"})
+_SCREEN_KEYS = frozenset({"unhandled", "strings", "dropped_marks", "failed", "snapshots"})
+_SNAPSHOT_KEYS = frozenset({"taken", "scrollback_trimmed", "attributes_dropped", "text_dropped"})
+_WITH_PROCESS = frozenset({RunState.RUNNING, RunState.EXITED})
+
+
+@dataclass(frozen=True, slots=True)
+class LauncherTerminal:
+    """One terminal's facts as the launcher's record states them (:func:`read_terminal`): the
+    terminal and its executor dispatch, the session and selection it was started for, its
+    process's incarnation (none while it starts, nor for a start that failed before the
+    process existed), its writer, its run, its window size, whether its cgroup was found empty
+    once the run was over (``None`` until then, or when not observed), the bytes refused per
+    writer owner, its answers' counts and its screen model's."""
+
+    terminal_id: str
+    exec_dispatch_id: str
+    claude_session_id: str
+    selection_revision: int
+    fresh: bool
+    process: ProcessIncarnation | None
+    writer: WriterState
+    run: TerminalRun
+    rows: int
+    cols: int
+    cgroup_empty: bool | None
+    refused_bytes: Mapping[str, int]
+    answers: Mapping[str, int]
+    screen: Mapping[str, Any]
+
+    @property
+    def over(self) -> bool:
+        """Whether its run is over: exited, ended, or its start failed."""
+        return self.run.state.is_final
+
+    def fence(self) -> TerminalFence | None:
+        """The fence a command for this terminal carries now; ``None`` without a process."""
+        if self.process is None:
+            return None
+        return TerminalFence(
+            self.claude_session_id,
+            self.terminal_id,
+            self.process,
+            self.selection_revision,
+            self.writer.generation,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """The facts' wire form, as the launcher writes it."""
+        return {
+            "terminal_id": self.terminal_id,
+            "exec_dispatch_id": self.exec_dispatch_id,
+            "claude_session_id": self.claude_session_id,
+            "selection_revision": self.selection_revision,
+            "fresh": self.fresh,
+            "process": None if self.process is None else self.process.to_dict(),
+            "writer": self.writer.to_dict(),
+            "run": self.run.to_dict(),
+            "rows": self.rows,
+            "cols": self.cols,
+            "cgroup_empty": self.cgroup_empty,
+            "refused_bytes": dict(self.refused_bytes),
+            "answers": dict(self.answers),
+            "screen": {**self.screen, "snapshots": dict(self.screen["snapshots"])},
+        }
+
+
+def read_terminal(value: object) -> LauncherTerminal:
+    """A terminal's facts, from the launcher's record or its hello, read strictly: exactly
+    their fourteen keys, each of its form, and the rules between them. A starting terminal has
+    no process yet and a running or exited one has; the window is within the screen model's
+    bounds; whether the cgroup was found empty is known only once the run is over; the refused
+    bytes are counted for each writer owner; no snapshot step is counted more often than
+    snapshots were taken, and the text is given up only with the attributes. ``ValueError``
+    says what is wrong."""
+    what = "terminal"
+    document = require_object(value, what)
+    require_exact_keys(document, _TERMINAL_KEYS, what)
+    revision = read_int(document, "selection_revision", what)
+    if revision < 1:
+        raise ValueError(f"{what}.selection_revision must be an integer of at least 1")
+    found = document["process"]
+    process = None if found is None else ProcessIncarnation.from_dict(found)
+    run = TerminalRun.from_dict(read_object(document, "run", what))
+    if run.state is RunState.STARTING and process is not None:
+        raise ValueError("a starting terminal has no process yet")
+    if run.state in _WITH_PROCESS and process is None:
+        raise ValueError(f"a terminal whose run is {run.state} has its process")
+    rows = read_int(document, "rows", what)
+    cols = read_int(document, "cols", what)
+    if not window_fits(rows, cols):
+        raise ValueError(f"{what}'s window must be within the screen model's bounds")
+    empty = document["cgroup_empty"]
+    if empty is not None and (not isinstance(empty, bool) or not run.state.is_final):
+        raise ValueError(f"{what}.cgroup_empty is a boolean, known once the run is over")
+    return LauncherTerminal(
+        terminal_id=read_uuid(document, "terminal_id", what),
+        exec_dispatch_id=read_uuid(document, "exec_dispatch_id", what),
+        claude_session_id=read_uuid(document, "claude_session_id", what),
+        selection_revision=revision,
+        fresh=read_bool(document, "fresh", what),
+        process=process,
+        writer=WriterState.from_dict(read_object(document, "writer", what)),
+        run=run,
+        rows=rows,
+        cols=cols,
+        cgroup_empty=empty,
+        refused_bytes=_counts(document, "refused_bytes", _OWNERS, what),
+        answers=_counts(document, "answers", _ANSWER_KEYS, what),
+        screen=_screen(read_object(document, "screen", what)),
+    )
+
+
+def _counts(
+    document: Mapping[str, Any], key: str, keys: frozenset[str], what: str
+) -> Mapping[str, int]:
+    """The object at *key*, with exactly *keys*, each an integer of at least 0."""
+    found = read_object(document, key, what)
+    require_exact_keys(found, keys, f"{what}.{key}")
+    for name, count in found.items():
+        check_non_negative_int(count, f"{what}.{key}.{name}")
+    return MappingProxyType(dict(found))
+
+
+def _screen(document: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The screen model's counts: what it consumed without keeping, whether it failed, and the
+    steps its snapshots gave up."""
+    what = "terminal.screen"
+    require_exact_keys(document, _SCREEN_KEYS, what)
+    for name in ("unhandled", "strings", "dropped_marks"):
+        check_non_negative_int(document[name], f"{what}.{name}")
+    failed = read_bool(document, "failed", what)
+    snapshots = _counts(document, "snapshots", _SNAPSHOT_KEYS, what)
+    if max(snapshots["scrollback_trimmed"], snapshots["attributes_dropped"]) > snapshots["taken"]:
+        raise ValueError(f"{what}.snapshots counts a step more often than snapshots were taken")
+    if snapshots["text_dropped"] > snapshots["attributes_dropped"]:
+        raise ValueError(f"{what}.snapshots gives up the text without the attributes")
+    return MappingProxyType(
+        {
+            "unhandled": document["unhandled"],
+            "strings": document["strings"],
+            "dropped_marks": document["dropped_marks"],
+            "failed": failed,
+            "snapshots": snapshots,
+        }
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class LauncherTerminals:
+    """The launcher's terminals as a :class:`TerminalFollower` last read them, replaced whole:
+    the live terminal (its run not over) and the last one whose run was over, with the
+    instance of the launcher's record and the sequence they are read up to, and how many times
+    the follower seeded from a hello (at its first read, and again after each rebase of the
+    launcher's record)."""
+
+    instance_id: str
+    cursor: int
+    seeds: int
+    live: LauncherTerminal | None
+    last_ended: LauncherTerminal | None
+
+    def terminal(self, terminal_id: str) -> LauncherTerminal | None:
+        """The live or the last ended terminal, if *terminal_id* names one of them."""
+        for found in (self.live, self.last_ended):
+            if found is not None and found.terminal_id == terminal_id:
+                return found
+        return None
+
+
+# Called with the new snapshot, the page's ``turn`` record entries (whole, in their order) and
+# the terminals whose runs the page saw end; a raise hands the same page again at the next read.
+PageListener = Callable[
+    [LauncherTerminals, tuple[Mapping[str, Any], ...], tuple[LauncherTerminal, ...]], None
+]
+
+
+class TerminalFollower:
+    """Follows the launcher's record for its terminals, on a thread ``orbital-host-terminals``.
+
+    It seeds from the link's hello: its ``terminal`` facts, which the launcher reads after its
+    record's head, and that head, ``last_record_sequence``. It seeds at its first read and
+    again after each rebase of the launcher's record: when the link counts another rebase
+    (:attr:`CheckedLink.rebases`), or its hello names another record instance; a page read
+    while a rebase came is dropped, and a seed follows at once. While the link has an
+    integrity failure open it reads nothing and keeps what it has. A launcher
+    that restarted keeps its record, so the follower reads on from its cursor and misses
+    nothing in between.
+
+    It reads the record from its cursor every *interval* seconds, and at once again after a
+    seed or a full page. Each page is applied whole: each terminal it names takes its latest
+    facts there, unless they would move it back (its run's state only stays or moves on, by
+    the run's own rule, and its writer's generation never falls); the live terminal and the
+    last ended one are kept, by the sequence of their latest records, and older ones dropped;
+    and the snapshot is replaced once *on_page* had it, with the page's ``turn`` record entries
+    and the terminals whose runs the page saw end. *on_page* has each seed too, with no
+    records. A raise from *on_page* leaves the cursor and the snapshot as they were, so the
+    same page comes again at the next read. A link error keeps the last snapshot, and a
+    terminal whose facts cannot be read is logged and passed over.
+    """
+
+    def __init__(
+        self,
+        link: LauncherLink,
+        on_page: PageListener,
+        interval: float = FOLLOW_INTERVAL_SECONDS,
+    ) -> None:
+        self._link = link
+        self._on_page = on_page
+        self._interval = interval
+        self._snapshot: LauncherTerminals | None = None
+        self._held: dict[str, tuple[int, LauncherTerminal]] = {}
+        self._rebases = 0
+        self._problem: str | None = None
+        self._stopping = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def snapshot(self) -> LauncherTerminals | None:
+        """The terminals as last read; ``None`` until the first seed."""
+        return self._snapshot
+
+    def start(self) -> None:
+        """Start the follower's thread, which reads at once."""
+        if self._thread is not None:
+            raise RuntimeError("the terminal follower has started already")
+        self._thread = threading.Thread(
+            target=self._run, name="orbital-host-terminals", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Stop the thread once its current read is done."""
+        self._stopping.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def poll(self) -> bool:
+        """One read: a seed when one is due, else the record's next page from the cursor;
+        ``True`` when the next read is due at once (after a seed, a full page, or a page read
+        while a rebase came). One caller at a time: the follower's thread, or a test that
+        never starts it."""
+        link = self._link
+        try:
+            problem = link.integrity_problem
+            if problem is not None:
+                raise LinkIntegrityError(problem)
+            rebases = link.rebases
+            facts = link.facts if link.facts is not None else link.hello()
+            snapshot = self._snapshot
+            if (
+                snapshot is None
+                or rebases != self._rebases
+                or facts.instance_id != snapshot.instance_id
+            ):
+                return self._seed(facts, rebases)
+            page = link.state(after=snapshot.cursor, limit=FOLLOW_PAGE)
+        except LinkError as exc:
+            self._note(f"the launcher's record was not read: {exc}")
+            return False
+        if link.rebases != rebases:
+            return True  # the page may be the rebased record's: seed from it instead
+        return self._apply(snapshot, page["records"])
+
+    def _seed(self, facts: LinkFacts, rebases: int) -> bool:
+        """Take the hello's terminal facts and record head as the snapshot, the link having
+        counted *rebases*."""
+        head = _count(facts.document.get("last_record_sequence"))
+        if head is None:
+            self._note("the launcher's hello names no record sequence")
+            return False
+        held: dict[str, tuple[int, LauncherTerminal]] = {}
+        found = facts.document.get("terminal")
+        if found is not None:
+            try:
+                terminal = read_terminal(found)
+            except ValueError as exc:
+                self._note(f"the launcher's hello holds unreadable terminal facts: {exc}")
+            else:
+                held[terminal.terminal_id] = (head, terminal)
+        seeds = 1 if self._snapshot is None else self._snapshot.seeds + 1
+        if not self._publish(_snapshot_of(held, facts.instance_id, head, seeds), held, (), ()):
+            return False
+        self._rebases = rebases
+        return True
+
+    def _apply(self, snapshot: LauncherTerminals, records: list[Any]) -> bool:
+        """Apply one page over the snapshot; ``True`` when it was full."""
+        cursor = snapshot.cursor
+        held = dict(self._held)
+        over_before = {key for key, (_, found) in held.items() if found.over}
+        changed: set[str] = set()
+        turns: list[Mapping[str, Any]] = []
+        for record in records:
+            sequence = _count(record.get("sequence")) if isinstance(record, dict) else None
+            if sequence is None or sequence <= cursor:
+                self._note(f"the launcher's record gave a malformed entry after sequence {cursor}")
+                return False
+            cursor = sequence
+            if record.get("kind") == TURN_RECORD:
+                turns.append(record)
+                continue
+            if record.get("kind") != TERMINAL_RECORD:
+                continue
+            try:
+                terminal = read_terminal(record.get("detail"))
+            except ValueError as exc:
+                self._note(
+                    f"the launcher's record entry {sequence} holds unreadable terminal facts: {exc}"
+                )
+                continue
+            previous = held.get(terminal.terminal_id)
+            if previous is None or _follows(previous[1], terminal):
+                held[terminal.terminal_id] = (sequence, terminal)
+                changed.add(terminal.terminal_id)
+        if not records:
+            return False
+        ended = tuple(
+            pair[1]
+            for pair in sorted(
+                (held[key] for key in changed if held[key][1].over and key not in over_before),
+                key=_sequence,
+            )
+        )
+        kept = _kept(held)
+        new = _snapshot_of(kept, snapshot.instance_id, cursor, snapshot.seeds)
+        return self._publish(new, kept, tuple(turns), ended) and len(records) >= FOLLOW_PAGE
+
+    def _publish(
+        self,
+        snapshot: LauncherTerminals,
+        held: dict[str, tuple[int, LauncherTerminal]],
+        turns: tuple[Mapping[str, Any], ...],
+        ended: tuple[LauncherTerminal, ...],
+    ) -> bool:
+        """Hand *snapshot* to the listener, then take it; ``False`` when the listener raised."""
+        try:
+            self._on_page(snapshot, turns, ended)
+        except Exception:  # the same page comes again at the next read; each failure is logged
+            LOG.exception("the terminal follower's listener failed")
+            return False
+        self._held = held
+        self._snapshot = snapshot
+        self._problem = None
+        return True
+
+    def _note(self, problem: str) -> None:
+        """Log *problem*, once until a page or a seed is taken."""
+        if problem != self._problem:
+            self._problem = problem
+            LOG.warning("%s", problem)
+
+    def _run(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                again = self.poll()
+            except Exception:  # the follower keeps running; each failure is logged
+                LOG.exception("the terminal follower's read failed")
+                again = False
+            if not again and self._stopping.wait(self._interval):
+                return
+
+
+def _follows(previous: LauncherTerminal, current: LauncherTerminal) -> bool:
+    """Whether *current* may take *previous*'s place: its run's state the same or a following
+    one by the run's own rule, and its writer's generation not below."""
+    state = current.run.state is previous.run.state or current.run.follows(previous.run)
+    return state and current.writer.generation >= previous.writer.generation
+
+
+def _kept(
+    held: Mapping[str, tuple[int, LauncherTerminal]],
+) -> dict[str, tuple[int, LauncherTerminal]]:
+    """The live terminal and the last ended one, by the sequence of their latest records."""
+    live = max((pair for pair in held.values() if not pair[1].over), key=_sequence, default=None)
+    ended = max((pair for pair in held.values() if pair[1].over), key=_sequence, default=None)
+    return {pair[1].terminal_id: pair for pair in (live, ended) if pair is not None}
+
+
+def _sequence(pair: tuple[int, LauncherTerminal]) -> int:
+    return pair[0]
+
+
+def _snapshot_of(
+    held: Mapping[str, tuple[int, LauncherTerminal]], instance_id: str, cursor: int, seeds: int
+) -> LauncherTerminals:
+    """The snapshot of *held*, which holds at most one live terminal and one ended one."""
+    live = next((found for _, found in held.values() if not found.over), None)
+    ended = next((found for _, found in held.values() if found.over), None)
+    return LauncherTerminals(instance_id, cursor, seeds, live, ended)
