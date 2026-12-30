@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/logo.png" alt="ORBITAL Logo" width="200">
+  <img src="./assets/logo.png" alt="ORBITAL logo" width="200">
 </p>
 
 <h1 align="center">ORBITAL</h1>
@@ -9,228 +9,92 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/status-design%20phase-blue" alt="Status">
-  <img src="https://img.shields.io/badge/master-Rust-orange" alt="Rust">
-  <img src="https://img.shields.io/badge/agent-Python-3776AB" alt="Python">
-  <img src="https://img.shields.io/badge/isolation-Docker%20Sandbox-2496ED" alt="Docker Sandbox">
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
+  <img src="https://img.shields.io/badge/status-design%20phase-blue" alt="Status: design phase">
+  <img src="https://img.shields.io/badge/master-Rust-orange" alt="Master: Rust">
+  <img src="https://img.shields.io/badge/agent-Python-3776AB" alt="Agent: Python">
+  <img src="https://img.shields.io/badge/isolation-Docker%20Sandbox-2496ED" alt="Isolation: Docker Sandbox">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT">
 </p>
 
----
+> [!IMPORTANT]
+> **Design phase.** The previous prototype is archived. This README describes the planned redesign. No build of the redesigned system is available on `main` yet.
+
+[Architecture](#architecture) · [Repository isolation](#repository-isolation) · [Collaboration](#collaboration) · [Session recovery](#session-recovery) · [Development status](#development-status) · [Governance](#governance)
 
 ## Overview
 
-**ORBITAL** is an orchestration system designed to coordinate multiple AI coding agents operating in independently isolated development environments.
+**ORBITAL** is designed to let AI coding agents work on the same project in separate Docker Sandboxes. A human operator coordinates the work through a command-line interface on the host.
 
-It provides a centralized infrastructure for managing development environments, coordinating cross-agent collaboration, maintaining session continuity, isolating source repositories, and monitoring resource consumption.
-
-ORBITAL allows coding agents from different providers to participate in the same development project, assume different responsibilities, and collaborate through a common communication architecture.
-
-The project is designed around three fundamental principles.
-
-- **Isolation** — Each coding agent operates within an independently managed development environment.
-- **Coordination** — Collaboration between coding agents is mediated by a central authority.
-- **Extensibility** — Additional capabilities and development workflows can be introduced through plugins and skills.
-
-> [!IMPORTANT]
-> ORBITAL is undergoing a complete architectural redesign.
-> The previous prototype has been archived.
-> This README describes the initial requirements of the redesigned system.
-> The features described below are pending implementation.
+Suppose Claude Code asks Codex to fix a parser bug. While Codex works in its own clone, Claude Code could send a second failing input to the same Codex session and ask for an update. The roles could reverse on the next assignment.
 
 ## Architecture
 
-ORBITAL consists of three primary components.
-
-| Component | Language / Format | Responsibility |
+| Component | Location | Planned responsibilities |
 | --- | --- | --- |
-| `orbital-master` | Rust | Central orchestration, resource management, and infrastructure control |
-| `orbital-agent` | Python | Sandbox-local communication and integration |
-| `orbital-skills` | Agent-specific skills | Collaboration behaviors and development workflows |
+| `orbital-master` | Host · Rust | Manage sandboxes and repository clones, route messages, track sessions and token usage, and host plugins |
+| `orbital-agent` | Each sandbox · Python | Connect to the master, relay instructions and reports, monitor the connection, and retry after interruptions |
+| `orbital-skills` | Each coding agent | Define how the agent delegates tasks, reports progress, requests updates, and carries out its assigned role |
 
 ```mermaid
 flowchart TD
-    User["Human Operator"]
-
-    subgraph Host["Host Environment"]
-        Master["orbital-master · Rust"]
-        Plugins["Plugin System"]
-        Repository["Host Repository"]
-        Docker["Docker Sandbox Management"]
-
-        Master <--> Plugins
-        Master <--> Repository
-        Master --> Docker
+    subgraph Host["Host"]
+        Master["orbital-master"]
+        Master <--> Plugins["Plugins"]
     end
 
-    subgraph SandboxA["Docker Sandbox A"]
-        AgentA["orbital-agent"]
-        SkillsA["orbital-skills"]
-        Codex["OpenAI Codex"]
-        RepoA["Isolated Repository Clone"]
-
-        Codex <--> SkillsA
-        SkillsA <--> AgentA
-        Codex <--> RepoA
+    subgraph A["Docker Sandbox A"]
+        ClientA["orbital-agent"] <--> Codex["Codex"]
+        SkillsA["orbital-skills"] -.-> Codex
+        Codex <--> CloneA["Local clone A"]
     end
 
-    subgraph SandboxB["Docker Sandbox B"]
-        AgentB["orbital-agent"]
-        SkillsB["orbital-skills"]
-        Claude["Claude Code"]
-        RepoB["Isolated Repository Clone"]
-
-        Claude <--> SkillsB
-        SkillsB <--> AgentB
-        Claude <--> RepoB
+    subgraph B["Docker Sandbox B"]
+        ClientB["orbital-agent"] <--> Claude["Claude Code"]
+        SkillsB["orbital-skills"] -.-> Claude
+        Claude <--> CloneB["Local clone B"]
     end
 
-    subgraph SandboxC["Docker Sandbox C"]
-        AgentC["orbital-agent"]
-        SkillsC["orbital-skills"]
-        Antigravity["Google Antigravity"]
-        RepoC["Isolated Repository Clone"]
-
-        Antigravity <--> SkillsC
-        SkillsC <--> AgentC
-        Antigravity <--> RepoC
-    end
-
-    User <-->|CLI| Master
-
-    Master <--> AgentA
-    Master <--> AgentB
-    Master <--> AgentC
-
-    Docker -.-> SandboxA
-    Docker -.-> SandboxB
-    Docker -.-> SandboxC
+    Operator["Human operator"] <-->|CLI| Master
+    Master <--> ClientA
+    Master <--> ClientB
 ```
 
-Each sandbox hosts its own coding agent, ORBITAL integration components, and repository clone.
+Solid arrows show communication or repository access. Dotted arrows show which skills guide each coding agent.
 
-All cross-sandbox collaboration within ORBITAL passes through `orbital-master`.
+The Python client, `orbital-agent`, relays messages between the coding agent and `orbital-master`. All ORBITAL coordination between sandboxes goes through the master. Clients have no direct channel to one another.
 
-### `orbital-master`
+The initial integration targets are OpenAI Codex, Anthropic Claude Code, and Google Antigravity. The diagram shows two of them to illustrate a single assignment.
 
-`orbital-master` is a native Rust application running on the host machine.
+### Host and sandbox lifecycle
 
-It serves as the central authority responsible for managing the ORBITAL development infrastructure and coordinating collaboration between participating coding agents.
+The initial operator interface is CLI-only.
 
-Its initial responsibilities include:
+The master will create, start, manage, stop, and remove each sandbox independently. It will also maintain the association between each assignment, its sandbox, and its designated coding agent session.
 
-- Managing Docker Sandbox lifecycles.
-- Establishing and maintaining connections with `orbital-agent` instances.
-- Coordinating communication between coding agents.
-- Managing isolated repository clones.
-- Maintaining development session continuity.
-- Monitoring token consumption.
-- Providing a native plugin system.
-- Exposing a command-line interface for human operation.
+### Repository isolation
 
-The initial implementation provides a CLI-only interface.
+Each sandbox will have its own working tree and local Git history. Its clone will use the host repository as its remote.
 
-### `orbital-agent`
-
-`orbital-agent` is a lightweight Python application deployed inside each participating Docker Sandbox.
-
-It provides the communication interface between the sandbox-local coding agent and `orbital-master`.
-
-Its responsibilities include:
-
-- Establishing and maintaining communication with `orbital-master`.
-- Forwarding collaboration requests and responses.
-- Delivering instructions and development updates.
-- Reporting relevant sandbox-local information.
-- Monitoring the availability of `orbital-master`.
-- Handling communication interruptions.
-
-Each `orbital-agent` communicates exclusively with `orbital-master` for ORBITAL coordination.
-
-Direct communication between separate `orbital-agent` instances is excluded from the architecture.
-
-### `orbital-skills`
-
-`orbital-skills` provides agent-specific instructions and capabilities that enable coding agents to participate in ORBITAL-managed development workflows.
-
-Initial integration targets include:
-
-| Coding Agent | Provider |
-| --- | --- |
-| Codex | OpenAI |
-| Claude Code | Anthropic |
-| Antigravity | Google |
-
-The skills define how participating coding agents interact with ORBITAL, communicate with other participants, report development progress, and fulfill their assigned responsibilities.
-
-Development roles are independent of the underlying coding agent provider.
-
-For example, Claude Code may supervise an implementation performed by Codex, while Codex may supervise a separate implementation performed by Claude Code.
-
-Neither role requires a dedicated supervisor or executor service.
-
-## Initial Features
-
-The following capabilities form the initial requirements of ORBITAL under `ORB-S-1-R-1`.
-
-### Docker Sandbox Lifecycle Management
-
-ORBITAL provides native management of Docker Sandbox environments through `orbital-master`.
-
-The master is responsible for coordinating the creation, startup, operation, shutdown, and removal of managed sandboxes.
-
-Each participating coding agent operates within its assigned sandbox, allowing development environments to be managed independently.
-
-### Repository Clone Isolation
-
-Each participating coding agent receives an isolated repository clone within its development environment.
+The design aims to limit access to unrelated branches and history, keep the owner's GitHub credentials outside the sandboxes, and preserve human control over integration and publication.
 
 ```mermaid
 flowchart TD
-    GitHub["GitHub Repository"]
-    Owner["Human Operator"]
-    Host["Host Repository"]
-
-    GitHub <--> Owner
-    Owner <--> Host
-
-    Host <--> CloneA["Sandbox A · Local Clone"]
-    Host <--> CloneB["Sandbox B · Local Clone"]
-    Host <--> CloneC["Sandbox C · Local Clone"]
-
-    CloneA <--> AgentA["Coding Agent A"]
-    CloneB <--> AgentB["Coding Agent B"]
-    CloneC <--> AgentC["Coding Agent C"]
+    A["Sandbox clone A"] -->|Fetch from origin| Host["Host repository"]
+    B["Sandbox clone B"] -->|Fetch from origin| Host
+    Host -->|Owner publishes| GitHub["GitHub repository"]
 ```
 
-The host repository serves as the local remote for sandbox-managed repository clones.
+Each sandbox clone initiates its own fetch from the host.
 
-The isolation model is designed to:
+The owner controls which changes enter the host repository and which reach GitHub.
 
-- Prevent concurrent development activities from interfering with one another.
-- Preserve independent working trees and development contexts.
-- Limit access to unrelated branches and development histories.
-- Keep the owner's GitHub credentials outside coding agent environments.
-- Preserve human authority over publication to GitHub.
+## Collaboration
 
-Repository isolation is a native responsibility of `orbital-master`.
+The **supervisor** delegates work and follows its progress. The **executor** carries out the task and reports the result.
 
-### Cross-Agent Collaboration
+These roles depend on the assignment and can be filled by agents from any supported provider. `orbital-skills` describes each role's behavior. Neither role requires a dedicated service.
 
-ORBITAL enables coding agents operating in separate sandboxes to collaborate through a centralized communication infrastructure.
-
-Participating agents may assume different development roles according to the requirements of a particular assignment.
-
-Initial collaboration capabilities include:
-
-- Task delegation.
-- Development progress reporting.
-- Progress inquiries.
-- Instruction delivery.
-- Response exchange.
-- Task completion reporting.
-
-A typical collaboration workflow may resemble the following.
+The executor reports progress throughout the assignment. The supervisor also requests updates, taking the frequency of recent reports into account.
 
 ```mermaid
 sequenceDiagram
@@ -240,167 +104,111 @@ sequenceDiagram
     participant B as orbital-agent B
     participant E as Executor
 
-    S->>A: Delegate development task
+    S->>A: Delegate task
     A->>M: Forward task
-    M->>B: Deliver task
-    B->>E: Provide instructions
+    M->>B: Route task
+    B->>E: Deliver instructions
 
-    loop During development
-        E->>B: Report progress
-        B->>M: Forward progress
-        M->>A: Deliver progress
-        A->>S: Provide update
-
-        opt Additional progress inquiry
-            S->>A: Request update
-            A->>M: Forward inquiry
-            M->>B: Deliver inquiry
-            B->>E: Request current status
+    loop During the assignment
+        opt Supervisor requests an update
+            S->>A: Ask for status
+            A->>M: Forward request
+            M->>B: Route request
+            B->>E: Request progress
         end
+        E->>B: Report progress
+        B->>M: Forward report
+        M->>A: Route report
+        A->>S: Deliver update
     end
 
     E->>B: Report completion
-    B->>M: Forward completion
-    M->>A: Deliver result
-    A->>S: Provide result
+    B->>M: Forward result
+    M->>A: Route result
+    A->>S: Deliver result
 ```
 
-The supervisor and executor are logical development roles implemented through `orbital-skills`.
+### Session continuity
 
-The underlying communication infrastructure remains independent of these roles.
+Follow-up instructions should reach the designated session whenever it remains available.
 
-### Active Progress Reporting
+After an interruption, the master should recover the existing session association.
 
-ORBITAL supports bidirectional development progress monitoring.
+Creating a managed session or switching to another one requires explicit authorization for the affected assignment.
 
-An executing coding agent is expected to actively report its development progress throughout an assignment.
+### Session recovery
 
-A supervising coding agent is also expected to actively request progress updates, taking the executor's reporting frequency into consideration.
+If `orbital-agent` loses contact with `orbital-master`, it warns the coding agent that the development configuration is unsecured and instructs it to pause affected work.
 
-These behaviors are defined through `orbital-skills`.
+The coding agent preserves its session, development context, working tree, Git index, and uncommitted changes.
 
-The initial `orbital-master` provides the infrastructure required to exchange these messages. Additional workflow enforcement may be introduced through plugins.
-
-### Session Continuity
-
-ORBITAL preserves the association between development assignments and their corresponding coding agent sessions.
-
-Where an existing session is available, subsequent interactions should continue within the designated session to preserve development context and conversation history.
-
-Session continuity includes:
-
-- Maintaining associations between assignments and coding agent sessions.
-- Reusing designated sessions across multiple interactions.
-- Preserving development context throughout an assignment.
-- Requiring explicit authorization for session creation and switching.
-- Supporting the recovery of existing session associations following interruptions.
-
-Session continuity remains independent of the development role assigned to a coding agent.
-
-### Connection Loss and Recovery
-
-Each `orbital-agent` regularly verifies its connection to `orbital-master`.
-
-If the connection is lost, the affected `orbital-agent` must inform its associated coding agent that the current development configuration is unsecured and instruct it to temporarily pause development activities.
-
-The `orbital-agent` continues attempting to reconnect to `orbital-master`.
+The local client continues monitoring the connection and periodically retries.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Connecting
-    Connecting --> Connected: Connection established
-    Connected --> Disconnected: Connection lost
-    Disconnected --> Paused: Notify coding agent
-    Paused --> Paused: Retry connection
+    [*] --> Working
+    Working --> Paused: Connection lost
+    Paused --> Paused: Retry fails
     Paused --> AwaitingInstructions: Connection restored
-    AwaitingInstructions --> Connected: Authorized to resume
     AwaitingInstructions --> Paused: Connection lost
+    AwaitingInstructions --> Working: Authorized to resume
 ```
 
-Restoring the connection does not automatically authorize the coding agent to resume development.
+**Resuming work requires both restored coordination and explicit instructions authorizing continuation.**
 
-Further instructions are required before the affected development activities may continue.
+## Token usage and plugins
 
-### Token Usage Monitoring
+The master will record and display the token usage each coding agent or provider makes available.
 
-`orbital-master` provides native monitoring of token consumption associated with participating coding agents.
+The initial scope excludes estimating remaining quotas, predicting provider limits, automatically suspending work when a quota is expected to run out, and automatically resuming sessions when a quota resets.
 
-The initial implementation focuses on recording and presenting consumed token usage, subject to the information available from each coding agent and its provider.
+The native plugin system is part of the initial design.
 
-The initial requirements do not include:
+Possible extensions include workflow checks, additional progress monitoring, resource policies, and external integrations.
 
-- Remaining subscription quota estimation.
-- Provider-specific quota prediction.
-- Automatic workload suspension based on predicted quota exhaustion.
-- Automatic session resumption following quota recovery.
+## Development status
 
-These capabilities may be considered in subsequent development.
-
-### Plugin System
-
-ORBITAL provides a native plugin system through `orbital-master`.
-
-The plugin architecture allows additional capabilities to be introduced while preserving the responsibilities of the core orchestration infrastructure.
-
-Potential areas of extension include:
-
-- Development workflow enforcement.
-- Advanced progress monitoring.
-- Additional resource management policies.
-- External service integrations.
-- Custom development automation.
-
-The plugin system is part of the initial architecture. Individual extensions may be developed independently according to project requirements.
-
-## Architectural Boundaries
-
-ORBITAL separates infrastructure management, sandbox-local communication, and coding agent behavior into distinct responsibilities.
-
-| Responsibility | Component |
+| Area | Status |
 | --- | --- |
-| Docker Sandbox lifecycle management | `orbital-master` |
-| Repository clone management | `orbital-master` |
-| Cross-sandbox message coordination | `orbital-master` |
-| Session continuity management | `orbital-master` |
-| Token usage monitoring | `orbital-master` |
-| Plugin management | `orbital-master` |
-| Sandbox-local communication | `orbital-agent` |
-| Connection monitoring and reconnection | `orbital-agent` |
-| Coding agent integration | `orbital-skills` |
-| Development role behavior | `orbital-skills` |
-| Progress reporting and inquiries | `orbital-skills` |
-| Extended workflow policies | Plugins |
-| GitHub publication authority | Human operator |
+| Previous prototype | Archived |
+| Redesigned architecture | Design phase |
+| Initial specification | `ORB-S-1-R-1` is the planned identifier |
+| Master, sandbox client, skills, and plugins | Planned |
+| Provider integrations | Planned |
 
-This separation allows the underlying infrastructure, coding agent integrations, and development workflows to evolve independently.
+The archived [Python bridge prototype](https://github.com/albus-xiao-03/orbital/tree/archive/prototype-1/feature/bridge) is available for historical reference.
 
-## Development Status
+## Governance
 
-ORBITAL is currently in the architectural design phase.
+ORBITAL uses [DreamData](https://github.com/albus-xiao-03/dreamdata) annotated Markdown (`.ddoc.md`) for its governance drafts.
 
-The initial specification is identified as `ORB-S-1-R-1`.
+These documents describe how contributors would develop and verify ORBITAL itself.
 
-| Capability | Status |
-| --- | --- |
-| Native Rust master application | Planned |
-| Command-line interface | Planned |
-| Docker Sandbox lifecycle management | Planned |
-| Python sandbox agent | Planned |
-| Repository clone isolation | Planned |
-| Cross-agent communication | Planned |
-| Dynamic development roles | Planned |
-| Agent-specific skills | Planned |
-| Active progress reporting | Planned |
-| Session continuity | Planned |
-| Connection loss and recovery | Planned |
-| Token usage monitoring | Planned |
-| Native plugin system | Planned |
+| Document | Scope | Approval | Progress |
+| --- | --- | --- | --- |
+| [ORB-G-0-R-1](./docs/governances/ORB-G-0-R-1.ddoc.md) | Project authority, delegation, decisions, traceability, and change control | `unreviewed` | `drafted` |
+| [ORB-G-1-R-1](./docs/governances/ORB-G-1-R-1.ddoc.md) | Workspaces, repository access, implementation, testing, and artifact preservation | `unreviewed` | `drafted` |
 
-Installation instructions, configuration references, and operational documentation will be provided as implementation progresses.
+**Neither draft is in force.**
 
-## Development Guidelines
+The project framework takes effect when the owner records approval of that exact revision.
 
-Development activities are subject to the applicable project constraints documented in [CONSTRICTION.md](./CONSTRICTION.md).
+The development policy takes effect only once the framework is in force and the owner has separately approved the exact policy revision.
+
+Under the proposed policy, coding agents developing ORBITAL could commit locally within their assignments and fetch from the verified, read-only host `origin`.
+
+They would be prohibited from pushing to any remote or accessing the project's GitHub repository directly. The owner would handle integration and publication.
+
+### DreamData baseline
+
+The framework proposes DreamData `0.1.0-alpha` with document schema `1.0.0` and references two specific Hypotheses.
+
+- [DD-H-0-R-1](https://github.com/albus-xiao-03/dreamdata/blob/main/hypothesis/DD-H-0-R-1.ddoc.md) defines universal document structure, syntax, identity, and preservation.
+- [DD-H-1-R-1](https://github.com/albus-xiao-03/dreamdata/blob/main/hypothesis/DD-H-1-R-1.ddoc.md) defines document templates, obligations, and lifecycle requirements.
+
+The two projects have separate development roadmaps.
+
+Runtime integration with DreamData remains future work. One goal is to trace an assignment from its governing specification through implementation, review, and verification evidence.
 
 ## License
 
